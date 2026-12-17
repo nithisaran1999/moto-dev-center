@@ -1,0 +1,58 @@
+{
+  "name": "Moto Dev Center (Rust + SvelteKit)",
+
+  "build": {
+    "dockerfile": "Dockerfile"
+  },
+
+  "remoteUser": "vscode",
+  "updateRemoteUserUID": true,
+
+  "init": true,
+  "shutdownAction": "none",
+
+  "runArgs": [
+    "--name=dev-${localWorkspaceFolderBasename}"
+  ],
+
+  "workspaceMount": "source=${localWorkspaceFolder},target=${localWorkspaceFolder},type=bind",
+  "workspaceFolder": "${localWorkspaceFolder}",
+
+  "forwardPorts": [
+    3000,
+    5173
+  ],
+
+  "portsAttributes": {
+    "3000": {
+      "label": "Rust Backend"
+    },
+    "5173": {
+      "label": "SvelteKit Frontend"
+    }
+  },
+
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "rust-lang.rust-analyzer",
+        "svelte.svelte-vscode",
+        "bradlc.vscode-tailwindcss",
+        "tamasfe.even-better-toml",
+        "esbenp.prettier-vscode",
+        "GitHub.vscode-pull-request-github"
+      ],
+      "settings": {
+        "editor.formatOnSave": true,
+        "rust-analyzer.check.command": "clippy",
+        "files.watcherExclude": {
+          "**/target/**": true,
+          "**/node_modules/**": true,
+          "**/.svelte-kit/**": true
+        }
+      }
+    }
+  },
+
+  "postCreateCommand": "just doctor"
+}

@@ -1,0 +1,46 @@
+# Rust
+target/
+**/*.rs.bk
+
+# Frontend
+node_modules/
+.svelte-kit/
+dist/
+build/
+.vite/
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+secrets/
+*.pem
+*.key
+
+# Runtime data
+data/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.log
+*.sock
+
+# Local configuration
+config/local.toml
+.vscode/
+.idea/
+.DS_Store
+
+# Project agent assets: skills and prompts are tracked; credentials and sessions are not
+.agents/*
+!.agents/skills/
+.pi/*
+!.pi/prompts/
+.pi/auth.json
+.pi/sessions/
+.pi/settings.json
+
+# Temporary files
+tmp/

@@ -1,0 +1,28 @@
+[package]
+name = "moto-dev-center-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "HTTP API for Moto Dev Center"
+
+[lib]
+name = "moto_dev_center_api"
+path = "src/lib.rs"
+
+[[bin]]
+name = "moto-dev-center-api"
+path = "src/main.rs"
+
+[dependencies]
+axum.workspace = true
+moto-dev-center-core.workspace = true
+serde.workspace = true
+tokio.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+tower.workspace = true
