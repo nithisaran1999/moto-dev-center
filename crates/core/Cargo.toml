@@ -1,0 +1,10 @@
+[package]
+name = "moto-dev-center-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Shared domain contracts and metadata for Moto Dev Center"
+
+[dependencies]
+serde.workspace = true

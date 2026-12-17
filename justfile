@@ -1,0 +1,104 @@
+set shell := ["bash", "-euo", "pipefail", "-c"]
+
+default:
+    @just --list
+
+# Verify development environment
+doctor:
+    @echo "=== Moto Dev Center ==="
+    @echo "Workspace: $(pwd)"
+    @echo "User: $(whoami)"
+    @branch=$(git branch --show-current 2>/dev/null || true); echo "Branch: ${branch:-unknown}"
+    @echo ""
+    @set -uo pipefail; \
+    missing=0; \
+    check_tool() { \
+        local label="$1"; shift; \
+        if ! command -v "$1" >/dev/null 2>&1; then \
+            echo "MISSING: $label" >&2; \
+            missing=1; \
+            return 0; \
+        fi; \
+        local version; \
+        version="$("$@" 2>&1 | head -n 1)" || version="version check failed"; \
+        printf "%-14s %s\n" "$label" "$version"; \
+    }; \
+    check_tool "rustc" rustc --version; \
+    check_tool "cargo" cargo --version; \
+    check_tool "cargo fmt" cargo fmt --version; \
+    check_tool "cargo clippy" cargo clippy --version; \
+    check_tool "node" node --version; \
+    check_tool "npm" npm --version; \
+    check_tool "bun" bun --version; \
+    check_tool "just" just --version; \
+    check_tool "git" git --version; \
+    check_tool "pi" pi --version; \
+    check_tool "openspec" openspec --version; \
+    check_tool "sqlite3" sqlite3 --version; \
+    echo ""; \
+    if [ "$missing" -ne 0 ]; then \
+        echo "Development environment incomplete: install the missing tools above." >&2; \
+        exit 1; \
+    fi; \
+    echo "Development environment OK"
+
+# Prepare local workspace dependencies
+setup:
+    cargo fetch
+    cd web && bun install
+
+# Run API and web development servers together
+dev:
+    @echo "Starting Moto Dev Center API and web on Ctrl-C to stop both..."
+    @cargo run -p moto-dev-center-api & api_pid=$!; \
+    (cd web && exec bun run dev -- --host 0.0.0.0) & web_pid=$!; \
+    cleanup() { \
+        trap - INT TERM EXIT; \
+        echo ""; \
+        echo "Stopping development servers..."; \
+        kill -TERM "$api_pid" "$web_pid" 2>/dev/null || true; \
+        wait "$api_pid" "$web_pid" 2>/dev/null || true; \
+    }; \
+    trap cleanup INT TERM EXIT; \
+    wait -n "$api_pid" "$web_pid"
+
+# Run the Rust API development server
+dev-api:
+    cargo run -p moto-dev-center-api
+
+# Run the SvelteKit web development server
+dev-web:
+    cd web && bun run dev -- --host 0.0.0.0
+
+# Format Rust and frontend code
+fmt:
+    cargo fmt --all
+    cd web && bun run format
+
+# Run non-mutating lint and static checks
+lint:
+    cargo clippy --workspace --all-targets -- -D warnings
+    cd web && bun run lint
+    cd web && bun run check
+
+# Run backend tests and frontend checks
+test:
+    cargo test --workspace
+    cd web && bun run check
+
+# Run the full non-mutating quality gate
+check:
+    cargo fmt --all -- --check
+    cd web && bun run format:check
+    just lint
+    just test
+
+# Build the release backend and static frontend
+build:
+    cargo build --workspace --release
+    cd web && bun run build
+
+# Remove generated build artifacts
+clean:
+    cargo clean
+    rm -rf web/build web/.svelte-kit

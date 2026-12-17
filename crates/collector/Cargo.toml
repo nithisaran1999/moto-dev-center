@@ -1,0 +1,8 @@
+[package]
+name = "moto-dev-center-collector"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Reserved host collection boundary for Moto Dev Center (no collectors implemented yet)"
+
