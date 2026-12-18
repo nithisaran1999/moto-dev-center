@@ -33,6 +33,12 @@ pub const AGENT_MAX_RECORDS_ENV: &str = "MOTO_AGENT_MAX_RECORDS";
 pub const AGENT_MAX_FILE_BYTES_ENV: &str = "MOTO_AGENT_MAX_FILE_BYTES";
 /// Environment variable overriding the agent collection time budget in milliseconds.
 pub const AGENT_TIMEOUT_MS_ENV: &str = "MOTO_AGENT_TIMEOUT_MS";
+/// Environment variable overriding maximum processed OpenSpec changes.
+pub const OPENSPEC_MAX_CHANGES_ENV: &str = "MOTO_OPENSPEC_MAX_CHANGES";
+/// Environment variable overriding maximum bytes read from an OpenSpec task file.
+pub const OPENSPEC_MAX_FILE_BYTES_ENV: &str = "MOTO_OPENSPEC_MAX_FILE_BYTES";
+/// Environment variable overriding the OpenSpec collection time budget in milliseconds.
+pub const OPENSPEC_TIMEOUT_MS_ENV: &str = "MOTO_OPENSPEC_TIMEOUT_MS";
 
 /// Default maximum directory traversal depth below each configured root.
 pub const DEFAULT_DISCOVERY_MAX_DEPTH: usize = 4;
@@ -52,6 +58,12 @@ pub const DEFAULT_AGENT_MAX_RECORDS: usize = 200;
 pub const DEFAULT_AGENT_MAX_FILE_BYTES: usize = 4096;
 /// Default agent collection time budget in milliseconds.
 pub const DEFAULT_AGENT_TIMEOUT_MS: u64 = 250;
+/// Default maximum number of OpenSpec changes processed per snapshot.
+pub const DEFAULT_OPENSPEC_MAX_CHANGES: usize = 200;
+/// Default maximum OpenSpec task file bytes read per change.
+pub const DEFAULT_OPENSPEC_MAX_FILE_BYTES: usize = 32_768;
+/// Default OpenSpec collection time budget in milliseconds.
+pub const DEFAULT_OPENSPEC_TIMEOUT_MS: u64 = 750;
 
 /// Bounded discovery limits.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,6 +112,12 @@ pub struct Config {
     pub agent_max_file_bytes: usize,
     /// Agent collection time budget.
     pub agent_timeout: Duration,
+    /// Maximum OpenSpec changes processed per snapshot.
+    pub openspec_max_changes: usize,
+    /// Maximum OpenSpec task file bytes read per change.
+    pub openspec_max_file_bytes: usize,
+    /// OpenSpec collection time budget.
+    pub openspec_timeout: Duration,
 }
 
 /// Error returned when collector configuration is invalid.
@@ -140,7 +158,10 @@ impl Config {
         let agent_max_records = env::var(AGENT_MAX_RECORDS_ENV).ok();
         let agent_max_file_bytes = env::var(AGENT_MAX_FILE_BYTES_ENV).ok();
         let agent_timeout_ms = env::var(AGENT_TIMEOUT_MS_ENV).ok();
-        Self::from_full_values(
+        let openspec_max_changes = env::var(OPENSPEC_MAX_CHANGES_ENV).ok();
+        let openspec_max_file_bytes = env::var(OPENSPEC_MAX_FILE_BYTES_ENV).ok();
+        let openspec_timeout_ms = env::var(OPENSPEC_TIMEOUT_MS_ENV).ok();
+        Self::from_complete_values(
             socket.as_deref(),
             roots.as_deref(),
             gitlab_hosts.as_deref(),
@@ -154,6 +175,9 @@ impl Config {
             agent_max_records.as_deref(),
             agent_max_file_bytes.as_deref(),
             agent_timeout_ms.as_deref(),
+            openspec_max_changes.as_deref(),
+            openspec_max_file_bytes.as_deref(),
+            openspec_timeout_ms.as_deref(),
         )
     }
 
@@ -206,6 +230,46 @@ impl Config {
         agent_max_records: Option<&str>,
         agent_max_file_bytes: Option<&str>,
         agent_timeout_ms: Option<&str>,
+    ) -> Result<Self, ConfigError> {
+        Self::from_complete_values(
+            socket_path,
+            project_roots,
+            gitlab_hosts,
+            max_depth,
+            max_entries,
+            max_projects,
+            timeout_ms,
+            agent_status_dir,
+            agent_stale_after_secs,
+            agent_retention_secs,
+            agent_max_records,
+            agent_max_file_bytes,
+            agent_timeout_ms,
+            None,
+            None,
+            None,
+        )
+    }
+
+    /// Build configuration from optional raw environment values including OpenSpec bounds.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_complete_values(
+        socket_path: Option<&str>,
+        project_roots: Option<&str>,
+        gitlab_hosts: Option<&str>,
+        max_depth: Option<&str>,
+        max_entries: Option<&str>,
+        max_projects: Option<&str>,
+        timeout_ms: Option<&str>,
+        agent_status_dir: Option<&str>,
+        agent_stale_after_secs: Option<&str>,
+        agent_retention_secs: Option<&str>,
+        agent_max_records: Option<&str>,
+        agent_max_file_bytes: Option<&str>,
+        agent_timeout_ms: Option<&str>,
+        openspec_max_changes: Option<&str>,
+        openspec_max_file_bytes: Option<&str>,
+        openspec_timeout_ms: Option<&str>,
     ) -> Result<Self, ConfigError> {
         let socket_path = match socket_path {
             Some(value) if value.trim().is_empty() => {
@@ -270,6 +334,21 @@ impl Config {
                 DEFAULT_DISCOVERY_TIMEOUT_MS,
             )?),
         };
+        let openspec_max_changes = parse_positive_usize(
+            openspec_max_changes,
+            OPENSPEC_MAX_CHANGES_ENV,
+            DEFAULT_OPENSPEC_MAX_CHANGES,
+        )?;
+        let openspec_max_file_bytes = parse_positive_usize(
+            openspec_max_file_bytes,
+            OPENSPEC_MAX_FILE_BYTES_ENV,
+            DEFAULT_OPENSPEC_MAX_FILE_BYTES,
+        )?;
+        let openspec_timeout = Duration::from_millis(parse_positive_u64(
+            openspec_timeout_ms,
+            OPENSPEC_TIMEOUT_MS_ENV,
+            DEFAULT_OPENSPEC_TIMEOUT_MS,
+        )?);
 
         Ok(Self {
             socket_path,
@@ -282,6 +361,9 @@ impl Config {
             agent_max_records,
             agent_max_file_bytes,
             agent_timeout,
+            openspec_max_changes,
+            openspec_max_file_bytes,
+            openspec_timeout,
         })
     }
 
@@ -460,6 +542,69 @@ mod tests {
             config.agent_timeout,
             Duration::from_millis(DEFAULT_AGENT_TIMEOUT_MS)
         );
+        assert_eq!(config.openspec_max_changes, DEFAULT_OPENSPEC_MAX_CHANGES);
+        assert_eq!(
+            config.openspec_max_file_bytes,
+            DEFAULT_OPENSPEC_MAX_FILE_BYTES
+        );
+        assert_eq!(
+            config.openspec_timeout,
+            Duration::from_millis(DEFAULT_OPENSPEC_TIMEOUT_MS)
+        );
+    }
+
+    #[test]
+    fn accepts_openspec_overrides_and_rejects_invalid_values() {
+        let config = Config::from_complete_values(
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("50"),
+            Some("16384"),
+            Some("400"),
+        )
+        .expect("openspec overrides are valid");
+        assert_eq!(config.openspec_max_changes, 50);
+        assert_eq!(config.openspec_max_file_bytes, 16384);
+        assert_eq!(config.openspec_timeout, Duration::from_millis(400));
+
+        let cases = [
+            (Some("0"), None, None, OPENSPEC_MAX_CHANGES_ENV),
+            (None, Some("-1"), None, OPENSPEC_MAX_FILE_BYTES_ENV),
+            (None, None, Some("many"), OPENSPEC_TIMEOUT_MS_ENV),
+        ];
+        for (max_changes, max_file_bytes, timeout_ms, env_name) in cases {
+            let error = Config::from_complete_values(
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                max_changes,
+                max_file_bytes,
+                timeout_ms,
+            )
+            .expect_err("invalid openspec override is rejected");
+            assert!(error.to_string().contains(env_name));
+        }
     }
 
     #[test]

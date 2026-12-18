@@ -7,9 +7,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use moto_dev_center_core::{
-    AgentMonitoringSnapshot, HostSnapshot, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, PROTOCOL_VERSION,
-    ProjectDiscoverySnapshot, ProtocolErrorCode, ProtocolMethod, ProtocolRequest, ProtocolResponse,
-    ProtocolResult,
+    AgentMonitoringSnapshot, HostSnapshot, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, OpenSpecSnapshot,
+    PROTOCOL_VERSION, ProjectDiscoverySnapshot, ProtocolErrorCode, ProtocolMethod, ProtocolRequest,
+    ProtocolResponse, ProtocolResult,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
@@ -114,6 +114,14 @@ impl CollectorClient {
         }
     }
 
+    /// Fetch one OpenSpec progress snapshot using protocol version 1.
+    pub async fn fetch_openspec(&self) -> Result<OpenSpecSnapshot, CollectorClientError> {
+        match tokio::time::timeout(self.request_timeout, self.fetch_openspec_inner()).await {
+            Ok(result) => result,
+            Err(_) => Err(CollectorClientError::Timeout),
+        }
+    }
+
     async fn fetch_snapshot_inner(&self) -> Result<HostSnapshot, CollectorClientError> {
         let response = self.request(ProtocolMethod::GetSnapshot).await?;
         match response.result {
@@ -155,6 +163,22 @@ impl CollectorClient {
             } => Ok(agents),
             ProtocolResult::Ok { .. } => Err(CollectorClientError::InvalidResponse(
                 "protocol response did not include an agent snapshot".to_owned(),
+            )),
+            ProtocolResult::Error { code, message } => {
+                Err(CollectorClientError::Protocol { code, message })
+            }
+        }
+    }
+
+    async fn fetch_openspec_inner(&self) -> Result<OpenSpecSnapshot, CollectorClientError> {
+        let response = self.request(ProtocolMethod::GetOpenspec).await?;
+        match response.result {
+            ProtocolResult::Ok {
+                openspec: Some(openspec),
+                ..
+            } => Ok(*openspec),
+            ProtocolResult::Ok { .. } => Err(CollectorClientError::InvalidResponse(
+                "protocol response did not include an OpenSpec snapshot".to_owned(),
             )),
             ProtocolResult::Error { code, message } => {
                 Err(CollectorClientError::Protocol { code, message })

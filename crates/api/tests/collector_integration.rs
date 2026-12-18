@@ -8,18 +8,24 @@ use moto_dev_center_api::agents::{AgentCache, refresh_agents_once, spawn_agent_r
 use moto_dev_center_api::collector::{
     CollectorCache, CollectorClient, CollectorClientError, refresh_once, spawn_refresh_task,
 };
+use moto_dev_center_api::openspec::{
+    OpenSpecCache, refresh_openspec_once, spawn_openspec_refresh_task,
+};
 use moto_dev_center_api::projects::{
     ProjectCache, refresh_projects_once, spawn_project_refresh_task,
 };
 use moto_dev_center_api::{
     CollectorConfig, app_with_all_caches, app_with_caches, app_with_collector,
+    app_with_complete_caches,
 };
 use moto_dev_center_core::{
     AgentIntegration, AgentIntegrationKind, AgentIntegrationStatus, AgentMonitoringSnapshot,
     AgentRecord, AgentState, AgentWorkspaceAssociation, AgentWorkspaceMatch, CollectionEnvironment,
-    DiscoveredProject, HostSnapshot, MAX_RESPONSE_BYTES, ProjectDiscoverySnapshot, ProjectWorktree,
-    ProtocolErrorCode, ProtocolMethod, ProtocolRequest, ProtocolResponse, ProtocolResult,
-    RemoteInfo, RemoteProvider, SnapshotFreshness, WorkingTreeStatus,
+    DiscoveredProject, HostSnapshot, MAX_RESPONSE_BYTES, OpenSpecArtifactAvailability,
+    OpenSpecChange, OpenSpecChangeState, OpenSpecSnapshot, OpenSpecWorkspaceAssociation,
+    OpenSpecWorkspaceKind, ProjectDiscoverySnapshot, ProjectWorktree, ProtocolErrorCode,
+    ProtocolMethod, ProtocolRequest, ProtocolResponse, ProtocolResult, RemoteInfo, RemoteProvider,
+    SnapshotFreshness, WorkingTreeStatus,
 };
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -151,6 +157,9 @@ async fn handle_fake_connection(mut stream: UnixStream, behavior: FakeBehavior) 
                 Some(ProtocolMethod::GetAgents) => {
                     ProtocolResponse::ok_agents(request_id.unwrap_or_default(), sample_agents())
                 }
+                Some(ProtocolMethod::GetOpenspec) => {
+                    ProtocolResponse::ok_openspec(request_id.unwrap_or_default(), sample_openspec())
+                }
                 _ => ProtocolResponse::ok(request_id.unwrap_or_default(), snapshot),
             };
             write_protocol_response(&mut stream, &response).await;
@@ -166,6 +175,11 @@ async fn handle_fake_connection(mut stream: UnixStream, behavior: FakeBehavior) 
                     request_id,
                     ProtocolErrorCode::UnsupportedMethod,
                     "unsupported method \"get_agents\"",
+                ),
+                Some(ProtocolMethod::GetOpenspec) => ProtocolResponse::error(
+                    request_id,
+                    ProtocolErrorCode::UnsupportedMethod,
+                    "unsupported method \"get_openspec\"",
                 ),
                 _ => ProtocolResponse::ok(request_id.unwrap_or_default(), snapshot),
             };
@@ -189,6 +203,7 @@ async fn handle_fake_connection(mut stream: UnixStream, behavior: FakeBehavior) 
                     snapshot: Some(sample_snapshot()),
                     projects: None,
                     agents: None,
+                    openspec: None,
                 },
             };
             write_protocol_response(&mut stream, &response).await;
@@ -257,6 +272,35 @@ fn sample_projects() -> ProjectDiscoverySnapshot {
                     has_conflicts: false,
                 },
             }],
+        }],
+        truncated: false,
+    }
+}
+
+fn sample_openspec() -> OpenSpecSnapshot {
+    OpenSpecSnapshot {
+        collected_at_unix_ms: 1_700_000_000_000,
+        environment: CollectionEnvironment::Container,
+        changes: vec![OpenSpecChange {
+            name: "add-demo".to_owned(),
+            state: OpenSpecChangeState::Implementation,
+            artifacts: OpenSpecArtifactAvailability {
+                proposal: true,
+                design: true,
+                specs: true,
+                tasks: true,
+            },
+            total_tasks: 4,
+            completed_tasks: 2,
+            progress_percent: 50,
+            workspace: OpenSpecWorkspaceAssociation {
+                project_name: "demo".to_owned(),
+                project_path: "/tmp/demo".to_owned(),
+                workspace_path: "/tmp/demo-worktree".to_owned(),
+                workspace_kind: OpenSpecWorkspaceKind::LinkedWorktree,
+                branch: Some("feature".to_owned()),
+                detached_head: false,
+            },
         }],
         truncated: false,
     }
@@ -790,6 +834,109 @@ async fn client_fetches_agents_and_surfaces_errors() {
 }
 
 #[tokio::test]
+async fn client_fetches_openspec_and_surfaces_errors() {
+    let success =
+        FakeServer::start("openspec-success", FakeBehavior::Success(sample_snapshot())).await;
+    let client = CollectorClient::new(success.path(), Duration::from_millis(300));
+    let openspec = client
+        .fetch_openspec()
+        .await
+        .expect("openspec fetch succeeds");
+    assert_eq!(openspec.changes.len(), 1);
+    assert_eq!(openspec.changes[0].name, "add-demo");
+    assert_eq!(openspec.changes[0].progress_percent, 50);
+    assert_eq!(openspec.environment, CollectionEnvironment::Container);
+    assert_eq!(
+        client
+            .fetch_snapshot()
+            .await
+            .expect("snapshot still works")
+            .hostname,
+        "container-test-host"
+    );
+    assert_eq!(
+        client
+            .fetch_projects()
+            .await
+            .expect("projects still works")
+            .projects
+            .len(),
+        1
+    );
+    assert_eq!(
+        client
+            .fetch_agents()
+            .await
+            .expect("agents still works")
+            .agents
+            .len(),
+        1
+    );
+    success.stop().await;
+
+    let legacy = FakeServer::start(
+        "openspec-legacy",
+        FakeBehavior::LegacyCollector(sample_snapshot()),
+    )
+    .await;
+    let legacy_client = CollectorClient::new(legacy.path(), Duration::from_millis(300));
+    let error = legacy_client
+        .fetch_openspec()
+        .await
+        .expect_err("legacy collector rejects openspec method");
+    assert!(matches!(
+        error,
+        CollectorClientError::Protocol {
+            code: ProtocolErrorCode::UnsupportedMethod,
+            ..
+        }
+    ));
+    assert_eq!(
+        legacy_client
+            .fetch_snapshot()
+            .await
+            .expect("legacy snapshot works")
+            .hostname,
+        "container-test-host"
+    );
+    legacy.stop().await;
+
+    let timeout_server = FakeServer::start(
+        "openspec-timeout",
+        FakeBehavior::Silent(Duration::from_millis(500)),
+    )
+    .await;
+    let timeout_client = CollectorClient::new(timeout_server.path(), Duration::from_millis(50));
+    assert!(matches!(
+        timeout_client.fetch_openspec().await.expect_err("timeout"),
+        CollectorClientError::Timeout
+    ));
+    timeout_server.stop().await;
+
+    let malformed = FakeServer::start("openspec-malformed", FakeBehavior::Malformed).await;
+    let malformed_client = CollectorClient::new(malformed.path(), Duration::from_millis(300));
+    assert!(matches!(
+        malformed_client
+            .fetch_openspec()
+            .await
+            .expect_err("malformed"),
+        CollectorClientError::InvalidResponse(_)
+    ));
+    malformed.stop().await;
+
+    let oversized = FakeServer::start("openspec-oversized", FakeBehavior::Oversized).await;
+    let oversized_client = CollectorClient::new(oversized.path(), Duration::from_millis(300));
+    assert!(matches!(
+        oversized_client
+            .fetch_openspec()
+            .await
+            .expect_err("oversized"),
+        CollectorClientError::ResponseTooLarge
+    ));
+    oversized.stop().await;
+}
+
+#[tokio::test]
 async fn agent_refresh_flow_reports_states_and_retains_cache() {
     let server =
         FakeServer::start("agents-refresh", FakeBehavior::Success(sample_snapshot())).await;
@@ -888,6 +1035,203 @@ async fn legacy_collector_leaves_agents_unavailable_without_breaking_other_statu
     assert!(agent_body["snapshot"].is_null());
 
     legacy.stop().await;
+}
+
+#[tokio::test]
+async fn openspec_refresh_flow_reports_states_and_retains_cache() {
+    let server =
+        FakeServer::start("openspec-refresh", FakeBehavior::Success(sample_snapshot())).await;
+    let collector_cache = CollectorCache::new(Duration::from_secs(30));
+    let project_cache = ProjectCache::new(Duration::from_secs(30));
+    let agent_cache = AgentCache::new(Duration::from_secs(30));
+    let openspec_cache = OpenSpecCache::new(Duration::from_secs(30));
+    let client = CollectorClient::new(server.path(), Duration::from_millis(300));
+
+    refresh_openspec_once(&client, &openspec_cache).await;
+    let status = openspec_cache.status().await;
+    assert!(status.collector.connected);
+    assert_eq!(status.freshness, SnapshotFreshness::Fresh);
+    assert!(status.collector.last_error.is_none());
+    assert_eq!(
+        status
+            .snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.changes.len()),
+        Some(1)
+    );
+
+    let router = app_with_complete_caches(
+        collector_cache.clone(),
+        project_cache.clone(),
+        agent_cache.clone(),
+        openspec_cache.clone(),
+    );
+    let (code, body) = get_json(router.clone(), "/api/openspec").await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(body["collector"]["connected"], true);
+    assert_eq!(body["freshness"], "fresh");
+    assert_eq!(body["snapshot"]["environment"], "container");
+    assert_eq!(body["snapshot"]["changes"][0]["name"], "add-demo");
+    assert_eq!(body["snapshot"]["changes"][0]["progress_percent"], 50);
+    let (host_code, host_body) = get_json(router.clone(), "/api/collector/status").await;
+    assert_eq!(host_code, StatusCode::OK);
+    assert_eq!(host_body["freshness"], "unavailable");
+    let (health_code, health) = get_json(router, "/api/health").await;
+    assert_eq!(health_code, StatusCode::OK);
+    assert_eq!(health["status"], "ok");
+
+    server.stop().await;
+    refresh_openspec_once(&client, &openspec_cache).await;
+    let status = openspec_cache.status().await;
+    assert!(!status.collector.connected);
+    assert!(status.collector.last_error.is_some());
+    assert_eq!(status.freshness, SnapshotFreshness::Fresh);
+    assert!(status.snapshot.is_some());
+
+    let stale = openspec_cache
+        .status_at(SystemTime::now() + Duration::from_secs(31))
+        .await;
+    assert_eq!(stale.freshness, SnapshotFreshness::Stale);
+    assert!(stale.snapshot.is_some());
+
+    let router =
+        app_with_complete_caches(collector_cache, project_cache, agent_cache, openspec_cache);
+    let (code, body) = get_json(router, "/api/openspec").await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(body["collector"]["connected"], false);
+    assert!(body["collector"]["last_error"].is_string());
+    assert_eq!(body["snapshot"]["changes"][0]["name"], "add-demo");
+}
+
+async fn assert_openspec_refresh_failure(
+    server: FakeServer,
+    timeout: Duration,
+    expected_fragment: &str,
+) {
+    let client = CollectorClient::new(server.path(), timeout);
+    let cache = OpenSpecCache::new(Duration::from_secs(30));
+    refresh_openspec_once(&client, &cache).await;
+    let status = cache.status().await;
+    assert!(!status.collector.connected);
+    assert!(
+        status
+            .collector
+            .last_error
+            .as_deref()
+            .is_some_and(|error| error.contains(expected_fragment)),
+        "expected error containing {expected_fragment:?}, got {:?}",
+        status.collector.last_error
+    );
+    assert_eq!(status.freshness, SnapshotFreshness::Unavailable);
+    assert!(status.snapshot.is_none());
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn openspec_refresh_records_timeout_malformed_oversized_and_unsupported_failures() {
+    assert_openspec_refresh_failure(
+        FakeServer::start(
+            "openspec-timeout-refresh",
+            FakeBehavior::Silent(Duration::from_millis(200)),
+        )
+        .await,
+        Duration::from_millis(50),
+        "timed out",
+    )
+    .await;
+    assert_openspec_refresh_failure(
+        FakeServer::start("openspec-malformed-refresh", FakeBehavior::Malformed).await,
+        Duration::from_millis(300),
+        "invalid collector response",
+    )
+    .await;
+    assert_openspec_refresh_failure(
+        FakeServer::start("openspec-oversized-refresh", FakeBehavior::Oversized).await,
+        Duration::from_millis(300),
+        "size limit",
+    )
+    .await;
+    assert_openspec_refresh_failure(
+        FakeServer::start(
+            "openspec-legacy-refresh",
+            FakeBehavior::LegacyCollector(sample_snapshot()),
+        )
+        .await,
+        Duration::from_millis(300),
+        "unsupported_method",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn legacy_collector_leaves_openspec_unavailable_without_breaking_other_status() {
+    let legacy = FakeServer::start(
+        "openspec-legacy-flow",
+        FakeBehavior::LegacyCollector(sample_snapshot()),
+    )
+    .await;
+    let collector_cache = CollectorCache::new(Duration::from_secs(30));
+    let project_cache = ProjectCache::new(Duration::from_secs(30));
+    let agent_cache = AgentCache::new(Duration::from_secs(30));
+    let openspec_cache = OpenSpecCache::new(Duration::from_secs(30));
+    let client = CollectorClient::new(legacy.path(), Duration::from_millis(300));
+
+    refresh_once(&client, &collector_cache).await;
+    refresh_projects_once(&client, &project_cache).await;
+    refresh_agents_once(&client, &agent_cache).await;
+    refresh_openspec_once(&client, &openspec_cache).await;
+
+    let host_status = collector_cache.status().await;
+    assert!(host_status.collector.connected);
+    assert_eq!(host_status.freshness, SnapshotFreshness::Fresh);
+    let openspec_status = openspec_cache.status().await;
+    assert!(!openspec_status.collector.connected);
+    assert!(openspec_status.collector.last_error.is_some());
+    assert_eq!(openspec_status.freshness, SnapshotFreshness::Unavailable);
+    assert!(openspec_status.snapshot.is_none());
+
+    let router =
+        app_with_complete_caches(collector_cache, project_cache, agent_cache, openspec_cache);
+    let (host_code, host_body) = get_json(router.clone(), "/api/collector/status").await;
+    assert_eq!(host_code, StatusCode::OK);
+    assert_eq!(host_body["collector"]["connected"], true);
+    let (openspec_code, openspec_body) = get_json(router.clone(), "/api/openspec").await;
+    assert_eq!(openspec_code, StatusCode::OK);
+    assert_eq!(openspec_body["freshness"], "unavailable");
+    assert!(openspec_body["snapshot"].is_null());
+    let (projects_code, _) = get_json(router.clone(), "/api/projects").await;
+    assert_eq!(projects_code, StatusCode::OK);
+    let (agents_code, _) = get_json(router.clone(), "/api/agents").await;
+    assert_eq!(agents_code, StatusCode::OK);
+    let (health_code, _) = get_json(router, "/api/health").await;
+    assert_eq!(health_code, StatusCode::OK);
+
+    legacy.stop().await;
+}
+
+#[tokio::test]
+async fn openspec_refresh_task_handles_missing_collector_and_stops_on_abort() {
+    let socket = TempSocket::new("openspec-absent");
+    let cache = OpenSpecCache::new(Duration::from_secs(30));
+    let client = CollectorClient::new(socket.path(), Duration::from_millis(100));
+    let handle = spawn_openspec_refresh_task(client, cache.clone(), Duration::from_millis(20));
+
+    let mut attempted = false;
+    for _ in 0..50 {
+        let status = cache.status().await;
+        if status.collector.last_attempt_unix_ms.is_some() {
+            attempted = true;
+            assert!(!status.collector.connected);
+            assert!(status.collector.last_error.is_some());
+            assert_eq!(status.freshness, SnapshotFreshness::Unavailable);
+            assert!(status.snapshot.is_none());
+            break;
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+    assert!(attempted, "openspec refresh task records failed attempt");
+    handle.abort();
+    let _ = handle.await;
 }
 
 #[tokio::test]

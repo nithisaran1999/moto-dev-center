@@ -6,7 +6,7 @@ This repository is Moto Dev Center, a private self-hosted Developer Control Plan
 
 - `crates/core` — shared domain contracts and service metadata
 - `crates/api` — HTTP interface, configuration, logging, graceful shutdown, tests
-- `crates/collector` — read-only host collector library and `moto-collector` executable (fixed local reads, configured-root Git discovery, and validated restricted-directory agent metadata only; no shell, Docker/tmux sockets, Workmux/tmux/Docker monitoring, or Pi transcript/prompt/credential/model-output reads)
+- `crates/collector` — read-only host collector library and `moto-collector` executable (fixed local reads, configured-root Git discovery, bounded OpenSpec progress metadata, and validated restricted-directory agent metadata only; no OpenSpec CLI/shell, Docker/tmux sockets, Workmux/tmux/Docker monitoring, OpenSpec file mutation or content reads, or Pi transcript/prompt/credential/model-output reads)
 - `web/` — SvelteKit + Svelte 5 + TypeScript SPA (Bun-managed)
 - `docs/` — architecture and project documentation
 - `openspec/` — OpenSpec configuration, main specs, and in-flight changes
@@ -33,7 +33,7 @@ This repository is Moto Dev Center, a private self-hosted Developer Control Plan
 
 - Keep the architecture a modular monolith; do not introduce microservices or a message broker.
 - Do not add Redis or PostgreSQL. SQLx + SQLite is the intended future persistence stack, not yet initialized.
-- The collector is limited to read-only basic host information (hostname, OS, uptime, timestamp, and `host`/`container` provenance) from fixed local files, read-only Git project discovery from explicitly configured roots, and validated direct metadata files from the explicitly configured restricted agent bridge directory. Do not add arbitrary shell execution, external command invocation, network access, Docker socket access, host tmux socket access, Workmux/tmux/Docker monitoring, or Pi session/transcript/prompt/credential/model-output reads.
+- The collector is limited to read-only basic host information (hostname, OS, uptime, timestamp, and `host`/`container` provenance) from fixed local files, read-only Git project discovery from explicitly configured roots, bounded metadata-only OpenSpec change progress from discovered workspaces, and validated direct metadata files from the explicitly configured restricted agent bridge directory. Do not add arbitrary shell execution, OpenSpec CLI invocation, external command invocation, network access, repository/OpenSpec file modification, Docker socket access, host tmux socket access, Workmux/tmux/Docker monitoring, or Pi session/transcript/prompt/credential/model-output reads. OpenSpec collection must never read proposal, design, specification, or task descriptions, expose private document contents, follow symlinks outside authorized workspace roots, or treat completed tasks as proof of a merge.
 - The collector socket's current `0600` user-only permissions are a development/single-user limitation. Do not weaken them. Production use with separate API and collector service users requires the restricted group-based access documented in `docs/architecture.md` and is deferred to a future secure deployment change; never make the socket world-accessible.
 - Never present container-collected data as actual host data; preserve `environment` provenance (`host` or `container`) in snapshots and API status responses.
 - Do not mount the Docker socket or host tmux socket into the DevContainer. Do not require Docker access inside the container.

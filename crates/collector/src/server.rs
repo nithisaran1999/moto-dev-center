@@ -17,8 +17,10 @@ use tokio::time::timeout;
 
 use crate::agents::AgentMonitoringConfig;
 use crate::discovery::ProjectDiscoveryConfig;
+use crate::openspec::OpenSpecCollectionConfig;
 use crate::protocol::{
-    ReadLineError, encode_response, log_response, process_request_with_configs, read_bounded_line,
+    ReadLineError, encode_response, log_response, process_request_with_all_configs,
+    read_bounded_line,
 };
 
 /// Default per-connection I/O timeout.
@@ -39,6 +41,8 @@ pub struct ServerConfig {
     pub project_discovery: ProjectDiscoveryConfig,
     /// Agent monitoring configuration applied to agent requests.
     pub agent_monitoring: AgentMonitoringConfig,
+    /// OpenSpec collection configuration applied to OpenSpec requests.
+    pub openspec_collection: OpenSpecCollectionConfig,
 }
 
 impl ServerConfig {
@@ -51,6 +55,7 @@ impl ServerConfig {
             drain_timeout: DEFAULT_DRAIN_TIMEOUT,
             project_discovery: ProjectDiscoveryConfig::default(),
             agent_monitoring: AgentMonitoringConfig::default(),
+            openspec_collection: OpenSpecCollectionConfig::default(),
         }
     }
 
@@ -79,6 +84,16 @@ impl ServerConfig {
     #[must_use]
     pub fn with_agent_monitoring(mut self, agent_monitoring: AgentMonitoringConfig) -> Self {
         self.agent_monitoring = agent_monitoring;
+        self
+    }
+
+    /// Configure bounded OpenSpec collection.
+    #[must_use]
+    pub fn with_openspec_collection(
+        mut self,
+        openspec_collection: OpenSpecCollectionConfig,
+    ) -> Self {
+        self.openspec_collection = openspec_collection;
         self
     }
 }
@@ -147,6 +162,7 @@ pub struct CollectorServer {
     drain_timeout: Duration,
     project_discovery: ProjectDiscoveryConfig,
     agent_monitoring: AgentMonitoringConfig,
+    openspec_collection: OpenSpecCollectionConfig,
 }
 
 impl CollectorServer {
@@ -242,6 +258,7 @@ impl CollectorServer {
             drain_timeout: config.drain_timeout,
             project_discovery: config.project_discovery.clone(),
             agent_monitoring: config.agent_monitoring.clone(),
+            openspec_collection: config.openspec_collection.clone(),
         })
     }
 
@@ -263,6 +280,7 @@ impl CollectorServer {
             drain_timeout,
             project_discovery,
             agent_monitoring,
+            openspec_collection,
         } = self;
         let mut tasks = JoinSet::new();
         let mut shutdown = std::pin::pin!(shutdown);
@@ -281,6 +299,7 @@ impl CollectorServer {
                                 io_timeout,
                                 project_discovery.clone(),
                                 agent_monitoring.clone(),
+                                openspec_collection.clone(),
                             ));
                         }
                         Err(error) => {
@@ -329,10 +348,16 @@ async fn handle_connection(
     io_timeout: Duration,
     project_discovery: ProjectDiscoveryConfig,
     agent_monitoring: AgentMonitoringConfig,
+    openspec_collection: OpenSpecCollectionConfig,
 ) {
     match timeout(
         io_timeout,
-        handle_connection_inner(&mut stream, &project_discovery, &agent_monitoring),
+        handle_connection_inner(
+            &mut stream,
+            &project_discovery,
+            &agent_monitoring,
+            &openspec_collection,
+        ),
     )
     .await
     {
@@ -370,6 +395,7 @@ async fn handle_connection_inner(
     stream: &mut UnixStream,
     project_discovery: &ProjectDiscoveryConfig,
     agent_monitoring: &AgentMonitoringConfig,
+    openspec_collection: &OpenSpecCollectionConfig,
 ) -> Result<(), ConnectionError> {
     let request_bytes = match read_bounded_line(stream, MAX_REQUEST_BYTES).await {
         Ok(bytes) => bytes,
@@ -391,8 +417,12 @@ async fn handle_connection_inner(
         Err(ReadLineError::Io(error)) => return Err(ConnectionError::Io(error)),
     };
 
-    let response =
-        process_request_with_configs(&request_bytes, project_discovery, agent_monitoring);
+    let response = process_request_with_all_configs(
+        &request_bytes,
+        project_discovery,
+        agent_monitoring,
+        openspec_collection,
+    );
     log_response(&response);
     write_response(stream, &response).await
 }

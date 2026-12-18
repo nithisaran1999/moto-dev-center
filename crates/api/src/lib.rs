@@ -7,14 +7,15 @@ pub mod agents;
 pub mod collector;
 pub mod config;
 pub mod logging;
+pub mod openspec;
 pub mod projects;
 
 use axum::extract::State;
 use axum::routing::get;
 use axum::{Json, Router};
 use moto_dev_center_core::{
-    AgentsStatusResponse, CollectorStatusResponse, HealthResponse, ProjectsStatusResponse,
-    VersionResponse,
+    AgentsStatusResponse, CollectorStatusResponse, HealthResponse, OpenSpecStatusResponse,
+    ProjectsStatusResponse, VersionResponse,
 };
 use tokio::net::TcpListener;
 use tower_http::trace::{DefaultMakeSpan, DefaultOnResponse, TraceLayer};
@@ -24,6 +25,7 @@ pub use agents::AgentCache;
 pub use collector::{CollectorCache, CollectorClient, CollectorConfig};
 pub use config::{Config, ConfigError};
 pub use logging::init_tracing;
+pub use openspec::OpenSpecCache;
 pub use projects::ProjectCache;
 
 #[derive(Clone)]
@@ -31,39 +33,58 @@ struct AppState {
     collector: CollectorCache,
     projects: ProjectCache,
     agents: AgentCache,
+    openspec: OpenSpecCache,
 }
 
-/// Build the API router with offline collector, project, and agent caches.
+/// Build the API router with offline collector, project, agent, and OpenSpec caches.
 pub fn app() -> Router {
     let stale_after = CollectorConfig::default().stale_after;
-    app_with_all_caches(
+    app_with_complete_caches(
         CollectorCache::new(stale_after),
         ProjectCache::new(stale_after),
         AgentCache::new(stale_after),
+        OpenSpecCache::new(stale_after),
     )
 }
 
-/// Build the API router with a specific collector cache and empty project/agent caches.
+/// Build the API router with a specific collector cache and empty domain caches.
 pub fn app_with_collector(cache: CollectorCache) -> Router {
     let stale_after = cache.stale_after();
-    app_with_all_caches(
+    app_with_complete_caches(
         cache,
         ProjectCache::new(stale_after),
         AgentCache::new(stale_after),
+        OpenSpecCache::new(stale_after),
     )
 }
 
-/// Build the API router with specific collector and project caches and an empty agent cache.
+/// Build the API router with specific collector and project caches and empty remaining caches.
 pub fn app_with_caches(collector: CollectorCache, projects: ProjectCache) -> Router {
     let stale_after = collector.stale_after();
-    app_with_all_caches(collector, projects, AgentCache::new(stale_after))
+    app_with_complete_caches(
+        collector,
+        projects,
+        AgentCache::new(stale_after),
+        OpenSpecCache::new(stale_after),
+    )
 }
 
-/// Build the API router with specific collector, project, and agent caches.
+/// Build the API router with specific collector, project, and agent caches and an empty OpenSpec cache.
 pub fn app_with_all_caches(
     collector: CollectorCache,
     projects: ProjectCache,
     agents: AgentCache,
+) -> Router {
+    let stale_after = collector.stale_after();
+    app_with_complete_caches(collector, projects, agents, OpenSpecCache::new(stale_after))
+}
+
+/// Build the API router with specific collector, project, agent, and OpenSpec caches.
+pub fn app_with_complete_caches(
+    collector: CollectorCache,
+    projects: ProjectCache,
+    agents: AgentCache,
+    openspec: OpenSpecCache,
 ) -> Router {
     let trace_layer = TraceLayer::new_for_http()
         .make_span_with(DefaultMakeSpan::new().level(Level::INFO))
@@ -75,11 +96,13 @@ pub fn app_with_all_caches(
         .route("/api/collector/status", get(collector_status))
         .route("/api/projects", get(projects_status))
         .route("/api/agents", get(agents_status))
+        .route("/api/openspec", get(openspec_status))
         .layer(trace_layer)
         .with_state(AppState {
             collector,
             projects,
             agents,
+            openspec,
         })
 }
 
@@ -101,6 +124,10 @@ async fn projects_status(State(state): State<AppState>) -> Json<ProjectsStatusRe
 
 async fn agents_status(State(state): State<AppState>) -> Json<AgentsStatusResponse> {
     Json(state.agents.status().await)
+}
+
+async fn openspec_status(State(state): State<AppState>) -> Json<OpenSpecStatusResponse> {
+    Json(state.openspec.status().await)
 }
 
 /// Resolve when the process receives SIGINT or SIGTERM.
@@ -146,6 +173,7 @@ pub async fn run(config: Config) -> Result<(), String> {
     let cache = CollectorCache::new(collector_config.stale_after);
     let project_cache = ProjectCache::new(collector_config.stale_after);
     let agent_cache = AgentCache::new(collector_config.stale_after);
+    let openspec_cache = OpenSpecCache::new(collector_config.stale_after);
     let client = CollectorClient::new(
         collector_config.socket_path.clone(),
         collector_config.request_timeout,
@@ -175,14 +203,19 @@ pub async fn run(config: Config) -> Result<(), String> {
         collector_config.refresh_interval,
     );
     let agent_refresh_handle = agents::spawn_agent_refresh_task(
-        client,
+        client.clone(),
         agent_cache.clone(),
+        collector_config.refresh_interval,
+    );
+    let openspec_refresh_handle = openspec::spawn_openspec_refresh_task(
+        client,
+        openspec_cache.clone(),
         collector_config.refresh_interval,
     );
 
     let serve_result = axum::serve(
         listener,
-        app_with_all_caches(cache, project_cache, agent_cache),
+        app_with_complete_caches(cache, project_cache, agent_cache, openspec_cache),
     )
     .with_graceful_shutdown(shutdown_signal())
     .await;
@@ -193,6 +226,8 @@ pub async fn run(config: Config) -> Result<(), String> {
     let _ = project_refresh_handle.await;
     agent_refresh_handle.abort();
     let _ = agent_refresh_handle.await;
+    openspec_refresh_handle.abort();
+    let _ = openspec_refresh_handle.await;
     tracing::info!("collector refresh tasks stopped");
 
     serve_result.map_err(|error| format!("server error: {error}"))?;
@@ -210,15 +245,17 @@ mod tests {
     use moto_dev_center_core::{
         AgentIntegration, AgentIntegrationKind, AgentIntegrationStatus, AgentMonitoringSnapshot,
         AgentRecord, AgentState, AgentWorkspaceAssociation, AgentWorkspaceMatch,
-        CollectionEnvironment, DiscoveredProject, HostSnapshot, ProjectDiscoverySnapshot,
-        RemoteInfo, RemoteProvider, SnapshotFreshness, WorkingTreeStatus,
+        CollectionEnvironment, DiscoveredProject, HostSnapshot, OpenSpecArtifactAvailability,
+        OpenSpecChange, OpenSpecChangeState, OpenSpecSnapshot, OpenSpecWorkspaceAssociation,
+        OpenSpecWorkspaceKind, ProjectDiscoverySnapshot, RemoteInfo, RemoteProvider,
+        SnapshotFreshness, WorkingTreeStatus,
     };
     use serde_json::Value;
     use tower::ServiceExt;
 
     use super::{
-        AgentCache, CollectorCache, ProjectCache, app, app_with_all_caches, app_with_caches,
-        app_with_collector,
+        AgentCache, CollectorCache, OpenSpecCache, ProjectCache, app, app_with_all_caches,
+        app_with_caches, app_with_collector, app_with_complete_caches,
     };
 
     async fn get_json_from(router: axum::Router, uri: &str) -> (StatusCode, Value) {
@@ -483,6 +520,116 @@ mod tests {
                 .is_some_and(|age| age >= 10)
         );
         assert_eq!(body["snapshot"]["agents"][0]["state"], "unknown");
+    }
+
+    fn sample_openspec() -> OpenSpecSnapshot {
+        OpenSpecSnapshot {
+            collected_at_unix_ms: 1_700_000_000_000,
+            environment: CollectionEnvironment::Container,
+            changes: vec![OpenSpecChange {
+                name: "add-demo".to_owned(),
+                state: OpenSpecChangeState::Implementation,
+                artifacts: OpenSpecArtifactAvailability {
+                    proposal: true,
+                    design: true,
+                    specs: false,
+                    tasks: true,
+                },
+                total_tasks: 4,
+                completed_tasks: 2,
+                progress_percent: 50,
+                workspace: OpenSpecWorkspaceAssociation {
+                    project_name: "demo".to_owned(),
+                    project_path: "/tmp/demo".to_owned(),
+                    workspace_path: "/tmp/demo-worktree".to_owned(),
+                    workspace_kind: OpenSpecWorkspaceKind::LinkedWorktree,
+                    branch: Some("feature".to_owned()),
+                    detached_head: false,
+                },
+            }],
+            truncated: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn openspec_reports_unavailable_fresh_stale_disconnected_and_excludes_content() {
+        let (status, body) = get_json("/api/openspec").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["collector"]["connected"], false);
+        assert_eq!(body["freshness"], "unavailable");
+        assert!(body["snapshot"].is_null());
+        assert!(body["snapshot_age_seconds"].is_null());
+
+        let collector_cache = CollectorCache::new(Duration::from_secs(30));
+        let project_cache = ProjectCache::new(Duration::from_secs(30));
+        let agent_cache = AgentCache::new(Duration::from_secs(30));
+        let openspec_cache = OpenSpecCache::new(Duration::from_secs(30));
+        let now = SystemTime::now();
+        openspec_cache
+            .record_success_at(sample_openspec(), now)
+            .await;
+
+        let router = app_with_complete_caches(
+            collector_cache.clone(),
+            project_cache.clone(),
+            agent_cache.clone(),
+            openspec_cache.clone(),
+        );
+        let (status, body) = get_json_from(router.clone(), "/api/openspec").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["collector"]["connected"], true);
+        assert_eq!(body["freshness"], "fresh");
+        assert_eq!(body["snapshot"]["environment"], "container");
+        assert_eq!(body["snapshot"]["changes"][0]["name"], "add-demo");
+        assert_eq!(body["snapshot"]["changes"][0]["state"], "implementation");
+        assert_eq!(body["snapshot"]["changes"][0]["progress_percent"], 50);
+        assert_eq!(
+            body["snapshot"]["changes"][0]["workspace"]["workspace_kind"],
+            "linked_worktree"
+        );
+        assert!(body["snapshot_age_seconds"].is_u64());
+        let change_object = body["snapshot"]["changes"][0]
+            .as_object()
+            .expect("change is object");
+        assert!(!change_object.contains_key("description"));
+        assert!(!change_object.contains_key("task_descriptions"));
+        assert!(!change_object.contains_key("specification"));
+
+        let (health_code, health) = get_json_from(router.clone(), "/api/health").await;
+        assert_eq!(health_code, StatusCode::OK);
+        assert_eq!(health["status"], "ok");
+        let (projects_code, projects_body) = get_json_from(router.clone(), "/api/projects").await;
+        assert_eq!(projects_code, StatusCode::OK);
+        assert_eq!(projects_body["freshness"], "unavailable");
+        let (agents_code, agents_body) = get_json_from(router.clone(), "/api/agents").await;
+        assert_eq!(agents_code, StatusCode::OK);
+        assert_eq!(agents_body["freshness"], "unavailable");
+
+        openspec_cache
+            .record_failure_at("collector disconnected", now)
+            .await;
+        let (status, body) = get_json_from(router, "/api/openspec").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["collector"]["connected"], false);
+        assert_eq!(body["collector"]["last_error"], "collector disconnected");
+        assert_eq!(body["freshness"], "fresh");
+        assert_eq!(body["snapshot"]["changes"][0]["name"], "add-demo");
+
+        let old_cache = OpenSpecCache::new(Duration::from_secs(1));
+        let old = SystemTime::now() - Duration::from_secs(10);
+        old_cache.record_success_at(sample_openspec(), old).await;
+        let (status, body) = get_json_from(
+            app_with_complete_caches(collector_cache, project_cache, agent_cache, old_cache),
+            "/api/openspec",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["freshness"], "stale");
+        assert!(
+            body["snapshot_age_seconds"]
+                .as_u64()
+                .is_some_and(|age| age >= 10)
+        );
     }
 
     #[tokio::test]

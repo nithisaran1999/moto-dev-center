@@ -3,8 +3,8 @@
 use std::fmt;
 
 use moto_dev_center_core::{
-    AgentMonitoringSnapshot, MAX_RESPONSE_BYTES, PROTOCOL_VERSION, ProjectDiscoverySnapshot,
-    ProtocolErrorCode, ProtocolResponse, ProtocolResult,
+    AgentMonitoringSnapshot, MAX_RESPONSE_BYTES, OpenSpecSnapshot, PROTOCOL_VERSION,
+    ProjectDiscoverySnapshot, ProtocolErrorCode, ProtocolResponse, ProtocolResult,
 };
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -12,6 +12,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use crate::agents::{AgentMonitoringConfig, collect_agents};
 use crate::discovery::{ProjectDiscoveryConfig, collect_projects};
 use crate::host::collect_snapshot;
+use crate::openspec::{OpenSpecCollectionConfig, collect_openspec};
 
 /// Result of reading a bounded newline-delimited message from a stream.
 #[derive(Debug)]
@@ -102,6 +103,21 @@ pub fn process_request_with_configs(
     discovery: &ProjectDiscoveryConfig,
     agent_monitoring: &AgentMonitoringConfig,
 ) -> ProtocolResponse {
+    process_request_with_all_configs(
+        bytes,
+        discovery,
+        agent_monitoring,
+        &OpenSpecCollectionConfig::default(),
+    )
+}
+
+/// Validate a request and build a protocol response using explicit discovery, agent, and OpenSpec configs.
+pub fn process_request_with_all_configs(
+    bytes: &[u8],
+    discovery: &ProjectDiscoveryConfig,
+    agent_monitoring: &AgentMonitoringConfig,
+    openspec_collection: &OpenSpecCollectionConfig,
+) -> ProtocolResponse {
     let request: RawProtocolRequest = match serde_json::from_slice(bytes) {
         Ok(request) => request,
         Err(_) => {
@@ -157,6 +173,14 @@ pub fn process_request_with_configs(
                 error.to_string(),
             ),
         },
+        "get_openspec" => match collect_openspec(openspec_collection, discovery) {
+            Ok(openspec) => fit_openspec_response(request.request_id, openspec),
+            Err(error) => ProtocolResponse::error(
+                Some(request.request_id),
+                ProtocolErrorCode::CollectionFailed,
+                error.to_string(),
+            ),
+        },
         _ => ProtocolResponse::error(
             Some(request.request_id),
             ProtocolErrorCode::UnsupportedMethod,
@@ -206,6 +230,22 @@ fn fit_agents_response(
         }
         agents.truncated = true;
         return ProtocolResponse::ok_agents(request_id, agents);
+    }
+}
+
+fn fit_openspec_response(request_id: String, mut openspec: OpenSpecSnapshot) -> ProtocolResponse {
+    loop {
+        let response = ProtocolResponse::ok_openspec(request_id.clone(), openspec.clone());
+        match serde_json::to_vec(&response) {
+            Ok(bytes) if bytes.len() <= MAX_RESPONSE_BYTES => return response,
+            _ => {}
+        }
+        if openspec.changes.pop().is_some() {
+            openspec.truncated = true;
+            continue;
+        }
+        openspec.truncated = true;
+        return ProtocolResponse::ok_openspec(request_id, openspec);
     }
 }
 
@@ -277,6 +317,19 @@ pub fn log_response(response: &ProtocolResponse) {
                 agents = agents.agents.len(),
                 integrations = agents.integrations.len(),
                 truncated = agents.truncated,
+                "collector request handled"
+            );
+        }
+        ProtocolResult::Ok {
+            openspec: Some(openspec),
+            ..
+        } => {
+            tracing::info!(
+                request_id,
+                result = "ok",
+                environment = ?openspec.environment,
+                changes = openspec.changes.len(),
+                truncated = openspec.truncated,
                 "collector request handled"
             );
         }
@@ -473,6 +526,7 @@ mod tests {
                 snapshot,
                 projects,
                 agents,
+                ..
             } => {
                 assert!(snapshot.is_none());
                 assert!(projects.is_none());
@@ -494,6 +548,160 @@ mod tests {
         assert!(value["result"].get("snapshot").is_none());
         assert!(value["result"].get("projects").is_none());
         assert!(value["result"].get("agents").is_some());
+    }
+
+    #[test]
+    fn get_openspec_request_returns_empty_snapshot_by_default() {
+        let response = process_request(
+            br#"{"protocol_version":1,"request_id":"openspec-1","method":"get_openspec"}"#,
+        );
+        assert_eq!(response.request_id.as_deref(), Some("openspec-1"));
+        match &response.result {
+            ProtocolResult::Ok {
+                snapshot,
+                projects,
+                agents,
+                openspec,
+            } => {
+                assert!(snapshot.is_none());
+                assert!(projects.is_none());
+                assert!(agents.is_none());
+                let openspec = openspec.as_ref().expect("openspec payload present");
+                assert!(openspec.changes.is_empty());
+                assert!(!openspec.truncated);
+                assert!(openspec.collected_at_unix_ms > 0);
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+        let value = serde_json::to_value(&response).expect("response serializes");
+        assert!(value["result"].get("snapshot").is_none());
+        assert!(value["result"].get("projects").is_none());
+        assert!(value["result"].get("agents").is_none());
+        assert!(value["result"].get("openspec").is_some());
+    }
+
+    #[test]
+    fn oversized_openspec_response_is_trimmed_and_marked_truncated() {
+        use moto_dev_center_core::{
+            CollectionEnvironment, OpenSpecArtifactAvailability, OpenSpecChange,
+            OpenSpecChangeState, OpenSpecSnapshot, OpenSpecWorkspaceAssociation,
+            OpenSpecWorkspaceKind,
+        };
+
+        let change = |index: usize| OpenSpecChange {
+            name: format!("change-{index}-{}", "x".repeat(200)),
+            state: OpenSpecChangeState::Implementation,
+            artifacts: OpenSpecArtifactAvailability {
+                proposal: true,
+                design: true,
+                specs: true,
+                tasks: true,
+            },
+            total_tasks: 10,
+            completed_tasks: 5,
+            progress_percent: 50,
+            workspace: OpenSpecWorkspaceAssociation {
+                project_name: format!("project-{index}"),
+                project_path: format!("/very/long/project/{index}/{}", "p".repeat(500)),
+                workspace_path: format!("/very/long/workspace/{index}/{}", "w".repeat(500)),
+                workspace_kind: OpenSpecWorkspaceKind::LinkedWorktree,
+                branch: Some("main".to_owned()),
+                detached_head: false,
+            },
+        };
+        let snapshot = OpenSpecSnapshot {
+            collected_at_unix_ms: 1_700_000_000_000,
+            environment: CollectionEnvironment::Container,
+            changes: (0..400).map(change).collect(),
+            truncated: false,
+        };
+        let response = fit_openspec_response("trim".to_owned(), snapshot);
+        let encoded = serde_json::to_vec(&response).expect("response encodes");
+        assert!(encoded.len() <= MAX_RESPONSE_BYTES);
+        match response.result {
+            ProtocolResult::Ok {
+                openspec: Some(openspec),
+                ..
+            } => {
+                assert!(openspec.truncated);
+                assert!(openspec.changes.len() < 400);
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn openspec_protocol_logging_omits_change_names_and_paths() {
+        use moto_dev_center_core::{
+            CollectionEnvironment, OpenSpecArtifactAvailability, OpenSpecChange,
+            OpenSpecChangeState, OpenSpecSnapshot, OpenSpecWorkspaceAssociation,
+            OpenSpecWorkspaceKind,
+        };
+        use std::io::Write;
+        use std::sync::{Arc, Mutex};
+        use tracing_subscriber::fmt::MakeWriter;
+
+        #[derive(Clone)]
+        struct CapturedWriter(Arc<Mutex<Vec<u8>>>);
+        impl Write for CapturedWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().expect("capture lock").extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        struct CapturedMakeWriter(Arc<Mutex<Vec<u8>>>);
+        impl<'a> MakeWriter<'a> for CapturedMakeWriter {
+            type Writer = CapturedWriter;
+            fn make_writer(&'a self) -> Self::Writer {
+                CapturedWriter(self.0.clone())
+            }
+        }
+
+        let buffer = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(CapturedMakeWriter(buffer.clone()))
+            .with_max_level(tracing::Level::INFO)
+            .finish();
+        let snapshot = OpenSpecSnapshot {
+            collected_at_unix_ms: 1_700_000_000_000,
+            environment: CollectionEnvironment::Container,
+            changes: vec![OpenSpecChange {
+                name: "secret-change-name".to_owned(),
+                state: OpenSpecChangeState::Archived,
+                artifacts: OpenSpecArtifactAvailability {
+                    proposal: true,
+                    design: true,
+                    specs: true,
+                    tasks: true,
+                },
+                total_tasks: 1,
+                completed_tasks: 1,
+                progress_percent: 100,
+                workspace: OpenSpecWorkspaceAssociation {
+                    project_name: "secret-project".to_owned(),
+                    project_path: "/secret/project/path".to_owned(),
+                    workspace_path: "/secret/workspace/path".to_owned(),
+                    workspace_kind: OpenSpecWorkspaceKind::LinkedWorktree,
+                    branch: Some("secret-branch".to_owned()),
+                    detached_head: false,
+                },
+            }],
+            truncated: false,
+        };
+        let response = ProtocolResponse::ok_openspec("req-log", snapshot);
+        tracing::subscriber::with_default(subscriber, || log_response(&response));
+        let captured = String::from_utf8(buffer.lock().expect("capture lock").clone())
+            .expect("captured logs are UTF-8");
+        assert!(captured.contains("collector request handled"));
+        assert!(captured.contains("changes"));
+        assert!(captured.contains("truncated"));
+        assert!(!captured.contains("secret-change-name"));
+        assert!(!captured.contains("secret-project"));
+        assert!(!captured.contains("/secret/workspace/path"));
+        assert!(!captured.contains("secret-branch"));
     }
 
     #[test]
