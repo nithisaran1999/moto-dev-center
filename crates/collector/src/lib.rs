@@ -1,15 +1,27 @@
-//! Reserved boundary for future host data collection.
+//! Read-only host collector for Moto Dev Center.
 //!
-//! The bootstrap change intentionally implements no collectors. Future
-//! collectors will live here and expose read-only, explicitly scoped data to
-//! the API without giving the HTTP layer direct host or Docker socket access.
+//! The collector runs as its own process, reads a small fixed set of local
+//! system files, and serves snapshots over a Unix domain socket using the
+//! shared versioned JSON protocol from `moto-dev-center-core`.
 //!
 //! Safety boundaries for this crate:
-//! - No Docker socket access in the bootstrap.
-//! - No arbitrary shell execution.
-//! - No active collectors or background tasks.
+//! - No arbitrary shell command execution or external process invocation.
+//! - No Docker socket or host tmux socket access.
+//! - No Workmux, Docker, or Pi monitoring.
 
-/// Indicates whether real host collection is implemented.
-///
-/// This remains `false` until a later change implements collection capabilities.
-pub const COLLECTION_IMPLEMENTED: bool = false;
+pub mod config;
+pub mod host;
+pub mod logging;
+pub mod protocol;
+pub mod server;
+
+pub use config::{Config, ConfigError};
+pub use host::{
+    CollectionError, collect_snapshot, detect_current_environment, detect_environment,
+    parse_os_release, parse_uptime,
+};
+pub use logging::init_tracing;
+pub use server::{CollectorServer, ServerConfig, ServerError};
+
+/// Indicates that the read-only basic host collector is implemented.
+pub const COLLECTION_IMPLEMENTED: bool = true;

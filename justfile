@@ -66,6 +66,15 @@ dev:
 dev-api:
     cargo run -p moto-dev-center-api
 
+# Run the read-only host collector (inside the container this reports container test data)
+collector:
+    cargo run -p moto-dev-center-collector --bin moto-collector
+
+# Run collector protocol and API collector integration tests
+test-collector:
+    cargo test -p moto-dev-center-collector
+    cargo test -p moto-dev-center-api
+
 # Run the SvelteKit web development server
 dev-web:
     cd web && bun run dev -- --host 0.0.0.0 --port "${MOTO_DEV_CENTER_WEB_PORT:-5173}"

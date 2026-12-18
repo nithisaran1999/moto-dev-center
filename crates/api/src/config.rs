@@ -3,6 +3,8 @@
 use std::env;
 use std::fmt;
 
+use crate::collector::CollectorConfig;
+
 /// Environment variable controlling the bind host.
 pub const HOST_ENV: &str = "MOTO_DEV_CENTER_HOST";
 /// Environment variable controlling the bind port.
@@ -19,6 +21,8 @@ pub struct Config {
     pub host: String,
     /// TCP port to bind.
     pub port: u16,
+    /// Collector client and cache configuration.
+    pub collector: CollectorConfig,
 }
 
 /// Error returned when server configuration is invalid.
@@ -28,7 +32,7 @@ pub struct ConfigError {
 }
 
 impl ConfigError {
-    fn new(message: impl Into<String>) -> Self {
+    pub(crate) fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
         }
@@ -48,7 +52,9 @@ impl Config {
     pub fn from_env() -> Result<Self, ConfigError> {
         let host = env::var(HOST_ENV).ok();
         let port = env::var(PORT_ENV).ok();
-        Self::from_values(host.as_deref(), port.as_deref())
+        let mut config = Self::from_values(host.as_deref(), port.as_deref())?;
+        config.collector = CollectorConfig::from_env()?;
+        Ok(config)
     }
 
     /// Build configuration from optional raw host and port values.
@@ -70,7 +76,11 @@ impl Config {
             None => DEFAULT_PORT,
         };
 
-        Ok(Self { host, port })
+        Ok(Self {
+            host,
+            port,
+            collector: CollectorConfig::default(),
+        })
     }
 
     /// Format the host and port as a bind address.
@@ -88,6 +98,7 @@ mod tests {
         let config = Config::from_values(None, None).expect("defaults are valid");
         assert_eq!(config.host, DEFAULT_HOST);
         assert_eq!(config.port, DEFAULT_PORT);
+        assert_eq!(config.collector, CollectorConfig::default());
     }
 
     #[test]

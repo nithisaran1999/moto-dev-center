@@ -2,7 +2,7 @@
 
 ## Overview
 
-Moto Dev Center is a private, self-hosted Developer Control Plane delivered as a modular monolith. The current bootstrap establishes the workspace, process lifecycle, HTTP contract, static dashboard shell, developer workflow, and host/container development tooling integration. Future capabilities—projects, Git worktrees, Workmux, tmux, Pi agents, OpenSpec changes, Docker containers, and server resources—extend the existing crate and route boundaries rather than introducing separate services.
+Moto Dev Center is a private, self-hosted Developer Control Plane delivered as a modular monolith. The current foundation establishes the workspace, process lifecycle, HTTP contract, static dashboard shell, developer workflow, host/container development tooling integration, and a read-only host collector connected over a Unix domain socket. Future capabilities—projects, Git worktrees, Workmux, tmux, Pi agents, OpenSpec changes, Docker containers, and server resources—extend the existing crate and route boundaries rather than introducing separate services.
 
 ## Repository layout
 
@@ -13,7 +13,7 @@ scripts/                 # Workspace verification, worktree validation, Pi launc
 Cargo.toml               # Virtual Cargo workspace
 crates/
   core/                  # Shared contracts and metadata
-  collector/             # Future host data collection boundary
+  collector/             # Read-only host collector executable and Unix socket server
   api/                   # HTTP interface and process lifecycle
 web/                     # SvelteKit static SPA
 docs/                    # Documentation
@@ -24,9 +24,9 @@ openspec/                # Specs, changes, project config
 
 ### Crate responsibilities
 
-- **`crates/core`** (`moto-dev-center-core`): Single source of truth for shared domain contracts. Currently exports `SERVICE_NAME`, `SERVICE_VERSION`, `HealthResponse`, and `VersionResponse`. Future domain models and DTOs shared by the API and collector belong here.
-- **`crates/api`** (`moto-dev-center-api`): Exposes a library containing configuration, tracing initialization, the Axum router, and graceful shutdown handling, plus a thin binary entry point. Keeping router construction in the library allows in-process `tower::ServiceExt::oneshot` tests without binding sockets or requiring external services.
-- **`crates/collector`** (`moto-dev-center-collector`): Reserved boundary for future read-only host collection. It currently contains no runtime behavior and has no Docker socket or command-execution access.
+- **`crates/core`** (`moto-dev-center-core`): Single source of truth for shared domain contracts. Exports service metadata and health/version payloads plus collector snapshot, provenance, status, freshness, protocol v1 request/response/error models, and protocol constants (`PROTOCOL_VERSION = 1`, `MAX_REQUEST_BYTES = 4096`, `MAX_RESPONSE_BYTES = 65536`). Future domain models and DTOs shared by the API and collector belong here.
+- **`crates/api`** (`moto-dev-center-api`): Exposes a library containing configuration, tracing initialization, the Axum router, collector client/cache/refresh loop, and graceful shutdown handling, plus a thin binary entry point. Keeping router construction in the library allows in-process `tower::ServiceExt::oneshot` tests without binding sockets or requiring external services.
+- **`crates/collector`** (`moto-dev-center-collector`): Read-only basic host collector library plus the separate `moto-collector` executable. It reads a fixed set of local system files, serves protocol v1 snapshots over a Unix domain socket, and has no shell execution, Docker/tmux socket access, or Workmux/Docker/Pi monitoring.
 
 ### Frontend
 
@@ -89,15 +89,78 @@ Recovery is host-side:
 ## Backend request lifecycle
 
 1. `main` initializes structured tracing (`tracing-subscriber` + `EnvFilter`, default `moto_dev_center_api=info,tower_http=info`).
-2. `Config::from_env()` reads `MOTO_DEV_CENTER_HOST` (default `127.0.0.1`) and `MOTO_DEV_CENTER_PORT` (default `3000`, validated as `u16`). Invalid values emit a configuration error and exit non-zero.
-3. `run(config)` binds a `TcpListener`, logs the resolved address and service metadata, and serves the router returned by `app()`.
-4. The router mounts `GET /api/health` and `GET /api/version`, wrapping handlers with `tower-http` tracing that logs method, URI, latency, and status.
-5. `shutdown_signal()` resolves on SIGINT or SIGTERM (Unix), and `axum::serve(...).with_graceful_shutdown(...)` stops accepting connections and drains in-flight requests before exit.
+2. `Config::from_env()` reads `MOTO_DEV_CENTER_HOST` (default `127.0.0.1`), `MOTO_DEV_CENTER_PORT` (default `3000`, validated as `u16`), and the collector socket/refresh/staleness/timeout variables. Invalid values emit a configuration error and exit non-zero.
+3. `run(config)` binds a `TcpListener`, creates the in-memory collector cache and client, starts the background refresh task, logs the resolved address, service metadata, and collector configuration, and serves the router returned by `app_with_collector(cache)`.
+4. The router mounts `GET /api/health`, `GET /api/version`, and `GET /api/collector/status`, wrapping handlers with `tower-http` tracing that logs method, URI, latency, and status.
+5. `shutdown_signal()` resolves on SIGINT or SIGTERM (Unix); `axum::serve(...).with_graceful_shutdown(...)` stops accepting connections and drains in-flight requests, then the collector refresh task is stopped before exit.
 
 ### Endpoints
 
 - `GET /api/health` → `200` with `{"status":"ok","service":"moto-dev-center"}`
 - `GET /api/version` → `200` with `{"name":"moto-dev-center","version":"<version>"}`
+- `GET /api/collector/status` → `200` with collector connectivity, freshness, snapshot age, and the cached host snapshot (or null snapshot fields), including when the collector is disconnected
+
+## Host collector architecture
+
+The collector is an independent Rust process (`moto-collector`, built from `crates/collector`) that does not depend on the API process. The API remains available if the collector is absent, crashes, or is disconnected; refresh failures are recorded in the cache and structured logs instead of failing HTTP requests.
+
+### Socket lifecycle and protocol v1
+
+- Default socket path: `/tmp/moto-dev-center-collector.sock`, configurable with `MOTO_COLLECTOR_SOCKET` for both processes. The parent directory must already exist.
+- On startup the collector binds a Unix domain socket with user-only permissions (`0600`), replaces a leftover path only when it is a Unix socket, refuses to delete a regular file or other non-socket path, and removes only the socket it created during graceful shutdown. `0600` is a **development/local single-user limitation**: both processes currently run as the same user, and a separately deployed API service user could not connect. Socket security must not be weakened to compensate; see the future deployment requirements below.
+- Communication uses newline-delimited JSON over a fresh Unix domain socket connection per request. Each request includes `protocol_version: 1`, a `request_id`, and `method: "get_snapshot"`; each response includes `protocol_version`, the matching `request_id` when parseable, and either `result.status = "ok"` with a snapshot or `result.status = "error"` with a stable error code and message.
+- Limits: requests are capped at `MAX_REQUEST_BYTES = 4096` bytes and responses at `MAX_RESPONSE_BYTES = 65536` bytes. Error codes are `invalid_request`, `request_too_large`, `unsupported_protocol_version`, `unsupported_method`, `collection_failed`, and `internal_error`.
+- Timeouts: the collector applies a per-connection I/O timeout (default 2 seconds, test-injectable) and handles connections concurrently; shutdown stops accepting, drains in-flight work for a bounded period, and aborts remaining tasks. The API client applies `MOTO_COLLECTOR_REQUEST_TIMEOUT_MS` (default 1000 ms) around connect, write, and read.
+- Structured logs record collector startup, socket binding, request outcomes/errors, collection failures, and shutdown. Requests log identifiers and outcome metadata without dumping full payloads.
+
+### Collection and provenance
+
+The collector only performs fixed local file reads: `/proc/sys/kernel/hostname` for hostname, `/etc/os-release` for OS name/version, and `/proc/uptime` for uptime, plus a collection timestamp. Missing required sources return a structured `collection_failed` error without panics or fallback command execution.
+
+Every snapshot carries `environment` provenance: `host` or `container`. The collector marks execution as `container` when standard markers are present (`/.dockerenv`, `/run/.containerenv`, or container-related entries in `/proc/1/cgroup` such as docker, containerd, kubepods, or lxc), otherwise `host`. Data collected while running inside the DevContainer is therefore container test data labeled `container`, never presented as actual host data. The API status response preserves the snapshot's provenance.
+
+### API cache and freshness
+
+The API keeps an in-memory snapshot cache refreshed immediately at startup and then every `MOTO_COLLECTOR_REFRESH_INTERVAL_SECS` (default 5 seconds). A successful refresh stores the snapshot and API receive timestamp; a failed refresh retains the last successful snapshot while marking `collector.connected = false` and recording `collector.last_error`.
+
+Freshness is computed from the API's last successful receive timestamp against `MOTO_COLLECTOR_STALE_AFTER_SECS` (default 30 seconds):
+
+- `unavailable`: no snapshot has ever been cached (`snapshot` and `snapshot_age_seconds` are null).
+- `fresh`: snapshot age is less than or equal to the stale threshold.
+- `stale`: snapshot age exceeds the stale threshold; the last snapshot is still returned with its provenance and collection timestamp.
+
+A disconnected collector with a recent cached snapshot reports `collector.connected: false` with `fresh` freshness until the threshold passes, then `stale`. `snapshot_age_seconds` is the floored age since the last successful refresh. The stale threshold should be larger than the refresh interval to avoid reporting stale between normal refreshes.
+
+### Configuration
+
+| Variable | Default | Used by | Description |
+| --- | --- | --- | --- |
+| `MOTO_COLLECTOR_SOCKET` | `/tmp/moto-dev-center-collector.sock` | collector, API | Unix domain socket path |
+| `MOTO_COLLECTOR_REFRESH_INTERVAL_SECS` | `5` | API | Positive refresh interval in seconds |
+| `MOTO_COLLECTOR_STALE_AFTER_SECS` | `30` | API | Positive stale threshold in seconds |
+| `MOTO_COLLECTOR_REQUEST_TIMEOUT_MS` | `1000` | API | Positive per-request client timeout in milliseconds |
+
+Invalid collector configuration fails startup with a clear error, matching existing API configuration behavior.
+
+### Production host operation caveat
+
+The production collector is intended to run natively on the Arch host, while development and tests run inside the DevContainer. A Unix domain socket inside the DevContainer cannot reach a host-native collector unless host infrastructure explicitly shares that socket path later; this repository does not mount the host collector socket, modify mounts, install host packages, or configure host services automatically. Production host operation remains an explicit manual host prerequisite, and data collected inside the container remains labeled `container`.
+
+### Separate service-user socket access (future secure deployment change)
+
+The current `0600` socket mode is intentionally limited to development and single-user operation. The planned production architecture separates the API and collector into distinct service users; with `0600`, an API running as a different user cannot connect to a collector-owned socket. This repository does not implement production deployment or weaken socket permissions, and the following requirements are recorded for a future secure deployment change:
+
+- Use a dedicated unprivileged collector service user and a dedicated restricted client group (for example `moto-dev-center-collector`) whose only non-collector member is the API service user. Do not grant access to all users or rely on shared login groups.
+- Use a dedicated non-world-accessible runtime directory (for example `/run/moto-dev-center`, mode `0750`) owned by the collector service user and the restricted group, rather than the shared `/tmp` directory. The API user needs directory traverse permission to reach the socket.
+- Own the socket by the collector service user and restricted group with mode `0660` (owner/group read-write) so only the collector and approved API user can connect and exchange protocol messages. Never use world-accessible socket permissions.
+- Ensure the socket is created with restrictive umask and the correct group from the start (or through a protected directory/service-manager-managed runtime directory) so there is no window where the socket is broadly accessible. Managing service users, group membership, runtime directories, and socket group ownership is explicit host deployment work and must not be performed by repository automation.
+- If the deployment cannot guarantee distinct service users and restricted group access, both services must continue to run as the same user with `0600` rather than weakening the socket.
+
+These changes are deferred to a future secure deployment change; the current implementation and documentation must keep the `0600` default unchanged until that design is approved.
+
+### Safety boundaries
+
+The collector and API collector client do not execute shell commands or external programs, do not access the Docker socket or host tmux socket, do not monitor Workmux, Docker, or Pi, and do not introduce databases or additional services. HTTP handlers never get direct host, Docker, or shell access; they only read the API cache populated through the bounded collector protocol.
 
 ## Frontend/backend boundary
 
@@ -114,13 +177,13 @@ Static SPA hosting expectations:
 ## Future integration seams
 
 - **Persistence**: Add SQLx + SQLite in the backend when durable state is needed. Keep migrations and repositories behind `core`/`api` module boundaries; do not introduce Redis or PostgreSQL.
-- **Collectors**: Implement read-only collectors in `crates/collector` and expose them to `crates/api` through explicit service interfaces. Do not give HTTP handlers direct Docker socket or shell access.
+- **Collectors**: Extend the read-only collector with explicitly scoped data sources in `crates/collector` and expose them through explicit contracts in `crates/core`/`crates/api`. Workmux, Docker, and Pi monitoring are deliberately not implemented yet, and HTTP handlers must never get direct Docker socket or shell access.
 - **Control-plane features**: Add domain modules and API routes for projects, worktrees, OpenSpec changes, containers, server metrics, and AI usage; add matching SvelteKit routes under `web/src/routes/`.
 - **Authentication and deployment**: Deliberately deferred. Any future authentication must be designed before exposing the API beyond a trusted local network.
 
 ## Explicit non-goals for bootstrap
 
-- Real host collectors or system metrics collection
+- Extended host collectors beyond basic hostname/OS/uptime or system metrics collection (Workmux, Docker, tmux, Pi monitoring)
 - Docker socket access or container control
 - Arbitrary shell execution
 - Authentication or authorization

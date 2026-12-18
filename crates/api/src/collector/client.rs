@@ -1,0 +1,202 @@
+//! Unix domain socket client for the collector protocol.
+
+use std::fmt;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use moto_dev_center_core::{
+    HostSnapshot, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, PROTOCOL_VERSION, ProtocolErrorCode,
+    ProtocolMethod, ProtocolRequest, ProtocolResponse, ProtocolResult,
+};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::UnixStream;
+
+/// Errors returned by collector client requests.
+#[derive(Debug)]
+pub enum CollectorClientError {
+    /// Failed to connect to the collector socket.
+    Connect(std::io::Error),
+    /// Failed during socket I/O.
+    Io(std::io::Error),
+    /// Request exceeded the configured timeout.
+    Timeout,
+    /// Response was malformed or did not match the request.
+    InvalidResponse(String),
+    /// Response exceeded the protocol size limit.
+    ResponseTooLarge,
+    /// Response used an unsupported protocol version.
+    UnsupportedProtocolVersion(u32),
+    /// Collector returned a structured protocol error.
+    Protocol {
+        /// Stable error code returned by the collector.
+        code: ProtocolErrorCode,
+        /// Error message returned by the collector.
+        message: String,
+    },
+}
+
+impl fmt::Display for CollectorClientError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Connect(error) => write!(f, "collector connection failed: {error}"),
+            Self::Io(error) => write!(f, "collector I/O error: {error}"),
+            Self::Timeout => f.write_str("collector request timed out"),
+            Self::InvalidResponse(message) => write!(f, "invalid collector response: {message}"),
+            Self::ResponseTooLarge => f.write_str("collector response exceeded size limit"),
+            Self::UnsupportedProtocolVersion(version) => {
+                write!(
+                    f,
+                    "collector returned unsupported protocol version {version}"
+                )
+            }
+            Self::Protocol { code, message } => {
+                write!(
+                    f,
+                    "collector protocol error {}: {message}",
+                    error_code_label(*code)
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for CollectorClientError {}
+
+/// Client that requests host snapshots from the collector over a Unix socket.
+#[derive(Clone)]
+pub struct CollectorClient {
+    socket_path: PathBuf,
+    request_timeout: Duration,
+    next_request_id: Arc<AtomicU64>,
+}
+
+impl CollectorClient {
+    /// Build a client for the configured socket path and request timeout.
+    #[must_use]
+    pub fn new(socket_path: impl Into<PathBuf>, request_timeout: Duration) -> Self {
+        Self {
+            socket_path: socket_path.into(),
+            request_timeout,
+            next_request_id: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// Return the configured socket path.
+    #[must_use]
+    pub fn socket_path(&self) -> &std::path::Path {
+        &self.socket_path
+    }
+
+    /// Fetch one snapshot using protocol version 1.
+    pub async fn fetch_snapshot(&self) -> Result<HostSnapshot, CollectorClientError> {
+        match tokio::time::timeout(self.request_timeout, self.fetch_snapshot_inner()).await {
+            Ok(result) => result,
+            Err(_) => Err(CollectorClientError::Timeout),
+        }
+    }
+
+    async fn fetch_snapshot_inner(&self) -> Result<HostSnapshot, CollectorClientError> {
+        let request_id = format!(
+            "api-{}-{}",
+            std::process::id(),
+            self.next_request_id.fetch_add(1, Ordering::Relaxed)
+        );
+        let request = ProtocolRequest {
+            protocol_version: PROTOCOL_VERSION,
+            request_id: request_id.clone(),
+            method: ProtocolMethod::GetSnapshot,
+        };
+        let mut payload = serde_json::to_vec(&request).map_err(|error| {
+            CollectorClientError::InvalidResponse(format!("failed to encode request: {error}"))
+        })?;
+        if payload.len() > MAX_REQUEST_BYTES {
+            return Err(CollectorClientError::InvalidResponse(
+                "request exceeded protocol size limit".to_owned(),
+            ));
+        }
+        payload.push(b'\n');
+
+        let mut stream = UnixStream::connect(&self.socket_path)
+            .await
+            .map_err(CollectorClientError::Connect)?;
+        stream
+            .write_all(&payload)
+            .await
+            .map_err(CollectorClientError::Io)?;
+        stream.flush().await.map_err(CollectorClientError::Io)?;
+
+        let response_bytes = read_response_line(&mut stream).await?;
+        let response: ProtocolResponse = serde_json::from_slice(&response_bytes).map_err(|_| {
+            CollectorClientError::InvalidResponse("malformed protocol response JSON".to_owned())
+        })?;
+
+        if response.protocol_version != PROTOCOL_VERSION {
+            return Err(CollectorClientError::UnsupportedProtocolVersion(
+                response.protocol_version,
+            ));
+        }
+        if response.request_id.as_deref() != Some(request_id.as_str()) {
+            return Err(CollectorClientError::InvalidResponse(
+                "protocol response request_id mismatch".to_owned(),
+            ));
+        }
+
+        match response.result {
+            ProtocolResult::Ok { snapshot } => Ok(snapshot),
+            ProtocolResult::Error { code, message } => {
+                Err(CollectorClientError::Protocol { code, message })
+            }
+        }
+    }
+}
+
+async fn read_response_line(stream: &mut UnixStream) -> Result<Vec<u8>, CollectorClientError> {
+    let mut data = Vec::new();
+    let mut chunk = [0_u8; 1024];
+
+    loop {
+        let remaining = MAX_RESPONSE_BYTES + 1 - data.len();
+        if remaining == 0 {
+            return Err(CollectorClientError::ResponseTooLarge);
+        }
+        let max_read = remaining.min(chunk.len());
+        let read = stream
+            .read(&mut chunk[..max_read])
+            .await
+            .map_err(CollectorClientError::Io)?;
+        if read == 0 {
+            if data.is_empty() {
+                return Err(CollectorClientError::InvalidResponse(
+                    "collector closed connection without a response".to_owned(),
+                ));
+            }
+            return Ok(data);
+        }
+
+        for &byte in &chunk[..read] {
+            if byte == b'\n' {
+                if data.len() > MAX_RESPONSE_BYTES {
+                    return Err(CollectorClientError::ResponseTooLarge);
+                }
+                return Ok(data);
+            }
+            data.push(byte);
+            if data.len() > MAX_RESPONSE_BYTES {
+                return Err(CollectorClientError::ResponseTooLarge);
+            }
+        }
+    }
+}
+
+fn error_code_label(code: ProtocolErrorCode) -> &'static str {
+    match code {
+        ProtocolErrorCode::InvalidRequest => "invalid_request",
+        ProtocolErrorCode::RequestTooLarge => "request_too_large",
+        ProtocolErrorCode::UnsupportedProtocolVersion => "unsupported_protocol_version",
+        ProtocolErrorCode::UnsupportedMethod => "unsupported_method",
+        ProtocolErrorCode::CollectionFailed => "collection_failed",
+        ProtocolErrorCode::InternalError => "internal_error",
+    }
+}

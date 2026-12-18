@@ -2,7 +2,7 @@
 
 Private, self-hosted Developer Control Plane for managing projects, Git worktrees, Workmux, tmux, Pi agents, OpenSpec changes, Docker containers, and server resources.
 
-This repository is at the **bootstrap foundation** stage with host/container development tooling integrated: it provides a Rust/Axum API, a SvelteKit static SPA dashboard shell, a repeatable Just-based development workflow, and a persistent DevContainer wired for host-side Workmux and Git worktrees. Real host collectors and control-plane integrations are intentionally not implemented yet.
+This repository provides a Rust/Axum API, a read-only host collector over a Unix domain socket, a SvelteKit static SPA dashboard shell, a repeatable Just-based development workflow, and a persistent DevContainer wired for host-side Workmux and Git worktrees. The collector currently gathers only basic host information (hostname, OS, uptime, timestamp, and host/container provenance); Workmux, Docker, Pi monitoring, and other control-plane integrations are not implemented yet.
 
 ## Tech stack
 
@@ -17,8 +17,8 @@ This repository is at the **bootstrap foundation** stage with host/container dev
 
 The project runs inside one persistent DevContainer named `dev-moto-dev-center` on an Arch Linux host. Workmux, tmux, Git worktree orchestration, Docker/DevContainer orchestration, the SSH agent, and the shared Pi configuration source live on the **host**. Rust, Bun, Node, Just, OpenSpec, Pi, and SQLite live in the **container**.
 
-- **Host responsibilities**: create and manage Git worktrees with Workmux, open tmux windows/panes, launch the project container through Docker/DevContainer orchestration, forward the SSH agent, and provide `/srv/pi` and the sibling worktree root.
-- **Container responsibilities**: run the Rust and frontend toolchains, `just`, `openspec`, and `pi`; access the main repository and linked worktrees at identical absolute paths; read shared Pi configuration read-only; keep Pi sessions workspace-local.
+- **Host responsibilities**: create and manage Git worktrees with Workmux, open tmux windows/panes, launch the project container through Docker/DevContainer orchestration, forward the SSH agent, provide `/srv/pi` and the sibling worktree root, and (as an explicit manual production prerequisite) run the native host collector when desired.
+- **Container responsibilities**: run the Rust and frontend toolchains, `just`, `openspec`, and `pi`; access the main repository and linked worktrees at identical absolute paths; read shared Pi configuration read-only; keep Pi sessions workspace-local. Running the collector inside the container produces container-labeled test data, not actual host data.
 - **Persistent workspace**: the main repository is mounted at `/home/moto/projects/moto-dev-center`, which resolves to the same absolute path inside the container. A dedicated sibling worktree root at `/home/moto/projects/moto-dev-center-worktrees` (configured as `../moto-dev-center-worktrees` in `.workmux.yaml`) is mounted at that same absolute path, so linked worktrees such as `/home/moto/projects/moto-dev-center-worktrees/<workspace>` are visible inside the same container.
 - **SSH agent forwarding**: the host agent socket from `${localEnv:SSH_AUTH_SOCK}` is bind-mounted into the container at `/tmp/ssh-auth.sock`, and `containerEnv` sets `SSH_AUTH_SOCK=/tmp/ssh-auth.sock` so both VS Code and host `docker exec` panes inherit forwarding. Private keys and `~/.ssh` are not mounted.
 - **Pi integration**: `/srv/pi` is mounted read-only. A container-local writable Pi profile is initialized from it without modifying the shared source, and each canonical workspace path gets its own session directory under `$HOME/.pi/workspaces/`.
@@ -80,6 +80,7 @@ Local URLs while `just dev` is running:
 - Dashboard: <http://localhost:5173>
 - API health: <http://localhost:3000/api/health>
 - API version: <http://localhost:3000/api/version>
+- Collector status: <http://localhost:3000/api/collector/status>
 
 The web dev server proxies `/api` to `http://127.0.0.1:3000`, so the browser can use same-origin requests during development. The dashboard displays a live backend connection indicator driven by `/api/health`.
 
@@ -96,6 +97,8 @@ The web dev server proxies `/api` to `http://127.0.0.1:3000`, so the browser can
 | `just openspec-validate [change]` | Strictly validate a named change, or all active changes when omitted |
 | `just dev` | Run the API and web dev server together, stopping both on Ctrl-C |
 | `just dev-api` | Run only the Rust API (`crates/api`) |
+| `just collector` | Run the read-only `moto-collector` process (inside the DevContainer this reports container test data) |
+| `just test-collector` | Run collector protocol tests and API collector integration tests |
 | `just dev-web` | Run only the SvelteKit web server (`web/`) |
 | `just smoke-dev` | Start the development stack, verify API health and frontend reachability, and stop all started processes |
 | `just fmt` | Format Rust and frontend code |
@@ -218,6 +221,44 @@ Run this on the host after confirming the host prerequisites and that `dev-moto-
    Confirm the session path is outside `/srv/pi` and the repository, and differs from the main workspace's session path.
 3. Leave cleanup to explicit manual steps: stop Pi/tmux, confirm a clean worktree, then use the safe cleanup commands above with `--keep-branch` and delete the branch only by explicit decision. The procedure never commits, pushes, merges, removes worktrees, or deletes branches automatically.
 
+## Host collector
+
+The collector is a separate Rust executable (`moto-collector`) built from `crates/collector`. It reads only fixed local system files for hostname, OS name/version, and uptime, then serves versioned JSON over a Unix domain socket. The API polls it into an in-memory cache and exposes `GET /api/collector/status`; the API starts and serves all endpoints even when the collector is absent or disconnected.
+
+Run the collector in a separate terminal while developing:
+
+```bash
+just collector
+# then in another terminal:
+just dev-api
+curl http://127.0.0.1:3000/api/collector/status
+```
+
+Protocol and safety summary:
+
+- Unix domain socket default `/tmp/moto-dev-center-collector.sock` (override with `MOTO_COLLECTOR_SOCKET` for both processes); socket permissions are user-only (`0600`). This is a **development/single-user limitation**: the API and collector currently run as the same user, and `0600` prevents a separately deployed API service user from connecting. Do not weaken it to world access; the required restricted group-based access for separate service users is deferred to a future secure deployment change (see below).
+- Protocol version 1: one newline-delimited JSON request/response per connection, `get_snapshot` method, request limit 4096 bytes, response limit 65536 bytes, per-connection collector I/O timeout (2s default), and API request timeout (`MOTO_COLLECTOR_REQUEST_TIMEOUT_MS`, default 1000ms).
+- Status freshness: `unavailable` when no snapshot has been cached, `fresh` when the snapshot age since the last successful refresh is within `MOTO_COLLECTOR_STALE_AFTER_SECS` (default 30s), and `stale` when older. Failed refreshes retain the last snapshot, mark `collector.connected = false`, and record `collector.last_error`.
+- The collector does not execute shell commands or external programs, access the Docker or host tmux socket, or monitor Workmux, Docker, or Pi. It introduces no database or additional service.
+- Invalid requests, disconnections, and timeouts are handled without crashing the collector or API.
+
+### Container test data versus actual host data
+
+Every snapshot includes `environment` provenance: `host` or `container`. The collector marks execution as `container` when standard container markers are present (`/.dockerenv`, `/run/.containerenv`, or container-related cgroup entries), otherwise `host`; the API status response preserves this field. **Data collected inside the DevContainer is container test data and is never presented as actual host data.**
+
+The production collector is intended to run natively on the Arch host. That remains an explicit manual host prerequisite: repository automation does not install host packages, modify host infrastructure, mount the host collector socket, or configure host services. An API running inside the DevContainer cannot reach a host-native collector socket unless host infrastructure explicitly shares that path later. Host prerequisites remain manual; see the recovery and host prerequisite sections above.
+
+### Separate service users (future secure deployment)
+
+A production deployment with **separate API and collector service users** is not implemented by this change. Because the collector currently creates its socket with `0600` permissions, a separate API service user cannot connect to it. A future secure deployment change must replace that single-user assumption with restricted group-based access rather than relaxing the socket to world-accessible permissions:
+
+- Run the collector and API as distinct unprivileged service users and create a dedicated restricted group (for example `moto-dev-center-collector`) containing only the collector service user and the API service user.
+- Place the socket in a non-world-accessible runtime directory (for example `/run/moto-dev-center`, mode `0750`, owned by the collector service user and restricted group) instead of shared `/tmp`.
+- Make the socket owner the collector service user and group the restricted group with mode `0660`, giving only owner and group read/write access required to connect and exchange protocol messages. Never use world-readable/writable socket permissions.
+- Apply restrictive umask and group ownership atomically or via a protected directory/service-manager setup so the socket is never briefly exposed, and manage group membership only through explicit host deployment configuration—not repository automation.
+
+See `docs/architecture.md` for the full requirements. Keep the current `0600` behavior unchanged until that future deployment change is designed and approved.
+
 ## Configuration
 
 Backend environment variables:
@@ -226,7 +267,11 @@ Backend environment variables:
 | --- | --- | --- |
 | `MOTO_DEV_CENTER_HOST` | `127.0.0.1` | Host interface or hostname to bind |
 | `MOTO_DEV_CENTER_PORT` | `3000` | TCP port to bind (validated as `u16`) |
-| `RUST_LOG` | `moto_dev_center_api=info,tower_http=info` | Log filter for structured tracing output |
+| `MOTO_COLLECTOR_SOCKET` | `/tmp/moto-dev-center-collector.sock` | Collector Unix domain socket path (API and collector) |
+| `MOTO_COLLECTOR_REFRESH_INTERVAL_SECS` | `5` | API snapshot refresh interval in seconds (must be positive) |
+| `MOTO_COLLECTOR_STALE_AFTER_SECS` | `30` | API snapshot stale threshold in seconds (must be positive) |
+| `MOTO_COLLECTOR_REQUEST_TIMEOUT_MS` | `1000` | API collector request timeout in milliseconds (must be positive) |
+| `RUST_LOG` | `moto_dev_center_api=info,tower_http=info` | Log filter for structured tracing output (collector default `moto_dev_center_collector=info,moto_collector=info`) |
 
 Frontend configuration:
 
@@ -242,6 +287,7 @@ Frontend configuration:
 
 - `GET /api/health` → HTTP 200 with `{"status":"ok","service":"moto-dev-center"}`
 - `GET /api/version` → HTTP 200 with `{"name":"moto-dev-center","version":"<version>"}`
+- `GET /api/collector/status` → HTTP 200 with `collector` connectivity, `freshness` (`fresh`/`stale`/`unavailable`), `snapshot_age_seconds`, and the cached `snapshot` including `environment` provenance; returns HTTP 200 with `connected: false` and any cached snapshot when disconnected
 
 ## Project layout
 
@@ -250,7 +296,7 @@ Frontend configuration:
 scripts/       # Workspace verification, worktree validation, Pi launch/profile, smoke test, host launcher
 crates/
   api/         # Axum router, configuration, logging, graceful shutdown, tests
-  collector/   # Reserved future host-collection boundary (no collectors yet)
+  collector/   # Read-only host collector library and moto-collector executable
   core/        # Shared domain contracts and service metadata
 web/           # SvelteKit + Svelte 5 + TypeScript static SPA dashboard
 docs/          # Architecture documentation
@@ -303,7 +349,8 @@ This project deliberately does **not**:
 - install development tools on the host
 - modify global Workmux configuration automatically
 - execute destructive Git commands
-- implement real host collectors, arbitrary shell execution, authentication, or production deployment
+- extend the collector with arbitrary shell execution, Docker/tmux socket access, or Workmux/Docker/Pi monitoring
+- implement extended host collectors beyond basic hostname/OS/uptime, authentication, or production deployment
 - introduce Redis or PostgreSQL
 - modify infrastructure outside the repository
 
