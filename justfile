@@ -51,7 +51,7 @@ setup:
 dev:
     @echo "Starting Moto Dev Center API and web on Ctrl-C to stop both..."
     @cargo run -p moto-dev-center-api & api_pid=$!; \
-    (cd web && exec bun run dev -- --host 0.0.0.0) & web_pid=$!; \
+    (cd web && exec bun run dev -- --host 0.0.0.0 --port "${MOTO_DEV_CENTER_WEB_PORT:-5173}") & web_pid=$!; \
     cleanup() { \
         trap - INT TERM EXIT; \
         echo ""; \
@@ -68,7 +68,7 @@ dev-api:
 
 # Run the SvelteKit web development server
 dev-web:
-    cd web && bun run dev -- --host 0.0.0.0
+    cd web && bun run dev -- --host 0.0.0.0 --port "${MOTO_DEV_CENTER_WEB_PORT:-5173}"
 
 # Format Rust and frontend code
 fmt:
@@ -102,3 +102,35 @@ build:
 clean:
     cargo clean
     rm -rf web/build web/.svelte-kit
+
+# Verify workspace paths, mounts, permissions, Git metadata, and SSH forwarding
+workspace-verify:
+    @./scripts/workspace-verify.sh
+
+# Validate Git repository or linked-worktree metadata without changing refs
+worktree-check:
+    @./scripts/worktree-check.sh
+
+# List active OpenSpec changes and available specs
+openspec-list:
+    @openspec list
+    @echo ""
+    @echo "=== Specs ==="
+    @openspec list --specs
+
+# Strictly validate a named OpenSpec change, or all active changes when omitted
+openspec-validate change="":
+    @if [ -n "{{change}}" ]; then \
+        openspec validate "{{change}}" --strict; \
+    else \
+        openspec validate --changes --strict; \
+    fi
+
+# Install dependencies from lockfiles for the current worktree without rewriting them
+setup-frozen:
+    cargo fetch --locked
+    cd web && bun install --frozen-lockfile
+
+# Start the development stack, verify API health and frontend reachability, then stop it
+smoke-dev:
+    @./scripts/smoke-dev.sh

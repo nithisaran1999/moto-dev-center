@@ -1,28 +1,30 @@
 {
   "name": "Moto Dev Center (Rust + SvelteKit)",
-
   "build": {
     "dockerfile": "Dockerfile"
   },
-
   "remoteUser": "vscode",
   "updateRemoteUserUID": true,
-
   "init": true,
   "shutdownAction": "none",
-
   "runArgs": [
-    "--name=dev-${localWorkspaceFolderBasename}"
+    "--name=dev-moto-dev-center"
   ],
-
   "workspaceMount": "source=${localWorkspaceFolder},target=${localWorkspaceFolder},type=bind",
   "workspaceFolder": "${localWorkspaceFolder}",
-
+  "mounts": [
+    "source=${localWorkspaceFolder}/../moto-dev-center-worktrees,target=/home/moto/projects/moto-dev-center-worktrees,type=bind",
+    "source=/srv/pi,target=/srv/pi,type=bind,readonly",
+    "source=${localEnv:SSH_AUTH_SOCK},target=/tmp/ssh-auth.sock,type=bind"
+  ],
+  "containerEnv": {
+    "SSH_AUTH_SOCK": "/tmp/ssh-auth.sock"
+  },
   "forwardPorts": [
+
     3000,
     5173
   ],
-
   "portsAttributes": {
     "3000": {
       "label": "Rust Backend"
@@ -31,7 +33,6 @@
       "label": "SvelteKit Frontend"
     }
   },
-
   "customizations": {
     "vscode": {
       "extensions": [
@@ -53,6 +54,5 @@
       }
     }
   },
-
   "postCreateCommand": "just doctor"
 }
