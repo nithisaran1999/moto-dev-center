@@ -5,6 +5,14 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod collector;
+
+pub use collector::{
+    CollectionEnvironment, CollectorConnectivity, CollectorStatusResponse, HostSnapshot,
+    MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, PROTOCOL_VERSION, ProtocolErrorCode, ProtocolMethod,
+    ProtocolRequest, ProtocolResponse, ProtocolResult, SnapshotFreshness,
+};
+
 /// Canonical service name reported by the API.
 pub const SERVICE_NAME: &str = "moto-dev-center";
 

@@ -1,0 +1,297 @@
+//! Collector protocol v1 request parsing, response encoding, and bounded reads.
+
+use std::fmt;
+
+use moto_dev_center_core::{
+    MAX_RESPONSE_BYTES, PROTOCOL_VERSION, ProtocolErrorCode, ProtocolResponse, ProtocolResult,
+};
+use serde::Deserialize;
+use tokio::io::{AsyncRead, AsyncReadExt};
+
+use crate::host::collect_snapshot;
+
+/// Result of reading a bounded newline-delimited message from a stream.
+#[derive(Debug)]
+pub enum ReadLineError {
+    /// Peer sent no data before closing.
+    Empty,
+    /// Data exceeded the configured maximum.
+    TooLarge,
+    /// Underlying I/O error.
+    Io(std::io::Error),
+}
+
+impl fmt::Display for ReadLineError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => f.write_str("connection closed without data"),
+            Self::TooLarge => f.write_str("message exceeded size limit"),
+            Self::Io(error) => write!(f, "I/O error: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for ReadLineError {}
+
+/// Read a newline-terminated message without buffering more than `limit` bytes.
+pub async fn read_bounded_line<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    limit: usize,
+) -> Result<Vec<u8>, ReadLineError> {
+    let mut data = Vec::new();
+    let mut chunk = [0_u8; 1024];
+
+    loop {
+        let remaining = limit + 1 - data.len();
+        if remaining == 0 {
+            return Err(ReadLineError::TooLarge);
+        }
+        let max_read = remaining.min(chunk.len());
+        let read = reader
+            .read(&mut chunk[..max_read])
+            .await
+            .map_err(ReadLineError::Io)?;
+        if read == 0 {
+            if data.is_empty() {
+                return Err(ReadLineError::Empty);
+            }
+            return Ok(data);
+        }
+
+        for &byte in &chunk[..read] {
+            if byte == b'\n' {
+                if data.len() > limit {
+                    return Err(ReadLineError::TooLarge);
+                }
+                return Ok(data);
+            }
+            data.push(byte);
+            if data.len() > limit {
+                return Err(ReadLineError::TooLarge);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct RawProtocolRequest {
+    protocol_version: u32,
+    request_id: String,
+    method: String,
+}
+
+/// Validate a request and build a protocol response.
+pub fn process_request(bytes: &[u8]) -> ProtocolResponse {
+    let request: RawProtocolRequest = match serde_json::from_slice(bytes) {
+        Ok(request) => request,
+        Err(_) => {
+            return ProtocolResponse::error(
+                None,
+                ProtocolErrorCode::InvalidRequest,
+                "invalid request JSON or missing required fields",
+            );
+        }
+    };
+
+    if request.request_id.trim().is_empty() {
+        return ProtocolResponse::error(
+            Some(request.request_id),
+            ProtocolErrorCode::InvalidRequest,
+            "request_id must not be empty",
+        );
+    }
+
+    if request.protocol_version != PROTOCOL_VERSION {
+        return ProtocolResponse::error(
+            Some(request.request_id),
+            ProtocolErrorCode::UnsupportedProtocolVersion,
+            format!(
+                "unsupported protocol version {}; expected {PROTOCOL_VERSION}",
+                request.protocol_version
+            ),
+        );
+    }
+
+    if request.method != "get_snapshot" {
+        return ProtocolResponse::error(
+            Some(request.request_id),
+            ProtocolErrorCode::UnsupportedMethod,
+            format!("unsupported method {:?}", request.method),
+        );
+    }
+
+    match collect_snapshot() {
+        Ok(snapshot) => ProtocolResponse::ok(request.request_id, snapshot),
+        Err(error) => ProtocolResponse::error(
+            Some(request.request_id),
+            ProtocolErrorCode::CollectionFailed,
+            error.to_string(),
+        ),
+    }
+}
+
+/// Encode a response and enforce the maximum response size.
+pub fn encode_response(response: &ProtocolResponse) -> Result<Vec<u8>, serde_json::Error> {
+    let bytes = serde_json::to_vec(response)?;
+    if bytes.len() > MAX_RESPONSE_BYTES {
+        let fallback = ProtocolResponse::error(
+            response.request_id.clone(),
+            ProtocolErrorCode::InternalError,
+            "response exceeds protocol size limit",
+        );
+        return serde_json::to_vec(&fallback);
+    }
+    Ok(bytes)
+}
+
+/// Human-readable stable error code name for logs.
+#[must_use]
+pub fn error_code_name(code: ProtocolErrorCode) -> &'static str {
+    match code {
+        ProtocolErrorCode::InvalidRequest => "invalid_request",
+        ProtocolErrorCode::RequestTooLarge => "request_too_large",
+        ProtocolErrorCode::UnsupportedProtocolVersion => "unsupported_protocol_version",
+        ProtocolErrorCode::UnsupportedMethod => "unsupported_method",
+        ProtocolErrorCode::CollectionFailed => "collection_failed",
+        ProtocolErrorCode::InternalError => "internal_error",
+    }
+}
+
+/// Log the outcome of a protocol response without logging host payloads.
+pub fn log_response(response: &ProtocolResponse) {
+    let request_id = response.request_id.as_deref().unwrap_or("");
+    match &response.result {
+        ProtocolResult::Ok { snapshot } => {
+            tracing::info!(
+                request_id,
+                result = "ok",
+                environment = ?snapshot.environment,
+                hostname = %snapshot.hostname,
+                os_name = %snapshot.os_name,
+                "collector request handled"
+            );
+        }
+        ProtocolResult::Error { code, message } => {
+            tracing::warn!(
+                request_id,
+                result = "error",
+                code = error_code_name(*code),
+                message = %message,
+                "collector request failed"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use moto_dev_center_core::{MAX_REQUEST_BYTES, ProtocolResponse};
+
+    #[tokio::test]
+    async fn bounded_read_rejects_oversized_without_consuming_more() {
+        let input = vec![b'a'; MAX_REQUEST_BYTES + 10];
+        let mut reader = input.as_slice();
+        let error = read_bounded_line(&mut reader, MAX_REQUEST_BYTES)
+            .await
+            .expect_err("oversized input is rejected");
+        assert!(matches!(error, ReadLineError::TooLarge));
+    }
+
+    #[tokio::test]
+    async fn bounded_read_accepts_exact_limit() {
+        let mut input = vec![b'a'; MAX_REQUEST_BYTES];
+        input.push(b'\n');
+        let mut reader = input.as_slice();
+        let line = read_bounded_line(&mut reader, MAX_REQUEST_BYTES)
+            .await
+            .expect("exact limit is accepted");
+        assert_eq!(line.len(), MAX_REQUEST_BYTES);
+    }
+
+    #[tokio::test]
+    async fn bounded_read_accepts_eof_terminated_payload() {
+        let input = b"hello".to_vec();
+        let mut reader = input.as_slice();
+        let line = read_bounded_line(&mut reader, 16)
+            .await
+            .expect("EOF terminated payload is accepted");
+        assert_eq!(line, b"hello");
+    }
+
+    #[tokio::test]
+    async fn bounded_read_reports_empty_disconnect() {
+        let input = b"";
+        let mut reader = input.as_slice();
+        let error = read_bounded_line(&mut reader, 16)
+            .await
+            .expect_err("empty input is reported");
+        assert!(matches!(error, ReadLineError::Empty));
+    }
+
+    #[test]
+    fn process_request_rejects_malformed_json() {
+        let response = process_request(b"not json");
+        assert_eq!(response.request_id, None);
+        match response.result {
+            ProtocolResult::Error { code, .. } => {
+                assert_eq!(code, ProtocolErrorCode::InvalidRequest);
+            }
+            ProtocolResult::Ok { .. } => panic!("malformed request must not succeed"),
+        }
+    }
+
+    #[test]
+    fn process_request_rejects_unsupported_version_and_method() {
+        let version_response =
+            process_request(br#"{"protocol_version":2,"request_id":"v2","method":"get_snapshot"}"#);
+        assert_eq!(version_response.request_id.as_deref(), Some("v2"));
+        assert!(matches!(
+            version_response.result,
+            ProtocolResult::Error {
+                code: ProtocolErrorCode::UnsupportedProtocolVersion,
+                ..
+            }
+        ));
+
+        let method_response =
+            process_request(br#"{"protocol_version":1,"request_id":"m1","method":"launch"}"#);
+        assert_eq!(method_response.request_id.as_deref(), Some("m1"));
+        assert!(matches!(
+            method_response.result,
+            ProtocolResult::Error {
+                code: ProtocolErrorCode::UnsupportedMethod,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn process_request_rejects_empty_request_id() {
+        let response =
+            process_request(br#"{"protocol_version":1,"request_id":" ","method":"get_snapshot"}"#);
+        assert!(matches!(
+            response.result,
+            ProtocolResult::Error {
+                code: ProtocolErrorCode::InvalidRequest,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn encode_response_rejects_oversized_payload_only_by_fallback() {
+        let huge = "x".repeat(MAX_RESPONSE_BYTES + 1);
+        let response = ProtocolResponse::error(None, ProtocolErrorCode::InvalidRequest, huge);
+        let encoded = encode_response(&response).expect("fallback encodes");
+        assert!(encoded.len() <= MAX_RESPONSE_BYTES);
+        let decoded: ProtocolResponse = serde_json::from_slice(&encoded).expect("fallback decodes");
+        assert!(matches!(
+            decoded.result,
+            ProtocolResult::Error {
+                code: ProtocolErrorCode::InternalError,
+                ..
+            }
+        ));
+    }
+}

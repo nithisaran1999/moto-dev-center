@@ -6,7 +6,7 @@ This repository is Moto Dev Center, a private self-hosted Developer Control Plan
 
 - `crates/core` — shared domain contracts and service metadata
 - `crates/api` — HTTP interface, configuration, logging, graceful shutdown, tests
-- `crates/collector` — reserved host collection boundary; no real collectors yet
+- `crates/collector` — read-only basic host collector library and `moto-collector` executable (fixed local file reads only; no shell, Docker/tmux sockets, or Workmux/Docker/Pi monitoring)
 - `web/` — SvelteKit + Svelte 5 + TypeScript SPA (Bun-managed)
 - `docs/` — architecture and project documentation
 - `openspec/` — OpenSpec configuration, main specs, and in-flight changes
@@ -19,8 +19,8 @@ This repository is Moto Dev Center, a private self-hosted Developer Control Plan
 
 ## Host and container responsibilities
 
-- **Host (Arch Linux)**: Workmux, tmux, Git worktree orchestration, Docker/DevContainer orchestration, SSH agent, host `/srv/pi` shared Pi configuration, and the sibling worktree root at `/home/moto/projects/moto-dev-center-worktrees` (configured as `../moto-dev-center-worktrees`).
-- **Container (`dev-moto-dev-center`)**: Rust with rustfmt/clippy, Bun/Node, Just, Git CLI, OpenSpec, Pi, SQLite, and the project workspace. The container is persistent and reused by all linked worktrees. Verified versions: Workmux 0.1.286, tmux 3.8a, Docker 29.10.2 on the host, and Pi 1.10.0 in the container.
+- **Host (Arch Linux)**: Workmux, tmux, Git worktree orchestration, Docker/DevContainer orchestration, SSH agent, host `/srv/pi` shared Pi configuration, the sibling worktree root at `/home/moto/projects/moto-dev-center-worktrees` (configured as `../moto-dev-center-worktrees`), and the intended native production runtime for the read-only collector as an explicit manual prerequisite.
+- **Container (`dev-moto-dev-center`)**: Rust with rustfmt/clippy, Bun/Node, Just, Git CLI, OpenSpec, Pi, SQLite, and the project workspace. The container is persistent and reused by all linked worktrees. Verified versions: Workmux 0.1.286, tmux 3.8a, Docker 29.10.2 on the host, and Pi 1.10.0 in the container. Collector runs inside the container are development/test runs and report `environment: "container"`; never present that data as actual host data.
 - The main repository (`/home/moto/projects/moto-dev-center`) and sibling worktree root (`/home/moto/projects/moto-dev-center-worktrees`) must be mounted at identical absolute host/container paths; linked worktrees are created under `/home/moto/projects/moto-dev-center-worktrees/<workspace>`. Do not introduce per-worktree containers or Docker-in-Docker.
 - The host SSH agent socket is bind-mounted from `${localEnv:SSH_AUTH_SOCK}` to `/tmp/ssh-auth.sock`, and container environment `SSH_AUTH_SOCK=/tmp/ssh-auth.sock` is set so VS Code and host `docker exec` panes inherit forwarding. No private keys or `~/.ssh` are mounted.
 - `/srv/pi` is mounted read-only. Never write to, replace, or copy back into shared Pi configuration or credentials. A container-local writable Pi profile is derived from it without overwriting the source.
@@ -32,7 +32,9 @@ This repository is Moto Dev Center, a private self-hosted Developer Control Plan
 
 - Keep the architecture a modular monolith; do not introduce microservices or a message broker.
 - Do not add Redis or PostgreSQL. SQLx + SQLite is the intended future persistence stack, not yet initialized.
-- Do not implement real host collectors, Docker socket access, or arbitrary shell execution.
+- The collector is limited to read-only basic host information (hostname, OS, uptime, timestamp, and `host`/`container` provenance) from fixed local files. Do not add arbitrary shell execution, external command invocation, Docker socket access, host tmux socket access, or Workmux/Docker/Pi monitoring.
+- The collector socket's current `0600` user-only permissions are a development/single-user limitation. Do not weaken them. Production use with separate API and collector service users requires the restricted group-based access documented in `docs/architecture.md` and is deferred to a future secure deployment change; never make the socket world-accessible.
+- Never present container-collected data as actual host data; preserve `environment` provenance (`host` or `container`) in snapshots and API status responses.
 - Do not mount the Docker socket or host tmux socket into the DevContainer. Do not require Docker access inside the container.
 - Do not add authentication or production deployment automation in the bootstrap.
 - Do not modify infrastructure outside this repository. Repository automation must not create host paths, edit global Workmux configuration, or install host packages; those are documented manual host prerequisites.
@@ -53,6 +55,8 @@ just setup           # prepare local dependencies
 just setup-frozen    # install from lockfiles safely in a new worktree
 just dev             # run API + web together
 just dev-api         # API only
+just collector       # read-only host collector (container run reports container test data)
+just test-collector  # collector protocol and API collector integration tests
 just dev-web         # web only
 just smoke-dev       # start dev stack, verify API health and frontend, stop children
 just fmt             # format Rust and frontend
@@ -92,7 +96,7 @@ If `just workspace-verify` fails, follow the recovery procedures in `README.md` 
 
 ## Code and UI conventions
 
-- Backend: Rust 2024 edition, Axum 0.8, Tokio, Serde, tracing with `EnvFilter`. Keep shared contracts in `crates/core`; keep router construction testable in `crates/api` library code.
+- Backend: Rust 2024 edition, Axum 0.8, Tokio, Serde, tracing with `EnvFilter`. Keep shared contracts (including collector snapshot, status, provenance, and protocol v1 models/constants) in `crates/core`; keep router construction testable in `crates/api` library code. The collector communicates only over a Unix domain socket with bounded protocol limits and timeouts; production host-native collector operation remains an explicit manual prerequisite and must not modify host infrastructure.
 - Frontend: Svelte 5 runes, strict TypeScript, Tailwind CSS v4, shadcn-svelte components, Lucide icons, Prettier + ESLint + svelte-check.
 - Frontend aliases use `#lib` (SvelteKit 3) and environment variables are defined in `web/src/env.ts` (`PUBLIC_API_BASE_URL` via `$app/env/public`).
 - Any mock or placeholder dashboard content must be visibly labeled **Demo data**. Never show a connected backend status unless `/api/health` actually returns HTTP 200 with `status: "ok"`.
