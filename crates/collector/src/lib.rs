@@ -7,8 +7,11 @@
 //! Safety boundaries for this crate:
 //! - No arbitrary shell command execution or external process invocation.
 //! - No Docker socket or host tmux socket access.
-//! - No Workmux, Docker, or Pi monitoring.
+//! - No Workmux/tmux/Docker monitoring and no Pi transcript, prompt, credential,
+//!   or model-output reads; agent monitoring reads only validated direct
+//!   metadata files from an explicitly configured restricted bridge directory.
 
+pub mod agents;
 pub mod config;
 pub mod discovery;
 pub mod host;
@@ -16,6 +19,7 @@ pub mod logging;
 pub mod protocol;
 pub mod server;
 
+pub use agents::{AgentMonitoringConfig, AgentMonitoringError, collect_agents, collect_agents_at};
 pub use config::{Config, ConfigError, DiscoveryLimits};
 pub use discovery::{
     DiscoveryError, ProjectDiscoveryConfig, classify_remote_url, collect_projects,

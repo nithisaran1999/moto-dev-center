@@ -3,12 +3,13 @@
 use std::fmt;
 
 use moto_dev_center_core::{
-    MAX_RESPONSE_BYTES, PROTOCOL_VERSION, ProjectDiscoverySnapshot, ProtocolErrorCode,
-    ProtocolResponse, ProtocolResult,
+    AgentMonitoringSnapshot, MAX_RESPONSE_BYTES, PROTOCOL_VERSION, ProjectDiscoverySnapshot,
+    ProtocolErrorCode, ProtocolResponse, ProtocolResult,
 };
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
+use crate::agents::{AgentMonitoringConfig, collect_agents};
 use crate::discovery::{ProjectDiscoveryConfig, collect_projects};
 use crate::host::collect_snapshot;
 
@@ -92,6 +93,15 @@ pub fn process_request_with_config(
     bytes: &[u8],
     discovery: &ProjectDiscoveryConfig,
 ) -> ProtocolResponse {
+    process_request_with_configs(bytes, discovery, &AgentMonitoringConfig::default())
+}
+
+/// Validate a request and build a protocol response using explicit discovery and agent configs.
+pub fn process_request_with_configs(
+    bytes: &[u8],
+    discovery: &ProjectDiscoveryConfig,
+    agent_monitoring: &AgentMonitoringConfig,
+) -> ProtocolResponse {
     let request: RawProtocolRequest = match serde_json::from_slice(bytes) {
         Ok(request) => request,
         Err(_) => {
@@ -139,6 +149,14 @@ pub fn process_request_with_config(
                 error.to_string(),
             ),
         },
+        "get_agents" => match collect_agents(agent_monitoring, discovery) {
+            Ok(agents) => fit_agents_response(request.request_id, agents),
+            Err(error) => ProtocolResponse::error(
+                Some(request.request_id),
+                ProtocolErrorCode::CollectionFailed,
+                error.to_string(),
+            ),
+        },
         _ => ProtocolResponse::error(
             Some(request.request_id),
             ProtocolErrorCode::UnsupportedMethod,
@@ -169,6 +187,25 @@ fn fit_projects_response(
         }
         projects.truncated = true;
         return ProtocolResponse::ok_projects(request_id, projects);
+    }
+}
+
+fn fit_agents_response(
+    request_id: String,
+    mut agents: AgentMonitoringSnapshot,
+) -> ProtocolResponse {
+    loop {
+        let response = ProtocolResponse::ok_agents(request_id.clone(), agents.clone());
+        match serde_json::to_vec(&response) {
+            Ok(bytes) if bytes.len() <= MAX_RESPONSE_BYTES => return response,
+            _ => {}
+        }
+        if agents.agents.pop().is_some() {
+            agents.truncated = true;
+            continue;
+        }
+        agents.truncated = true;
+        return ProtocolResponse::ok_agents(request_id, agents);
     }
 }
 
@@ -226,6 +263,20 @@ pub fn log_response(response: &ProtocolResponse) {
                 environment = ?projects.environment,
                 projects = projects.projects.len(),
                 truncated = projects.truncated,
+                "collector request handled"
+            );
+        }
+        ProtocolResult::Ok {
+            agents: Some(agents),
+            ..
+        } => {
+            tracing::info!(
+                request_id,
+                result = "ok",
+                environment = ?agents.environment,
+                agents = agents.agents.len(),
+                integrations = agents.integrations.len(),
+                truncated = agents.truncated,
                 "collector request handled"
             );
         }
@@ -347,7 +398,9 @@ mod tests {
         );
         assert_eq!(response.request_id.as_deref(), Some("projects-1"));
         match &response.result {
-            ProtocolResult::Ok { snapshot, projects } => {
+            ProtocolResult::Ok {
+                snapshot, projects, ..
+            } => {
                 assert!(snapshot.is_none());
                 let projects = projects.as_ref().expect("projects payload present");
                 assert!(projects.projects.is_empty());
@@ -404,6 +457,90 @@ mod tests {
             } => {
                 assert!(projects.truncated);
                 assert!(projects.projects.len() < 400);
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn get_agents_request_returns_disabled_snapshot_by_default() {
+        let response = process_request(
+            br#"{"protocol_version":1,"request_id":"agents-1","method":"get_agents"}"#,
+        );
+        assert_eq!(response.request_id.as_deref(), Some("agents-1"));
+        match &response.result {
+            ProtocolResult::Ok {
+                snapshot,
+                projects,
+                agents,
+            } => {
+                assert!(snapshot.is_none());
+                assert!(projects.is_none());
+                let agents = agents.as_ref().expect("agents payload present");
+                assert!(agents.agents.is_empty());
+                assert!(!agents.truncated);
+                assert_eq!(
+                    agents.integrations[0].status,
+                    moto_dev_center_core::AgentIntegrationStatus::Disabled
+                );
+                assert_eq!(
+                    agents.integrations[1].status,
+                    moto_dev_center_core::AgentIntegrationStatus::Unsupported
+                );
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+        let value = serde_json::to_value(&response).expect("response serializes");
+        assert!(value["result"].get("snapshot").is_none());
+        assert!(value["result"].get("projects").is_none());
+        assert!(value["result"].get("agents").is_some());
+    }
+
+    #[test]
+    fn oversized_agent_response_is_trimmed_and_marked_truncated() {
+        use moto_dev_center_core::{
+            AgentIntegration, AgentIntegrationKind, AgentIntegrationStatus, AgentRecord,
+            AgentState, AgentWorkspaceAssociation, AgentWorkspaceMatch, CollectionEnvironment,
+        };
+
+        let agent = |index: usize| AgentRecord {
+            agent_type: "pi".to_owned(),
+            session_id: format!("session-{index}-{}", "x".repeat(200)),
+            reported_state: AgentState::Idle,
+            state: AgentState::Idle,
+            status_updated_at_unix_ms: 1_700_000_000_000,
+            heartbeat_unix_ms: 1_700_000_000_000,
+            workspace: AgentWorkspaceAssociation {
+                workspace_path: format!("/very/long/path/{index}/{}", "y".repeat(500)),
+                match_kind: AgentWorkspaceMatch::Unmatched,
+                project_name: None,
+                project_path: None,
+                worktree_path: None,
+                branch: None,
+            },
+        };
+        let snapshot = AgentMonitoringSnapshot {
+            collected_at_unix_ms: 1_700_000_000_000,
+            environment: CollectionEnvironment::Container,
+            stale_after_seconds: 30,
+            retention_seconds: 3600,
+            integrations: vec![AgentIntegration {
+                kind: AgentIntegrationKind::PiProjectStatusBridge,
+                status: AgentIntegrationStatus::Active,
+            }],
+            agents: (0..400).map(agent).collect(),
+            truncated: false,
+        };
+        let response = fit_agents_response("trim".to_owned(), snapshot);
+        let encoded = serde_json::to_vec(&response).expect("response encodes");
+        assert!(encoded.len() <= MAX_RESPONSE_BYTES);
+        match response.result {
+            ProtocolResult::Ok {
+                agents: Some(agents),
+                ..
+            } => {
+                assert!(agents.truncated);
+                assert!(agents.agents.len() < 400);
             }
             other => panic!("unexpected response: {other:?}"),
         }

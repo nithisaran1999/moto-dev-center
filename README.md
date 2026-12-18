@@ -2,7 +2,7 @@
 
 Private, self-hosted Developer Control Plane for managing projects, Git worktrees, Workmux, tmux, Pi agents, OpenSpec changes, Docker containers, and server resources.
 
-This repository provides a Rust/Axum API, a read-only host collector over a Unix domain socket, a SvelteKit static SPA dashboard shell, a repeatable Just-based development workflow, and a persistent DevContainer wired for host-side Workmux and Git worktrees. The collector gathers basic host information (hostname, OS, uptime, timestamp, and host/container provenance) and read-only Git project discovery from explicitly configured roots. Workmux, Docker, Pi monitoring, and other control-plane integrations are not implemented yet.
+This repository provides a Rust/Axum API, a read-only host collector over a Unix domain socket, a SvelteKit static SPA dashboard shell, a repeatable Just-based development workflow, and a persistent DevContainer wired for host-side Workmux and Git worktrees. The collector gathers basic host information (hostname, OS, uptime, timestamp, and host/container provenance), read-only Git project discovery from explicitly configured roots, and, when explicitly configured, read-only Pi agent lifecycle metadata from a restricted bridge directory. Workmux, Docker, and other control-plane integrations are not implemented yet.
 
 ## Tech stack
 
@@ -28,7 +28,7 @@ The project runs inside one persistent DevContainer named `dev-moto-dev-center` 
 
 Repository automation does **not** install development tools on the host and does **not** modify global Workmux configuration. Treat the host configuration as an explicit prerequisite; repository automation cannot verify host state from inside the container.
 
-Verified for this change: Workmux 0.1.286, tmux 3.8a, Docker 29.10.2, and Pi 1.10.0. Main and linked worktree verification, SSH forwarding and identities, missing-container/missing-worktree failure handling, frozen dependency installation, separate workspace-scoped Pi session directories, and absence of Docker or host tmux socket mounts all passed. Workmux recognizes the workspace from the project config, but live agent status tracking is not yet working.
+Verified for this change: Workmux 0.1.286, tmux 3.8a, Docker 29.10.2, and Pi 1.10.0. Main and linked worktree verification, SSH forwarding and identities, missing-container/missing-worktree failure handling, frozen dependency installation, separate workspace-scoped Pi session directories, and absence of Docker or host tmux socket mounts all passed. Workmux recognizes the workspace from the project config, but native Workmux agent status tracking is not working in this containerized architecture; the opt-in project-scoped Pi status bridge described below is the verified metadata path instead.
 
 Required host state on Arch Linux:
 
@@ -38,7 +38,8 @@ Required host state on Arch Linux:
 - The host SSH agent is running and `SSH_AUTH_SOCK` is set before container creation. The socket `${SSH_AUTH_SOCK}` is bind-mounted to `/tmp/ssh-auth.sock`, `SSH_AUTH_SOCK=/tmp/ssh-auth.sock` is set in the container environment, and `ssh-add -L` works inside the container.
 - `/srv/pi` exists on the host with readable shared Pi configuration and credentials; it is mounted read-only at `/srv/pi`.
 - The persistent container is named `dev-moto-dev-center`.
-- Workmux 0.1.286 supports the project-level schema used by `.workmux.yaml` (`main_branch`, `base_branch`, `worktree_dir`, `agent`, `panes`) and recognizes the workspace. Verify the installed host version before relying on other capabilities; live agent status tracking is not yet working (see below).
+- Workmux 0.1.286 supports the project-level schema used by `.workmux.yaml` (`main_branch`, `base_branch`, `worktree_dir`, `agent`, `panes`) and recognizes the workspace. Verify the installed host version before relying on other capabilities; native Workmux agent status tracking is not working (see below).
+- Optional manual host prerequisite for agent monitoring: create a dedicated restricted runtime directory such as `/home/<user>/.local/state/moto-dev-center/agent-status` with mode `0700`, owned by the host/container user, and explicitly bind-mount it into the container at `/run/moto-dev-center/agent-status` when recreating the container (for example add `source=${localEnv:HOME}/.local/state/moto-dev-center/agent-status,target=/run/moto-dev-center/agent-status,type=bind` to the DevContainer mounts manually). Do not use `/srv/pi`, the repository, a world-accessible `/tmp` path, or automatic host/global configuration changes.
 
 Useful read-only host checks:
 
@@ -100,6 +101,7 @@ The web dev server proxies `/api` to `http://127.0.0.1:3000`, so the browser can
 | `just dev-api` | Run only the Rust API (`crates/api`) |
 | `just collector` | Run the read-only `moto-collector` process (inside the DevContainer this reports container test data) |
 | `just test-collector` | Run collector protocol tests and API collector integration tests |
+| `just test-bridge` | Run project-scoped Pi agent status bridge tests |
 | `just dev-web` | Run only the SvelteKit web server (`web/`) |
 | `just smoke-dev` | Start the development stack, verify API health and frontend reachability, and stop all started processes |
 | `just fmt` | Format Rust and frontend code |
@@ -195,12 +197,38 @@ Do not use `--force`, `git worktree remove --force`, `git reset --hard`, or `git
 
 ## Agent status tracking compatibility
 
-Verified on this host with installed Workmux 0.1.286 and Pi 1.10.0: Workmux recognizes the project workspace from `.workmux.yaml`, but live agent status tracking is **not yet working**.
+Verified on this host with installed Workmux 0.1.286 and Pi 1.10.0: Workmux recognizes the project workspace from `.workmux.yaml`, but native Workmux agent status tracking is **not working** in this containerized architecture.
 
 - Workmux's Pi status tracking requires a Pi extension in the agent directory that invokes `workmux register-agent` and `workmux set-window-status` from inside the Pi process. Workmux is a host tool; it is not installed in the container, and the host tmux socket is intentionally not exposed to the container.
 - Pi's program-status/OSC 7501 reporting is not forwarded by tmux by default.
-- No optional non-global Workmux or Pi configuration has been verified to bridge status reporting without exposing the host tmux socket or installing Workmux in the container.
-- Therefore live Workmux agent status tracking remains **unsupported/not working in this containerized architecture as currently configured**. Project automation and documentation do not present unverified status as live.
+- No optional non-global Workmux or Pi configuration has been verified to bridge native status reporting without exposing the host tmux socket or installing Workmux in the container.
+- Therefore native Workmux agent status tracking remains **unsupported/not working in this containerized architecture as currently configured**. Documentation, the collector snapshot integration status, and project automation report it as unsupported rather than presenting unverified native status as live.
+
+### Opt-in project-scoped Pi status bridge
+
+The repository includes a tracked project-local Pi extension at `.pi/extensions/moto-agent-status.ts`. It loads only through Pi project trust, requires no global Pi or Workmux configuration changes, and is inert unless `MOTO_AGENT_STATUS_DIR` points to an existing dedicated restricted runtime directory (mode `0700`, owner-only) that is not inside `/srv/pi` or the repository. The extension writes only minimal lifecycle metadata atomically with `0600` permissions: schema version, agent type `pi`, opaque session id, canonical workspace path, reported state, status timestamp, and heartbeat timestamp. It never reads or writes conversation transcripts, prompts, message/tool content, credentials, environment secrets, session JSONL files, or model output, and never executes shell commands, external programs, or network requests.
+
+Verified Pi 1.10.0 lifecycle events map to states as follows: `session_start` and `agent_settled` report `idle` (`agent_end` is not treated as final idle because Pi may still retry, compact, or continue), `before_agent_start`/`agent_start` report `working`, `ui_prompt_start`/`ui_prompt_end` report `waiting` and then restore the prior active/idle state, `session_shutdown` records terminal `completed` and clears the heartbeat timer, explicit failure may record `error`, and unmapped situations report `unknown`. The heartbeat refreshes every 10 seconds while active so abrupt termination is later detected as stale by the collector rather than presented as idle or completed.
+
+Manual opt-in steps (host/DevContainer changes remain explicit, manual actions):
+
+1. On the host, manually create the restricted runtime directory with owner-only permissions, for example:
+   ```bash
+   install -d -m 700 "$HOME/.local/state/moto-dev-center/agent-status"
+   ```
+2. Explicitly bind-mount that host directory into `dev-moto-dev-center` at a dedicated container path such as `/run/moto-dev-center/agent-status` (same owner/UID, mode `0700`) when recreating the container. Do not mount the Docker or host tmux socket, and do not write into `/srv/pi`.
+3. Opt in by setting `MOTO_AGENT_STATUS_DIR=/run/moto-dev-center/agent-status` in the container environment for Pi and for the collector (or a matching host path for a host-native collector). Repository automation does not create host directories, edit global Workmux/Pi configuration, weaken permissions, or enable the bridge by default.
+4. Restart Pi sessions after changing the environment; verify metadata files appear with mode `0600` under the restricted directory and that the collector reports the Pi bridge integration as active.
+
+In the current single-user development model, directory mode `0700` and file mode `0600` are intentional. A future separate collector service user requires a restricted group-based runtime directory design and must never make the bridge world-accessible.
+
+Manual live verification was performed against the real restricted bridge directory and mounted project roots (no fixture or mock agent data):
+
+- Host status directory mode `0700` and agent metadata file mode `0600` confirmed.
+- A real running Pi session was detected by the dashboard through `GET /api/agents`.
+- The agent was associated with the correct project (`moto-dev-center`) and linked worktree (`/home/moto/projects/moto-dev-center-worktrees/feat-agent-monitor`, branch `feat/agent-monitor`).
+- Live Pi lifecycle status changes were observed updating the reported agent state.
+- The manually started collector, API, and frontend services were stopped after verification.
 
 ## Workmux smoke-test procedure (manual host action)
 
@@ -224,7 +252,7 @@ Run this on the host after confirming the host prerequisites and that `dev-moto-
 
 ## Host collector
 
-The collector is a separate Rust executable (`moto-collector`) built from `crates/collector`. It reads fixed local system files for hostname, OS name/version, and uptime plus read-only Git project metadata from configured roots, then serves versioned JSON over a Unix domain socket. The API polls it into in-memory caches and exposes `GET /api/collector/status` and `GET /api/projects`; the API starts and serves all endpoints even when the collector is absent or disconnected.
+The collector is a separate Rust executable (`moto-collector`) built from `crates/collector`. It reads fixed local system files for hostname, OS name/version, and uptime plus read-only Git project metadata from configured roots and, when explicitly configured, minimal agent status metadata from the restricted bridge directory, then serves versioned JSON over a Unix domain socket. The API polls it into in-memory caches and exposes `GET /api/collector/status`, `GET /api/projects`, and `GET /api/agents`; the API starts and serves all endpoints even when the collector is absent or disconnected.
 
 Run the collector in a separate terminal while developing:
 
@@ -238,9 +266,9 @@ curl http://127.0.0.1:3000/api/collector/status
 Protocol and safety summary:
 
 - Unix domain socket default `/tmp/moto-dev-center-collector.sock` (override with `MOTO_COLLECTOR_SOCKET` for both processes); socket permissions are user-only (`0600`). This is a **development/single-user limitation**: the API and collector currently run as the same user, and `0600` prevents a separately deployed API service user from connecting. Do not weaken it to world access; the required restricted group-based access for separate service users is deferred to a future secure deployment change (see below).
-- Protocol version 1: one newline-delimited JSON request/response per connection, `get_snapshot` and additive `get_projects` methods, request limit 4096 bytes, response limit 65536 bytes (oversized project responses are trimmed with `truncated: true`), per-connection collector I/O timeout (2s default), and API request timeout (`MOTO_COLLECTOR_REQUEST_TIMEOUT_MS`, default 1000ms). `get_snapshot` responses remain compatible with older clients/collectors; an older collector returns `unsupported_method` for `get_projects`, which the API reports as unavailable projects while keeping host status working.
+- Protocol version 1: one newline-delimited JSON request/response per connection, `get_snapshot` plus additive `get_projects` and `get_agents` methods, request limit 4096 bytes, response limit 65536 bytes (oversized project or agent responses are trimmed deterministically with `truncated: true`), per-connection collector I/O timeout (2s default), and API request timeout (`MOTO_COLLECTOR_REQUEST_TIMEOUT_MS`, default 1000ms). `get_snapshot` responses remain compatible with older clients/collectors; an older collector returns `unsupported_method` for `get_projects`/`get_agents`, which the API reports as refresh failures while keeping host status and other endpoints working.
 - Status freshness: `unavailable` when no snapshot has been cached, `fresh` when the snapshot age since the last successful refresh is within `MOTO_COLLECTOR_STALE_AFTER_SECS` (default 30s), and `stale` when older. Failed refreshes retain the last snapshot, mark `collector.connected = false`, and record `collector.last_error`.
-- The collector does not execute shell commands, invoke external Git/helper programs, use the network, modify repositories or Git index data, run hooks/filters/textconv/fsmonitor/credential helpers, access the Docker or host tmux socket, or monitor Workmux, Docker, or Pi. It introduces no database or additional service.
+- The collector does not execute shell commands, invoke external Git/helper programs, use the network, modify repositories or Git index data, run hooks/filters/textconv/fsmonitor/credential helpers, access the Docker or host tmux socket, monitor Workmux/tmux/Docker, or read Pi session transcripts, prompts, credentials, or model output. Agent monitoring reads only validated direct metadata files under the explicitly configured restricted bridge directory. It introduces no database or additional service.
 - Invalid requests, disconnections, and timeouts are handled without crashing the collector or API.
 
 ### Project discovery (read-only)
@@ -252,6 +280,16 @@ For each discovered repository the collector reports name, canonical path, branc
 Remote providers are classified as `github`, `gitlab`, `other`, or `unknown`. GitHub and `gitlab.com` are recognized automatically; additional self-hosted GitLab hosts are configured with `MOTO_GITLAB_HOSTS` (comma-separated `host` or `host:port`). Remote URLs are sanitized by removing credentials, userinfo, query strings, and fragments, and local/missing remotes expose no URL. Project snapshots never include repository contents, environment files, or credentials.
 
 The Projects dashboard page consumes `GET /api/projects` and renders real API data with distinct loading, empty, unavailable, disconnected, stale, truncated, and host/container provenance states. Linked worktrees are shown under their owning project; there is no demo project data. Container-collected discovery results are clearly labeled as container data and never presented as host data.
+
+### Agent monitoring (read-only)
+
+Agent monitoring is disabled by default and reads only validated metadata files written by the opt-in project-scoped Pi extension described above. It is enabled only when `MOTO_AGENT_STATUS_DIR` is explicitly configured as an absolute path to an existing owner-only (`0700`) restricted directory that is not a symlink. Missing, unreadable, symlinked, or group/world-accessible directories are reported as the Pi bridge integration state `unavailable`; unset/blank configuration reports `disabled`; readable directories report `active`. The Workmux native integration is always reported as `unsupported` in this containerized architecture.
+
+The collector reads only direct regular files in the configured directory (no recursion or symlink following), rejects malformed, oversized, or unknown-field records, validates schema version 1 and absolute workspace paths, and deduplicates records by agent type and session id using the newest valid heartbeat. `stale` is derived for `working`/`idle`/`waiting` records whose heartbeat is older than `MOTO_AGENT_STALE_AFTER_SECS` while preserving `reported_state`; terminal `completed`/`error` states are preserved until `MOTO_AGENT_RETENTION_SECS`; `unknown` records remain `unknown`. Records older than retention are omitted. Collection is bounded by record count, file size, and time (`MOTO_AGENT_MAX_RECORDS` default 200, `MOTO_AGENT_MAX_FILE_BYTES` default 4096, `MOTO_AGENT_TIMEOUT_MS` default 250ms), and bounds set `truncated: true`.
+
+Each agent is associated only by exact canonical workspace-path match with discovered project main paths or linked worktree paths, attaching project name/path, linked worktree path when applicable, and branch (or null for detached HEAD). Unmatched workspace paths are reported as `unmatched` without prefix/nearby heuristics. Agents are de-duplicated and sorted deterministically; `get_agents` responses are trimmed to the protocol response limit with `truncated: true`. Agent snapshots include collection timestamp and host/container provenance and never include prompts, transcripts, credentials, or model output.
+
+The Agents page consumes `GET /api/agents` and renders real API data only: loading, API failure/unavailable with retry, active-empty versus disabled/unavailable/unsupported monitoring explanations, provenance, freshness, disconnected/stale/truncated notices, and integration statuses. Agent cards show type, session id, state badges (`working`, `idle`, `waiting`, `completed`, `error`, `stale`, `unknown`), status and heartbeat timestamps, workspace path, and exact project/branch/worktree association or an unassociated label. Genuinely idle fresh agents are distinguished from stale, disconnected, unsupported, and unknown conditions; there are no demo metrics or agent control/assignment actions.
 
 ### Container test data versus actual host data
 
@@ -288,6 +326,12 @@ Backend environment variables:
 | `MOTO_PROJECT_DISCOVERY_MAX_ENTRIES` | `2000` | Collector maximum visited filesystem entries per discovery run (positive integer) |
 | `MOTO_PROJECT_DISCOVERY_MAX_PROJECTS` | `100` | Collector maximum reported projects (positive integer) |
 | `MOTO_PROJECT_DISCOVERY_TIMEOUT_MS` | `750` | Collector total discovery time budget in milliseconds (positive integer, below default API timeout) |
+| `MOTO_AGENT_STATUS_DIR` | unset (agent monitoring disabled) | Collector and Pi extension restricted bridge directory (absolute path, existing owner-only `0700` directory, never `/srv/pi` or the repository) |
+| `MOTO_AGENT_STALE_AFTER_SECS` | `30` | Collector heartbeat age after which active agents become stale (positive integer) |
+| `MOTO_AGENT_RETENTION_SECS` | `3600` | Collector age after which agent records are omitted (positive integer) |
+| `MOTO_AGENT_MAX_RECORDS` | `200` | Collector maximum processed agent metadata files per request (positive integer) |
+| `MOTO_AGENT_MAX_FILE_BYTES` | `4096` | Collector maximum agent metadata file size in bytes (positive integer) |
+| `MOTO_AGENT_TIMEOUT_MS` | `250` | Collector agent metadata collection time budget in milliseconds (positive integer) |
 | `RUST_LOG` | `moto_dev_center_api=info,tower_http=info` | Log filter for structured tracing output (collector default `moto_dev_center_collector=info,moto_collector=info`) |
 
 Frontend configuration:
@@ -306,6 +350,7 @@ Frontend configuration:
 - `GET /api/version` → HTTP 200 with `{"name":"moto-dev-center","version":"<version>"}`
 - `GET /api/collector/status` → HTTP 200 with `collector` connectivity, `freshness` (`fresh`/`stale`/`unavailable`), `snapshot_age_seconds`, and the cached `snapshot` including `environment` provenance; returns HTTP 200 with `connected: false` and any cached snapshot when disconnected
 - `GET /api/projects` → HTTP 200 with `collector` connectivity, `freshness`, `snapshot_age_seconds`, and cached project `snapshot` (environment provenance, projects, linked worktrees, sanitized remotes, `truncated`, collection timestamp); always returns HTTP 200 with `connected: false`, `freshness: unavailable`, and null snapshot fields before any successful project refresh
+- `GET /api/agents` → HTTP 200 with `collector` connectivity, `freshness`, `snapshot_age_seconds`, and cached agent `snapshot` (environment provenance, integration statuses for Pi bridge/Workmux native, agent records with reported/effective states, timestamps, workspace association, `truncated`, collection timestamp); returns HTTP 200 with `connected: false`, `freshness: unavailable`, and null snapshot fields before any successful refresh, and preserves stale/disconnected/unsupported/unknown states without synthesizing live status
 
 ## Project layout
 
@@ -321,6 +366,7 @@ docs/          # Architecture documentation
 openspec/      # OpenSpec project configuration, specs, and changes
 .agents/       # Project-level OpenSpec skills tracked in Git
 .pi/prompts/   # Project-level Pi prompt templates tracked in Git
+.pi/extensions/# Project-level Pi extensions including the opt-in agent status bridge
 .workmux.yaml  # Project-level Workmux configuration
 ```
 
@@ -345,6 +391,7 @@ Run `just workspace-verify` inside the container first; it reports actionable er
 - Themes: dark, light, and system (persisted and synced with OS preference).
 - Backend status: driven by the real health endpoint; shows connected, checking, or unavailable.
 - Projects page: reads the real `GET /api/projects` endpoint and shows loading, empty, unavailable, disconnected, stale-age, truncated, and host/container provenance states with linked worktrees nested under projects; no demo badge or placeholder projects.
+- Agents page: reads the real `GET /api/agents` endpoint and shows loading, unavailable/error, active-empty versus disabled/unavailable/unsupported monitoring, disconnected, stale, truncated, provenance, integration status, and agent state/association cards; read-only with no demo content or control actions.
 - Other placeholder metrics and lists remain visibly marked as **Demo data** until real integrations exist.
 
 ## OpenSpec workflow
@@ -368,8 +415,8 @@ This project deliberately does **not**:
 - install development tools on the host
 - modify global Workmux configuration automatically
 - execute destructive Git commands
-- extend the collector with arbitrary shell execution, external Git/helper command invocation, network access, repository modification, Docker/tmux socket access, or Workmux/Docker/Pi monitoring
-- implement extended host collectors beyond basic hostname/OS/uptime and configured-root project discovery, authentication, or production deployment
+- extend the collector with arbitrary shell execution, external Git/helper command invocation, network access, repository modification, Docker/tmux socket access, Workmux/tmux/Docker monitoring, or Pi transcript/prompt/credential/model-output reads
+- implement extended host collectors beyond basic hostname/OS/uptime, configured-root read-only project discovery, and configured restricted-directory agent lifecycle metadata, authentication, or production deployment
 - introduce Redis or PostgreSQL
 - modify infrastructure outside the repository
 

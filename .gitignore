@@ -33,11 +33,13 @@ config/local.toml
 .idea/
 .DS_Store
 
-# Project agent assets: skills and prompts are tracked; credentials and sessions are not
+# Project agent assets: skills, prompts, and the project-scoped status extension are tracked;
+# credentials, settings, and sessions are not
 .agents/*
 !.agents/skills/
 .pi/*
 !.pi/prompts/
+!.pi/extensions/
 .pi/auth.json
 .pi/sessions/
 .pi/settings.json

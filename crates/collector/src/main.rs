@@ -1,6 +1,6 @@
 use moto_dev_center_collector::{
-    CollectorServer, Config, ProjectDiscoveryConfig, ServerConfig, init_tracing,
-    server::ServerError,
+    AgentMonitoringConfig, CollectorServer, Config, ProjectDiscoveryConfig, ServerConfig,
+    init_tracing, server::ServerError,
 };
 
 async fn shutdown_signal() {
@@ -56,7 +56,17 @@ async fn main() {
         config.gitlab_hosts.clone(),
         config.discovery_limits.clone(),
     );
-    let server_config = ServerConfig::new(socket_path).with_project_discovery(discovery_config);
+    let agent_monitoring = AgentMonitoringConfig::new(
+        config.agent_status_dir.clone(),
+        config.agent_stale_after,
+        config.agent_retention,
+        config.agent_max_records,
+        config.agent_max_file_bytes,
+        config.agent_timeout,
+    );
+    let server_config = ServerConfig::new(socket_path)
+        .with_project_discovery(discovery_config)
+        .with_agent_monitoring(agent_monitoring);
     let server = match CollectorServer::bind(server_config) {
         Ok(server) => server,
         Err(error) => {

@@ -6,12 +6,13 @@ This repository is Moto Dev Center, a private self-hosted Developer Control Plan
 
 - `crates/core` — shared domain contracts and service metadata
 - `crates/api` — HTTP interface, configuration, logging, graceful shutdown, tests
-- `crates/collector` — read-only basic host collector library and `moto-collector` executable (fixed local file reads only; no shell, Docker/tmux sockets, or Workmux/Docker/Pi monitoring)
+- `crates/collector` — read-only host collector library and `moto-collector` executable (fixed local reads, configured-root Git discovery, and validated restricted-directory agent metadata only; no shell, Docker/tmux sockets, Workmux/tmux/Docker monitoring, or Pi transcript/prompt/credential/model-output reads)
 - `web/` — SvelteKit + Svelte 5 + TypeScript SPA (Bun-managed)
 - `docs/` — architecture and project documentation
 - `openspec/` — OpenSpec configuration, main specs, and in-flight changes
 - `.agents/skills/` — project-level OpenSpec skills (tracked in Git)
 - `.pi/prompts/` — project-level Pi prompt templates (tracked in Git)
+- `.pi/extensions/` — project-level Pi extensions including the opt-in agent status bridge (tracked in Git)
 - `.devcontainer/` — persistent project DevContainer configuration
 - `.workmux.yaml` — project-level Workmux worktree and agent launch configuration
 - `scripts/` — workspace verification, worktree validation, Pi profile/launch, host launcher, and smoke-test helpers
@@ -26,13 +27,13 @@ This repository is Moto Dev Center, a private self-hosted Developer Control Plan
 - `/srv/pi` is mounted read-only. Never write to, replace, or copy back into shared Pi configuration or credentials. A container-local writable Pi profile is derived from it without overwriting the source.
 - Pi sessions are stored outside `/srv/pi` and the repository, partitioned by canonical absolute workspace path. Do not share session directories between workspaces or commit session data.
 - Project `.agents/skills/` and `.pi/prompts/` must remain discoverable in every worktree; do not hide them with shared Pi configuration.
-- Host configuration is an **explicit prerequisite** and is not verified by repository automation. Never install development tools on the host, and never modify global Workmux configuration automatically.
+- Host configuration is an **explicit prerequisite** and is not verified by repository automation. Never install development tools on the host, and never modify global Workmux configuration automatically. Agent monitoring additionally requires a manually provisioned restricted host runtime directory (mode `0700`) explicitly bind-mounted into the container (for example at `/run/moto-dev-center/agent-status`) with `MOTO_AGENT_STATUS_DIR` configured for Pi and the collector; never create host directories automatically, use `/srv/pi` or the repository for metadata, or make the directory world-accessible.
 
 ## Boundaries and safety rules
 
 - Keep the architecture a modular monolith; do not introduce microservices or a message broker.
 - Do not add Redis or PostgreSQL. SQLx + SQLite is the intended future persistence stack, not yet initialized.
-- The collector is limited to read-only basic host information (hostname, OS, uptime, timestamp, and `host`/`container` provenance) from fixed local files. Do not add arbitrary shell execution, external command invocation, Docker socket access, host tmux socket access, or Workmux/Docker/Pi monitoring.
+- The collector is limited to read-only basic host information (hostname, OS, uptime, timestamp, and `host`/`container` provenance) from fixed local files, read-only Git project discovery from explicitly configured roots, and validated direct metadata files from the explicitly configured restricted agent bridge directory. Do not add arbitrary shell execution, external command invocation, network access, Docker socket access, host tmux socket access, Workmux/tmux/Docker monitoring, or Pi session/transcript/prompt/credential/model-output reads.
 - The collector socket's current `0600` user-only permissions are a development/single-user limitation. Do not weaken them. Production use with separate API and collector service users requires the restricted group-based access documented in `docs/architecture.md` and is deferred to a future secure deployment change; never make the socket world-accessible.
 - Never present container-collected data as actual host data; preserve `environment` provenance (`host` or `container`) in snapshots and API status responses.
 - Do not mount the Docker socket or host tmux socket into the DevContainer. Do not require Docker access inside the container.
@@ -41,7 +42,7 @@ This repository is Moto Dev Center, a private self-hosted Developer Control Plan
 - Do not commit secrets, credentials, tokens, private configuration, `.env` files, keys, shared Pi configuration, Pi sessions, worktree runtime data, or agent session/runtime data.
 - Do not execute destructive Git commands (`git reset --hard`, `git clean -fdx`, forced worktree removal, or automatic branch deletion).
 - Do not perform `git commit`, `git push`, merge, archive OpenSpec changes, or deploy automatically. Only do so when explicitly requested.
-- Host prerequisites and Workmux schema compatibility were verified manually for this change (Workmux 0.1.286, tmux 3.8a, Docker 29.10.2, Pi 1.10.0) and remain explicit prerequisites. Workmux recognizes the project workspace, but live agent status tracking is not yet working; do not claim live Workmux agent status. See README for the compatibility finding.
+- Host prerequisites and Workmux schema compatibility were verified manually for this change (Workmux 0.1.286, tmux 3.8a, Docker 29.10.2, Pi 1.10.0) and remain explicit prerequisites. Workmux recognizes the project workspace, but native Workmux agent status tracking is not working in the containerized architecture; do not claim live Workmux agent status. The opt-in project-scoped Pi status bridge (`.pi/extensions/moto-agent-status.ts`) reports only minimal lifecycle metadata to `MOTO_AGENT_STATUS_DIR` and must never read transcripts, prompts, credentials, or model output, execute shell commands, or modify global Pi/Workmux configuration. See README and `docs/architecture.md` for details.
 
 ## Development workflow
 
@@ -57,6 +58,7 @@ just dev             # run API + web together
 just dev-api         # API only
 just collector       # read-only host collector (container run reports container test data)
 just test-collector  # collector protocol and API collector integration tests
+just test-bridge     # project-scoped Pi agent status bridge tests
 just dev-web         # web only
 just smoke-dev       # start dev stack, verify API health and frontend, stop children
 just fmt             # format Rust and frontend

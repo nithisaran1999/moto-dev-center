@@ -176,6 +176,139 @@ pub struct ProjectsStatusResponse {
     pub snapshot: Option<ProjectDiscoverySnapshot>,
 }
 
+/// Agent monitoring integration kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentIntegrationKind {
+    /// Opt-in project-scoped Pi metadata bridge.
+    PiProjectStatusBridge,
+    /// Native host Workmux agent status tracking.
+    WorkmuxNativeStatus,
+}
+
+/// Availability/support state for an agent monitoring integration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentIntegrationStatus {
+    /// Integration is configured and readable/reporting.
+    Active,
+    /// Integration is explicitly disabled or not configured.
+    Disabled,
+    /// Integration is configured but unavailable at runtime.
+    Unavailable,
+    /// Integration is not supported in this architecture.
+    Unsupported,
+}
+
+/// Reported status of one agent monitoring integration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentIntegration {
+    /// Integration identifier.
+    pub kind: AgentIntegrationKind,
+    /// Integration availability/support status.
+    pub status: AgentIntegrationStatus,
+}
+
+/// Lifecycle state for an observed agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentState {
+    /// Agent is actively processing work.
+    Working,
+    /// Agent has settled and is waiting for new input.
+    Idle,
+    /// Agent is waiting on a blocking user prompt.
+    Waiting,
+    /// Agent session ended cleanly.
+    Completed,
+    /// Agent reported an explicit lifecycle failure.
+    Error,
+    /// Active state whose heartbeat exceeded the stale threshold.
+    Stale,
+    /// State could not be verified or is unsupported.
+    Unknown,
+}
+
+/// How an agent workspace path matched discovered project metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentWorkspaceMatch {
+    /// Workspace path matches a discovered project main worktree.
+    Project,
+    /// Workspace path matches a discovered linked worktree.
+    Worktree,
+    /// Workspace path did not exactly match any discovered project/worktree.
+    Unmatched,
+}
+
+/// Association between an agent workspace path and a discovered project/worktree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentWorkspaceAssociation {
+    /// Canonical absolute workspace path reported by the agent bridge.
+    pub workspace_path: String,
+    /// Exact-match association result.
+    pub match_kind: AgentWorkspaceMatch,
+    /// Owning project name when matched.
+    pub project_name: Option<String>,
+    /// Owning project main path when matched.
+    pub project_path: Option<String>,
+    /// Linked worktree path when matched to a linked worktree.
+    pub worktree_path: Option<String>,
+    /// Branch name when the matched project or worktree is not detached.
+    pub branch: Option<String>,
+}
+
+/// Observed agent record with effective and reported state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentRecord {
+    /// Agent type identifier, for example `pi`.
+    pub agent_type: String,
+    /// Opaque session identifier.
+    pub session_id: String,
+    /// State reported by the bridge before stale/unknown derivation.
+    pub reported_state: AgentState,
+    /// Effective state after collector-derived stale handling.
+    pub state: AgentState,
+    /// Time of the last reported state change in milliseconds since the Unix epoch.
+    pub status_updated_at_unix_ms: u64,
+    /// Time of the last bridge heartbeat in milliseconds since the Unix epoch.
+    pub heartbeat_unix_ms: u64,
+    /// Exact workspace association metadata.
+    pub workspace: AgentWorkspaceAssociation,
+}
+
+/// Read-only agent monitoring snapshot from the collector.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentMonitoringSnapshot {
+    /// Collection time as milliseconds since the Unix epoch.
+    pub collected_at_unix_ms: u64,
+    /// Whether collection ran on the host or inside a container.
+    pub environment: CollectionEnvironment,
+    /// Heartbeat age after which active agents become stale.
+    pub stale_after_seconds: u64,
+    /// Record age after which agents are omitted from snapshots.
+    pub retention_seconds: u64,
+    /// Integration support/availability statuses.
+    pub integrations: Vec<AgentIntegration>,
+    /// Collected agents sorted deterministically.
+    pub agents: Vec<AgentRecord>,
+    /// Whether collection or response trimming truncated results.
+    pub truncated: bool,
+}
+
+/// Response body for `GET /api/agents`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentsStatusResponse {
+    /// Collector connectivity state.
+    pub collector: CollectorConnectivity,
+    /// Freshness of the cached agent snapshot.
+    pub freshness: SnapshotFreshness,
+    /// Age of the cached agent snapshot in whole seconds.
+    pub snapshot_age_seconds: Option<u64>,
+    /// Cached agent monitoring snapshot, when available.
+    pub snapshot: Option<AgentMonitoringSnapshot>,
+}
+
 /// Supported protocol request methods.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -184,6 +317,8 @@ pub enum ProtocolMethod {
     GetSnapshot,
     /// Collect and return a fresh project discovery snapshot.
     GetProjects,
+    /// Collect and return a fresh agent monitoring snapshot.
+    GetAgents,
 }
 
 /// Request sent from the API to the collector.
@@ -219,7 +354,7 @@ pub enum ProtocolErrorCode {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum ProtocolResult {
-    /// Successful response carrying either a host snapshot or project snapshot.
+    /// Successful response carrying a host, project, or agent snapshot.
     Ok {
         /// Collected host snapshot, when requested.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -227,6 +362,9 @@ pub enum ProtocolResult {
         /// Collected project discovery snapshot, when requested.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         projects: Option<ProjectDiscoverySnapshot>,
+        /// Collected agent monitoring snapshot, when requested.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agents: Option<AgentMonitoringSnapshot>,
     },
     /// Structured protocol error response.
     Error {
@@ -258,6 +396,7 @@ impl ProtocolResponse {
             result: ProtocolResult::Ok {
                 snapshot: Some(snapshot),
                 projects: None,
+                agents: None,
             },
         }
     }
@@ -271,6 +410,21 @@ impl ProtocolResponse {
             result: ProtocolResult::Ok {
                 snapshot: None,
                 projects: Some(projects),
+                agents: None,
+            },
+        }
+    }
+
+    /// Build a successful agent monitoring snapshot response.
+    #[must_use]
+    pub fn ok_agents(request_id: impl Into<String>, agents: AgentMonitoringSnapshot) -> Self {
+        Self {
+            protocol_version: PROTOCOL_VERSION,
+            request_id: Some(request_id.into()),
+            result: ProtocolResult::Ok {
+                snapshot: None,
+                projects: None,
+                agents: Some(agents),
             },
         }
     }
@@ -572,7 +726,8 @@ mod tests {
             decoded.result,
             ProtocolResult::Ok {
                 snapshot: Some(_),
-                projects: None
+                projects: None,
+                agents: None
             }
         ));
     }
@@ -596,5 +751,178 @@ mod tests {
         let decoded: ProtocolResponse =
             serde_json::from_value(value).expect("response deserializes");
         assert_eq!(decoded, response);
+    }
+
+    fn sample_agents() -> AgentMonitoringSnapshot {
+        AgentMonitoringSnapshot {
+            collected_at_unix_ms: 1_700_000_000_000,
+            environment: CollectionEnvironment::Container,
+            stale_after_seconds: 30,
+            retention_seconds: 3600,
+            integrations: vec![
+                AgentIntegration {
+                    kind: AgentIntegrationKind::PiProjectStatusBridge,
+                    status: AgentIntegrationStatus::Active,
+                },
+                AgentIntegration {
+                    kind: AgentIntegrationKind::WorkmuxNativeStatus,
+                    status: AgentIntegrationStatus::Unsupported,
+                },
+            ],
+            agents: vec![AgentRecord {
+                agent_type: "pi".to_owned(),
+                session_id: "session-1".to_owned(),
+                reported_state: AgentState::Idle,
+                state: AgentState::Idle,
+                status_updated_at_unix_ms: 1_700_000_000_000,
+                heartbeat_unix_ms: 1_700_000_000_000,
+                workspace: AgentWorkspaceAssociation {
+                    workspace_path: "/tmp/sample".to_owned(),
+                    match_kind: AgentWorkspaceMatch::Project,
+                    project_name: Some("sample".to_owned()),
+                    project_path: Some("/tmp/sample".to_owned()),
+                    worktree_path: None,
+                    branch: Some("main".to_owned()),
+                },
+            }],
+            truncated: false,
+        }
+    }
+
+    #[test]
+    fn agent_models_round_trip_with_expected_json_and_enum_names() {
+        let snapshot = sample_agents();
+        let value = serde_json::to_value(&snapshot).expect("agents serialize");
+        assert_eq!(value["environment"], "container");
+        assert_eq!(value["stale_after_seconds"], 30);
+        assert_eq!(value["retention_seconds"], 3600);
+        assert_eq!(value["integrations"][0]["kind"], "pi_project_status_bridge");
+        assert_eq!(value["integrations"][0]["status"], "active");
+        assert_eq!(value["integrations"][1]["kind"], "workmux_native_status");
+        assert_eq!(value["integrations"][1]["status"], "unsupported");
+        assert_eq!(value["agents"][0]["agent_type"], "pi");
+        assert_eq!(value["agents"][0]["reported_state"], "idle");
+        assert_eq!(value["agents"][0]["state"], "idle");
+        assert_eq!(value["agents"][0]["workspace"]["match_kind"], "project");
+        let decoded: AgentMonitoringSnapshot =
+            serde_json::from_value(value).expect("agents deserialize");
+        assert_eq!(decoded, snapshot);
+
+        for (state, expected) in [
+            (AgentState::Working, "working"),
+            (AgentState::Idle, "idle"),
+            (AgentState::Waiting, "waiting"),
+            (AgentState::Completed, "completed"),
+            (AgentState::Error, "error"),
+            (AgentState::Stale, "stale"),
+            (AgentState::Unknown, "unknown"),
+        ] {
+            assert_eq!(
+                serde_json::to_value(state).expect("state serializes"),
+                expected
+            );
+        }
+        for (status, expected) in [
+            (AgentIntegrationStatus::Active, "active"),
+            (AgentIntegrationStatus::Disabled, "disabled"),
+            (AgentIntegrationStatus::Unavailable, "unavailable"),
+            (AgentIntegrationStatus::Unsupported, "unsupported"),
+        ] {
+            assert_eq!(
+                serde_json::to_value(status).expect("status serializes"),
+                expected
+            );
+        }
+        for (kind, expected) in [
+            (
+                AgentIntegrationKind::PiProjectStatusBridge,
+                "pi_project_status_bridge",
+            ),
+            (
+                AgentIntegrationKind::WorkmuxNativeStatus,
+                "workmux_native_status",
+            ),
+        ] {
+            assert_eq!(
+                serde_json::to_value(kind).expect("kind serializes"),
+                expected
+            );
+        }
+        for (match_kind, expected) in [
+            (AgentWorkspaceMatch::Project, "project"),
+            (AgentWorkspaceMatch::Worktree, "worktree"),
+            (AgentWorkspaceMatch::Unmatched, "unmatched"),
+        ] {
+            assert_eq!(
+                serde_json::to_value(match_kind).expect("match kind serializes"),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn agents_status_round_trips_freshness_and_nulls() {
+        let status = AgentsStatusResponse {
+            collector: CollectorConnectivity {
+                connected: false,
+                last_attempt_unix_ms: Some(1_700_000_000_500),
+                last_success_unix_ms: Some(1_700_000_000_000),
+                last_error: Some("unsupported method".to_owned()),
+            },
+            freshness: SnapshotFreshness::Stale,
+            snapshot_age_seconds: Some(31),
+            snapshot: Some(sample_agents()),
+        };
+        let value = serde_json::to_value(&status).expect("agents status serializes");
+        assert_eq!(value["collector"]["connected"], false);
+        assert_eq!(value["freshness"], "stale");
+        assert_eq!(value["snapshot"]["agents"][0]["session_id"], "session-1");
+        let decoded: AgentsStatusResponse =
+            serde_json::from_value(value).expect("agents status deserializes");
+        assert_eq!(decoded, status);
+    }
+
+    #[test]
+    fn protocol_agents_request_and_response_round_trip_preserving_legacy() {
+        let request = ProtocolRequest {
+            protocol_version: PROTOCOL_VERSION,
+            request_id: "req-agents".to_owned(),
+            method: ProtocolMethod::GetAgents,
+        };
+        let value = serde_json::to_value(&request).expect("request serializes");
+        assert_eq!(value["method"], "get_agents");
+        let decoded: ProtocolRequest = serde_json::from_value(value).expect("request deserializes");
+        assert_eq!(decoded, request);
+
+        let response = ProtocolResponse::ok_agents("req-agents", sample_agents());
+        let value = serde_json::to_value(&response).expect("response serializes");
+        assert!(value["result"].get("snapshot").is_none());
+        assert!(value["result"].get("projects").is_none());
+        assert_eq!(
+            value["result"]["agents"]["agents"][0]["session_id"],
+            "session-1"
+        );
+        let decoded: ProtocolResponse =
+            serde_json::from_value(value).expect("response deserializes");
+        assert_eq!(decoded, response);
+
+        let legacy = serde_json::json!({
+            "protocol_version": 1,
+            "request_id": "legacy",
+            "result": {
+                "status": "ok",
+                "snapshot": sample_snapshot()
+            }
+        });
+        let decoded: ProtocolResponse =
+            serde_json::from_value(legacy).expect("legacy response decodes");
+        assert!(matches!(
+            decoded.result,
+            ProtocolResult::Ok {
+                snapshot: Some(_),
+                projects: None,
+                agents: None
+            }
+        ));
     }
 }

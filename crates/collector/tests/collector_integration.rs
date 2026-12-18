@@ -1,16 +1,19 @@
 mod support;
 
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use moto_dev_center_collector::{
-    CollectorServer, DiscoveryLimits, ProjectDiscoveryConfig, ServerConfig, ServerError,
-    detect_current_environment,
+    AgentMonitoringConfig, CollectorServer, DiscoveryLimits, ProjectDiscoveryConfig, ServerConfig,
+    ServerError, detect_current_environment,
 };
 use moto_dev_center_core::{
-    MAX_REQUEST_BYTES, PROTOCOL_VERSION, ProtocolErrorCode, ProtocolMethod, ProtocolRequest,
-    ProtocolResponse, ProtocolResult,
+    AgentIntegrationKind, AgentIntegrationStatus, AgentState, AgentWorkspaceMatch,
+    MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, PROTOCOL_VERSION, ProtocolErrorCode, ProtocolMethod,
+    ProtocolRequest, ProtocolResponse, ProtocolResult,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
@@ -294,6 +297,45 @@ fn projects_request(request_id: &str) -> ProtocolRequest {
     }
 }
 
+fn agents_request(request_id: &str) -> ProtocolRequest {
+    ProtocolRequest {
+        protocol_version: PROTOCOL_VERSION,
+        request_id: request_id.to_owned(),
+        method: ProtocolMethod::GetAgents,
+    }
+}
+
+fn agent_config(dir: &Path, max_records: usize) -> AgentMonitoringConfig {
+    AgentMonitoringConfig::new(
+        Some(dir.to_path_buf()),
+        Duration::from_secs(30),
+        Duration::from_secs(3600),
+        max_records,
+        4096,
+        Duration::from_millis(500),
+    )
+}
+
+fn write_agent_record(
+    dir: &Path,
+    file_name: &str,
+    session_id: &str,
+    workspace_path: &str,
+    state: &str,
+    timestamp_ms: u64,
+) {
+    let record = serde_json::json!({
+        "schema_version": 1,
+        "agent_type": "pi",
+        "session_id": session_id,
+        "workspace_path": workspace_path,
+        "state": state,
+        "status_updated_at_unix_ms": timestamp_ms,
+        "heartbeat_unix_ms": timestamp_ms,
+    });
+    fs::write(dir.join(file_name), record.to_string()).expect("write agent record");
+}
+
 #[tokio::test]
 async fn projects_request_returns_discovered_repositories_and_preserves_snapshot_compatibility() {
     let root = TempDir::new("socket-projects");
@@ -323,6 +365,7 @@ async fn projects_request_returns_discovered_repositories_and_preserves_snapshot
         ProtocolResult::Ok {
             snapshot: None,
             projects: Some(projects),
+            agents: None,
         } => projects,
         other => panic!("unexpected response: {other:?}"),
     };
@@ -342,9 +385,152 @@ async fn projects_request_returns_discovered_repositories_and_preserves_snapshot
         host_response.result,
         ProtocolResult::Ok {
             snapshot: Some(_),
-            projects: None
+            projects: None,
+            agents: None
         }
     ));
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn agents_request_returns_snapshot_with_association_and_preserves_legacy_methods() {
+    let repo_root = TempDir::new("socket-agents-repos");
+    let main = repo_root.child("main");
+    init_repo_at(&main);
+    let canonical_main = fs::canonicalize(&main)
+        .expect("canonical main")
+        .to_string_lossy()
+        .into_owned();
+
+    let status_root = TempDir::new("socket-agents-status");
+    let status_dir = status_root.child("status");
+    fs::create_dir_all(&status_dir).expect("create status dir");
+    fs::set_permissions(&status_dir, fs::Permissions::from_mode(0o700))
+        .expect("restrict status dir");
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("time")
+        .as_millis() as u64;
+    write_agent_record(
+        &status_dir,
+        "agent.json",
+        "socket-session",
+        &canonical_main,
+        "working",
+        now_ms,
+    );
+
+    let socket = TempSocket::new("agents");
+    let server = start_server(
+        ServerConfig::new(socket.path())
+            .with_project_discovery(ProjectDiscoveryConfig::new(
+                vec![repo_root.path().to_path_buf()],
+                Vec::new(),
+                DiscoveryLimits::default(),
+            ))
+            .with_agent_monitoring(agent_config(&status_dir, 200)),
+    );
+
+    let response = send_request(socket.path(), &agents_request("agents-1")).await;
+    assert_eq!(response.protocol_version, PROTOCOL_VERSION);
+    assert_eq!(response.request_id.as_deref(), Some("agents-1"));
+    let snapshot = match response.result {
+        ProtocolResult::Ok {
+            snapshot: None,
+            projects: None,
+            agents: Some(agents),
+        } => agents,
+        other => panic!("unexpected response: {other:?}"),
+    };
+    assert_eq!(snapshot.environment, detect_current_environment());
+    assert_eq!(
+        snapshot.integrations[0].kind,
+        AgentIntegrationKind::PiProjectStatusBridge
+    );
+    assert_eq!(
+        snapshot.integrations[0].status,
+        AgentIntegrationStatus::Active
+    );
+    assert_eq!(
+        snapshot.integrations[1].kind,
+        AgentIntegrationKind::WorkmuxNativeStatus
+    );
+    assert_eq!(
+        snapshot.integrations[1].status,
+        AgentIntegrationStatus::Unsupported
+    );
+    assert_eq!(snapshot.agents.len(), 1);
+    let agent = &snapshot.agents[0];
+    assert_eq!(agent.session_id, "socket-session");
+    assert_eq!(agent.state, AgentState::Working);
+    assert_eq!(agent.workspace.match_kind, AgentWorkspaceMatch::Project);
+    assert_eq!(agent.workspace.project_name.as_deref(), Some("main"));
+    assert_eq!(agent.workspace.branch.as_deref(), Some("main"));
+
+    let host_response = send_request(socket.path(), &snapshot_request("host-legacy")).await;
+    assert!(matches!(
+        host_response.result,
+        ProtocolResult::Ok {
+            snapshot: Some(_),
+            projects: None,
+            agents: None
+        }
+    ));
+    let projects_response = send_request(socket.path(), &projects_request("projects-legacy")).await;
+    assert!(matches!(
+        projects_response.result,
+        ProtocolResult::Ok {
+            snapshot: None,
+            projects: Some(_),
+            agents: None
+        }
+    ));
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn oversized_agents_response_is_trimmed_over_socket() {
+    let status_root = TempDir::new("socket-agents-trim-status");
+    let status_dir = status_root.child("status");
+    fs::create_dir_all(&status_dir).expect("create status dir");
+    fs::set_permissions(&status_dir, fs::Permissions::from_mode(0o700))
+        .expect("restrict status dir");
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("time")
+        .as_millis() as u64;
+    for index in 0..180 {
+        let workspace = format!("/tmp/agent-workspace-{index}-{}", "x".repeat(600));
+        write_agent_record(
+            &status_dir,
+            &format!("agent-{index:03}.json"),
+            &format!("session-{index}"),
+            &workspace,
+            "idle",
+            now_ms,
+        );
+    }
+
+    let socket = TempSocket::new("agents-trim");
+    let server = start_server(
+        ServerConfig::new(socket.path()).with_agent_monitoring(agent_config(&status_dir, 200)),
+    );
+    let response = send_request(socket.path(), &agents_request("agents-trim")).await;
+    let snapshot = match &response.result {
+        ProtocolResult::Ok {
+            agents: Some(agents),
+            ..
+        } => agents,
+        other => panic!("unexpected response: {other:?}"),
+    };
+    assert!(snapshot.truncated);
+    assert!(snapshot.agents.len() < 180);
+    let encoded_len = serde_json::to_vec(&response)
+        .expect("response encodes")
+        .len();
+    assert!(encoded_len <= MAX_RESPONSE_BYTES);
 
     server.shutdown().await;
 }
