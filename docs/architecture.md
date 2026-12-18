@@ -2,7 +2,7 @@
 
 ## Overview
 
-Moto Dev Center is a private, self-hosted Developer Control Plane delivered as a modular monolith. The current foundation establishes the workspace, process lifecycle, HTTP contract, static dashboard shell, developer workflow, host/container development tooling integration, and a read-only host collector connected over a Unix domain socket. Future capabilities—projects, Git worktrees, Workmux, tmux, Pi agents, OpenSpec changes, Docker containers, and server resources—extend the existing crate and route boundaries rather than introducing separate services.
+Moto Dev Center is a private, self-hosted Developer Control Plane delivered as a modular monolith. The current foundation establishes the workspace, process lifecycle, HTTP contract, static dashboard shell, developer workflow, host/container development tooling integration, and a read-only host collector connected over a Unix domain socket. Project and linked-worktree discovery is implemented through the same read-only collector boundary; future capabilities—Workmux, tmux, Pi agents, OpenSpec changes, Docker containers, and server resources—extend the existing crate and route boundaries rather than introducing separate services.
 
 ## Repository layout
 
@@ -24,9 +24,9 @@ openspec/                # Specs, changes, project config
 
 ### Crate responsibilities
 
-- **`crates/core`** (`moto-dev-center-core`): Single source of truth for shared domain contracts. Exports service metadata and health/version payloads plus collector snapshot, provenance, status, freshness, protocol v1 request/response/error models, and protocol constants (`PROTOCOL_VERSION = 1`, `MAX_REQUEST_BYTES = 4096`, `MAX_RESPONSE_BYTES = 65536`). Future domain models and DTOs shared by the API and collector belong here.
-- **`crates/api`** (`moto-dev-center-api`): Exposes a library containing configuration, tracing initialization, the Axum router, collector client/cache/refresh loop, and graceful shutdown handling, plus a thin binary entry point. Keeping router construction in the library allows in-process `tower::ServiceExt::oneshot` tests without binding sockets or requiring external services.
-- **`crates/collector`** (`moto-dev-center-collector`): Read-only basic host collector library plus the separate `moto-collector` executable. It reads a fixed set of local system files, serves protocol v1 snapshots over a Unix domain socket, and has no shell execution, Docker/tmux socket access, or Workmux/Docker/Pi monitoring.
+- **`crates/core`** (`moto-dev-center-core`): Single source of truth for shared domain contracts. Exports service metadata and health/version payloads plus host snapshot, project discovery snapshot, project, linked worktree, remote provider, status, freshness, provenance, protocol v1 request/response/error models, and protocol constants (`PROTOCOL_VERSION = 1`, `MAX_REQUEST_BYTES = 4096`, `MAX_RESPONSE_BYTES = 65536`). Future domain models and DTOs shared by the API and collector belong here.
+- **`crates/api`** (`moto-dev-center-api`): Exposes a library containing configuration, tracing initialization, the Axum router, collector client, host and project caches/refresh loops, and graceful shutdown handling, plus a thin binary entry point. Keeping router construction in the library allows in-process `tower::ServiceExt::oneshot` tests without binding sockets or requiring external services.
+- **`crates/collector`** (`moto-dev-center-collector`): Read-only host collector library plus the separate `moto-collector` executable. It reads a fixed set of local system files and explicitly configured project roots (bounded read-only Git inspection), serves protocol v1 host and project snapshots over a Unix domain socket, and has no shell/external Git execution, network access, repository modification, Docker/tmux socket access, or Workmux/Docker/Pi monitoring.
 
 ### Frontend
 
@@ -90,15 +90,16 @@ Recovery is host-side:
 
 1. `main` initializes structured tracing (`tracing-subscriber` + `EnvFilter`, default `moto_dev_center_api=info,tower_http=info`).
 2. `Config::from_env()` reads `MOTO_DEV_CENTER_HOST` (default `127.0.0.1`), `MOTO_DEV_CENTER_PORT` (default `3000`, validated as `u16`), and the collector socket/refresh/staleness/timeout variables. Invalid values emit a configuration error and exit non-zero.
-3. `run(config)` binds a `TcpListener`, creates the in-memory collector cache and client, starts the background refresh task, logs the resolved address, service metadata, and collector configuration, and serves the router returned by `app_with_collector(cache)`.
-4. The router mounts `GET /api/health`, `GET /api/version`, and `GET /api/collector/status`, wrapping handlers with `tower-http` tracing that logs method, URI, latency, and status.
-5. `shutdown_signal()` resolves on SIGINT or SIGTERM (Unix); `axum::serve(...).with_graceful_shutdown(...)` stops accepting connections and drains in-flight requests, then the collector refresh task is stopped before exit.
+3. `run(config)` binds a `TcpListener`, creates the host and project caches plus the collector client, starts both background refresh tasks, logs the resolved address, service metadata, and collector configuration, and serves the router returned by `app_with_caches(cache, project_cache)`.
+4. The router mounts `GET /api/health`, `GET /api/version`, `GET /api/collector/status`, and `GET /api/projects`, wrapping handlers with `tower-http` tracing that logs method, URI, latency, and status.
+5. `shutdown_signal()` resolves on SIGINT or SIGTERM (Unix); `axum::serve(...).with_graceful_shutdown(...)` stops accepting connections and drains in-flight requests, then both collector refresh tasks are stopped before exit.
 
 ### Endpoints
 
 - `GET /api/health` → `200` with `{"status":"ok","service":"moto-dev-center"}`
 - `GET /api/version` → `200` with `{"name":"moto-dev-center","version":"<version>"}`
 - `GET /api/collector/status` → `200` with collector connectivity, freshness, snapshot age, and the cached host snapshot (or null snapshot fields), including when the collector is disconnected
+- `GET /api/projects` → `200` with collector connectivity, freshness, snapshot age, and the cached project discovery snapshot (or null snapshot fields), including when disconnected or unavailable; project data preserves collection timestamp, host/container provenance, linked worktrees, sanitized remote information, and truncation state
 
 ## Host collector architecture
 
@@ -108,20 +109,22 @@ The collector is an independent Rust process (`moto-collector`, built from `crat
 
 - Default socket path: `/tmp/moto-dev-center-collector.sock`, configurable with `MOTO_COLLECTOR_SOCKET` for both processes. The parent directory must already exist.
 - On startup the collector binds a Unix domain socket with user-only permissions (`0600`), replaces a leftover path only when it is a Unix socket, refuses to delete a regular file or other non-socket path, and removes only the socket it created during graceful shutdown. `0600` is a **development/local single-user limitation**: both processes currently run as the same user, and a separately deployed API service user could not connect. Socket security must not be weakened to compensate; see the future deployment requirements below.
-- Communication uses newline-delimited JSON over a fresh Unix domain socket connection per request. Each request includes `protocol_version: 1`, a `request_id`, and `method: "get_snapshot"`; each response includes `protocol_version`, the matching `request_id` when parseable, and either `result.status = "ok"` with a snapshot or `result.status = "error"` with a stable error code and message.
-- Limits: requests are capped at `MAX_REQUEST_BYTES = 4096` bytes and responses at `MAX_RESPONSE_BYTES = 65536` bytes. Error codes are `invalid_request`, `request_too_large`, `unsupported_protocol_version`, `unsupported_method`, `collection_failed`, and `internal_error`.
+- Communication uses newline-delimited JSON over a fresh Unix domain socket connection per request. Each request includes `protocol_version: 1`, a `request_id`, and `method` (`get_snapshot` or additive `get_projects`); each response includes `protocol_version`, the matching `request_id` when parseable, and either `result.status = "ok"` with only the requested payload (`snapshot` or `projects`) or `result.status = "error"` with a stable error code and message. `get_snapshot` wire compatibility is preserved; older collectors return `unsupported_method` for `get_projects`, and older API clients ignore the new method.
+- Limits: requests are capped at `MAX_REQUEST_BYTES = 4096` bytes and responses at `MAX_RESPONSE_BYTES = 65536` bytes. Oversized project responses are trimmed deterministically (removing linked worktrees/projects and setting `truncated: true`) to fit the limit. Error codes are `invalid_request`, `request_too_large`, `unsupported_protocol_version`, `unsupported_method`, `collection_failed`, and `internal_error`.
 - Timeouts: the collector applies a per-connection I/O timeout (default 2 seconds, test-injectable) and handles connections concurrently; shutdown stops accepting, drains in-flight work for a bounded period, and aborts remaining tasks. The API client applies `MOTO_COLLECTOR_REQUEST_TIMEOUT_MS` (default 1000 ms) around connect, write, and read.
 - Structured logs record collector startup, socket binding, request outcomes/errors, collection failures, and shutdown. Requests log identifiers and outcome metadata without dumping full payloads.
 
 ### Collection and provenance
 
-The collector only performs fixed local file reads: `/proc/sys/kernel/hostname` for hostname, `/etc/os-release` for OS name/version, and `/proc/uptime` for uptime, plus a collection timestamp. Missing required sources return a structured `collection_failed` error without panics or fallback command execution.
+Host collection only performs fixed local file reads: `/proc/sys/kernel/hostname` for hostname, `/etc/os-release` for OS name/version, and `/proc/uptime` for uptime, plus a collection timestamp. Missing required sources return a structured `collection_failed` error without panics or fallback command execution.
 
-Every snapshot carries `environment` provenance: `host` or `container`. The collector marks execution as `container` when standard markers are present (`/.dockerenv`, `/run/.containerenv`, or container-related entries in `/proc/1/cgroup` such as docker, containerd, kubepods, or lxc), otherwise `host`. Data collected while running inside the DevContainer is therefore container test data labeled `container`, never presented as actual host data. The API status response preserves the snapshot's provenance.
+Project discovery is zero-config-disabled and scans only roots explicitly listed in `MOTO_PROJECT_ROOTS` (colon-separated absolute paths; no implicit default). It never scans the whole filesystem, never follows symlinks, and requires canonical repository and Git metadata paths to remain within configured roots. Traversal is bounded by depth, visited entries, project count, and total time (`MOTO_PROJECT_DISCOVERY_MAX_DEPTH` default 4, `MOTO_PROJECT_DISCOVERY_MAX_ENTRIES` default 2000, `MOTO_PROJECT_DISCOVERY_MAX_PROJECTS` default 100, `MOTO_PROJECT_DISCOVERY_TIMEOUT_MS` default 750ms). Git inspection uses a pure-Rust read-only library with repository-local isolated config, index refresh/writes and external filter/helper execution disabled; invalid or inaccessible repositories are skipped without aborting discovery. Repositories are deduplicated by canonical common Git directory and linked worktrees are nested under the owning project rather than reported as separate projects. Project fields include name, canonical path, branch/detached state, full HEAD commit, bounded working-tree staged/unstaged/untracked/conflict counts, remote provider (`github`, `gitlab`, `other`, `unknown` with configurable self-hosted GitLab hosts via `MOTO_GITLAB_HOSTS`), sanitized remote URL (credentials, userinfo, query, fragment removed; local/missing remotes expose no URL), and linked worktrees. Repository contents, environment files, and credentials are never included.
+
+Every host and project snapshot carries `environment` provenance: `host` or `container`. The collector marks execution as `container` when standard markers are present (`/.dockerenv`, `/run/.containerenv`, or container-related entries in `/proc/1/cgroup` such as docker, containerd, kubepods, or lxc), otherwise `host`. Data collected while running inside the DevContainer is therefore container test data labeled `container`, never presented as actual host data. API status responses preserve the snapshot's provenance.
 
 ### API cache and freshness
 
-The API keeps an in-memory snapshot cache refreshed immediately at startup and then every `MOTO_COLLECTOR_REFRESH_INTERVAL_SECS` (default 5 seconds). A successful refresh stores the snapshot and API receive timestamp; a failed refresh retains the last successful snapshot while marking `collector.connected = false` and recording `collector.last_error`.
+The API keeps in-memory host and project snapshot caches refreshed immediately at startup and then every `MOTO_COLLECTOR_REFRESH_INTERVAL_SECS` (default 5 seconds) on separate refresh tasks so project failures (including `unsupported_method` from an older collector) do not disrupt host snapshots. A successful refresh stores the snapshot and API receive timestamp; a failed refresh retains the last successful snapshot while marking `collector.connected = false` and recording `collector.last_error`.
 
 Freshness is computed from the API's last successful receive timestamp against `MOTO_COLLECTOR_STALE_AFTER_SECS` (default 30 seconds):
 
@@ -139,6 +142,12 @@ A disconnected collector with a recent cached snapshot reports `collector.connec
 | `MOTO_COLLECTOR_REFRESH_INTERVAL_SECS` | `5` | API | Positive refresh interval in seconds |
 | `MOTO_COLLECTOR_STALE_AFTER_SECS` | `30` | API | Positive stale threshold in seconds |
 | `MOTO_COLLECTOR_REQUEST_TIMEOUT_MS` | `1000` | API | Positive per-request client timeout in milliseconds |
+| `MOTO_PROJECT_ROOTS` | unset | collector | Colon-separated absolute project roots; empty/unset disables discovery |
+| `MOTO_GITLAB_HOSTS` | unset | collector | Comma-separated self-hosted GitLab hosts (`host` or `host:port`) |
+| `MOTO_PROJECT_DISCOVERY_MAX_DEPTH` | `4` | collector | Positive maximum scan depth below each root |
+| `MOTO_PROJECT_DISCOVERY_MAX_ENTRIES` | `2000` | collector | Positive maximum visited filesystem entries |
+| `MOTO_PROJECT_DISCOVERY_MAX_PROJECTS` | `100` | collector | Positive maximum reported projects |
+| `MOTO_PROJECT_DISCOVERY_TIMEOUT_MS` | `750` | collector | Positive total discovery time budget in milliseconds |
 
 Invalid collector configuration fails startup with a clear error, matching existing API configuration behavior.
 
@@ -160,13 +169,15 @@ These changes are deferred to a future secure deployment change; the current imp
 
 ### Safety boundaries
 
-The collector and API collector client do not execute shell commands or external programs, do not access the Docker socket or host tmux socket, do not monitor Workmux, Docker, or Pi, and do not introduce databases or additional services. HTTP handlers never get direct host, Docker, or shell access; they only read the API cache populated through the bounded collector protocol.
+The collector and API collector client do not execute shell commands or external Git/helper programs, do not use the network, do not modify repositories/indexes, do not access the Docker socket or host tmux socket, do not monitor Workmux, Docker, or Pi, and do not introduce databases or additional services. Project discovery uses temporary repository fixtures for tests and never reads real host repositories during tests. HTTP handlers never get direct filesystem, Git, host, Docker, or shell access; they only read API caches populated through the bounded collector protocol. Logs omit credentials and remote URLs.
 
 ## Frontend/backend boundary
 
 During development, Vite runs on port `5173` by default and proxies `/api` to `http://127.0.0.1:3000` (overridable with `MOTO_API_PROXY_TARGET`). The browser makes same-origin requests, so no CORS configuration is needed in the bootstrap.
 
-The dashboard layout owns the persistent desktop sidebar, mobile sheet navigation, header with backend connection badge, and theme switcher. The health client in `web/src/lib/health.svelte.ts` polls `/api/health` with a request timeout, exposing `checking`, `connected`, and `unavailable`; only HTTP 200 with `status: "ok"` produces `connected`.
+The dashboard layout owns the persistent desktop sidebar, mobile sheet navigation, header with backend connection badge, and theme switcher. The health client in `web/src/lib/health.svelte.ts` polls `/api/health` with a request timeout, exposing `checking`, `connected`, and `unavailable`; only HTTP 200 with `status: "ok"` produces `connected`. The projects client in `web/src/lib/projects.svelte.ts` polls `/api/projects` with timeout/abort and drives the Projects page's loading, empty, unavailable, disconnected, stale, truncated, and host/container provenance states; linked worktrees render under their owning project and no demo project content is shown. Container snapshots are explicitly labeled container data and never presented as host data.
+
+Project discovery tests use temporary Git repositories/fixtures covering clean, dirty, staged, detached HEAD, conflicted, invalid, multi-root, duplicate, linked worktree, symlink-escape, and read-only index/filter cases; they never read host project directories.
 
 Static SPA hosting expectations:
 
@@ -177,13 +188,13 @@ Static SPA hosting expectations:
 ## Future integration seams
 
 - **Persistence**: Add SQLx + SQLite in the backend when durable state is needed. Keep migrations and repositories behind `core`/`api` module boundaries; do not introduce Redis or PostgreSQL.
-- **Collectors**: Extend the read-only collector with explicitly scoped data sources in `crates/collector` and expose them through explicit contracts in `crates/core`/`crates/api`. Workmux, Docker, and Pi monitoring are deliberately not implemented yet, and HTTP handlers must never get direct Docker socket or shell access.
-- **Control-plane features**: Add domain modules and API routes for projects, worktrees, OpenSpec changes, containers, server metrics, and AI usage; add matching SvelteKit routes under `web/src/routes/`.
+- **Collectors**: Extend the read-only collector with explicitly scoped data sources in `crates/collector` and expose them through explicit contracts in `crates/core`/`crates/api`. Workmux, Docker, and Pi monitoring are deliberately not implemented yet, and HTTP handlers must never get direct filesystem, Git, Docker socket, or shell access.
+- **Control-plane features**: Project and linked-worktree discovery plus `GET /api/projects` and the Projects page are implemented. Future domain modules/routes cover OpenSpec changes, containers, server metrics, and AI usage; add matching SvelteKit routes under `web/src/routes/`.
 - **Authentication and deployment**: Deliberately deferred. Any future authentication must be designed before exposing the API beyond a trusted local network.
 
 ## Explicit non-goals for bootstrap
 
-- Extended host collectors beyond basic hostname/OS/uptime or system metrics collection (Workmux, Docker, tmux, Pi monitoring)
+- Extended host collectors beyond basic hostname/OS/uptime and configured-root read-only project discovery (Workmux, Docker, tmux, Pi monitoring, GitHub/GitLab API integration)
 - Docker socket access or container control
 - Arbitrary shell execution
 - Authentication or authorization

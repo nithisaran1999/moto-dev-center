@@ -15,6 +15,7 @@ name = "moto-collector"
 path = "src/main.rs"
 
 [dependencies]
+gix.workspace = true
 moto-dev-center-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true

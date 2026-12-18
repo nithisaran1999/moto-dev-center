@@ -3,11 +3,13 @@
 use std::fmt;
 
 use moto_dev_center_core::{
-    MAX_RESPONSE_BYTES, PROTOCOL_VERSION, ProtocolErrorCode, ProtocolResponse, ProtocolResult,
+    MAX_RESPONSE_BYTES, PROTOCOL_VERSION, ProjectDiscoverySnapshot, ProtocolErrorCode,
+    ProtocolResponse, ProtocolResult,
 };
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
+use crate::discovery::{ProjectDiscoveryConfig, collect_projects};
 use crate::host::collect_snapshot;
 
 /// Result of reading a bounded newline-delimited message from a stream.
@@ -80,8 +82,16 @@ struct RawProtocolRequest {
     method: String,
 }
 
-/// Validate a request and build a protocol response.
+/// Validate a request and build a protocol response using default discovery configuration.
 pub fn process_request(bytes: &[u8]) -> ProtocolResponse {
+    process_request_with_config(bytes, &ProjectDiscoveryConfig::default())
+}
+
+/// Validate a request and build a protocol response using explicit discovery configuration.
+pub fn process_request_with_config(
+    bytes: &[u8],
+    discovery: &ProjectDiscoveryConfig,
+) -> ProtocolResponse {
     let request: RawProtocolRequest = match serde_json::from_slice(bytes) {
         Ok(request) => request,
         Err(_) => {
@@ -112,21 +122,53 @@ pub fn process_request(bytes: &[u8]) -> ProtocolResponse {
         );
     }
 
-    if request.method != "get_snapshot" {
-        return ProtocolResponse::error(
+    match request.method.as_str() {
+        "get_snapshot" => match collect_snapshot() {
+            Ok(snapshot) => ProtocolResponse::ok(request.request_id, snapshot),
+            Err(error) => ProtocolResponse::error(
+                Some(request.request_id),
+                ProtocolErrorCode::CollectionFailed,
+                error.to_string(),
+            ),
+        },
+        "get_projects" => match collect_projects(discovery) {
+            Ok(projects) => fit_projects_response(request.request_id, projects),
+            Err(error) => ProtocolResponse::error(
+                Some(request.request_id),
+                ProtocolErrorCode::CollectionFailed,
+                error.to_string(),
+            ),
+        },
+        _ => ProtocolResponse::error(
             Some(request.request_id),
             ProtocolErrorCode::UnsupportedMethod,
             format!("unsupported method {:?}", request.method),
-        );
-    }
-
-    match collect_snapshot() {
-        Ok(snapshot) => ProtocolResponse::ok(request.request_id, snapshot),
-        Err(error) => ProtocolResponse::error(
-            Some(request.request_id),
-            ProtocolErrorCode::CollectionFailed,
-            error.to_string(),
         ),
+    }
+}
+
+fn fit_projects_response(
+    request_id: String,
+    mut projects: ProjectDiscoverySnapshot,
+) -> ProtocolResponse {
+    loop {
+        let response = ProtocolResponse::ok_projects(request_id.clone(), projects.clone());
+        match serde_json::to_vec(&response) {
+            Ok(bytes) if bytes.len() <= MAX_RESPONSE_BYTES => return response,
+            _ => {}
+        }
+        if let Some(project) = projects.projects.last_mut() {
+            if project.worktrees.pop().is_some() {
+                projects.truncated = true;
+                continue;
+            }
+        }
+        if projects.projects.pop().is_some() {
+            projects.truncated = true;
+            continue;
+        }
+        projects.truncated = true;
+        return ProtocolResponse::ok_projects(request_id, projects);
     }
 }
 
@@ -161,7 +203,10 @@ pub fn error_code_name(code: ProtocolErrorCode) -> &'static str {
 pub fn log_response(response: &ProtocolResponse) {
     let request_id = response.request_id.as_deref().unwrap_or("");
     match &response.result {
-        ProtocolResult::Ok { snapshot } => {
+        ProtocolResult::Ok {
+            snapshot: Some(snapshot),
+            ..
+        } => {
             tracing::info!(
                 request_id,
                 result = "ok",
@@ -170,6 +215,22 @@ pub fn log_response(response: &ProtocolResponse) {
                 os_name = %snapshot.os_name,
                 "collector request handled"
             );
+        }
+        ProtocolResult::Ok {
+            projects: Some(projects),
+            ..
+        } => {
+            tracing::info!(
+                request_id,
+                result = "ok",
+                environment = ?projects.environment,
+                projects = projects.projects.len(),
+                truncated = projects.truncated,
+                "collector request handled"
+            );
+        }
+        ProtocolResult::Ok { .. } => {
+            tracing::info!(request_id, result = "ok", "collector request handled");
         }
         ProtocolResult::Error { code, message } => {
             tracing::warn!(
@@ -277,6 +338,75 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn get_projects_request_returns_project_snapshot() {
+        let response = process_request(
+            br#"{"protocol_version":1,"request_id":"projects-1","method":"get_projects"}"#,
+        );
+        assert_eq!(response.request_id.as_deref(), Some("projects-1"));
+        match &response.result {
+            ProtocolResult::Ok { snapshot, projects } => {
+                assert!(snapshot.is_none());
+                let projects = projects.as_ref().expect("projects payload present");
+                assert!(projects.projects.is_empty());
+                assert!(!projects.truncated);
+                assert!(projects.collected_at_unix_ms > 0);
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+        let value = serde_json::to_value(&response).expect("response serializes");
+        assert!(value["result"].get("snapshot").is_none());
+        assert!(value["result"].get("projects").is_some());
+    }
+
+    #[test]
+    fn oversized_project_response_is_trimmed_and_marked_truncated() {
+        use moto_dev_center_core::{
+            CollectionEnvironment, DiscoveredProject, ProjectDiscoverySnapshot, RemoteInfo,
+            RemoteProvider, WorkingTreeStatus,
+        };
+
+        let project = |index: usize| DiscoveredProject {
+            name: format!("project-{index}"),
+            path: format!("/very/long/path/{index}/{}", "x".repeat(500)),
+            branch: Some("main".to_owned()),
+            detached_head: false,
+            head_commit: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+            working_tree: WorkingTreeStatus {
+                clean: true,
+                staged: 0,
+                unstaged: 0,
+                untracked: 0,
+                conflicted: 0,
+                has_conflicts: false,
+            },
+            remote: RemoteInfo {
+                provider: RemoteProvider::Unknown,
+                sanitized_url: None,
+            },
+            worktrees: Vec::new(),
+        };
+        let snapshot = ProjectDiscoverySnapshot {
+            collected_at_unix_ms: 1_700_000_000_000,
+            environment: CollectionEnvironment::Container,
+            projects: (0..400).map(project).collect(),
+            truncated: false,
+        };
+        let response = fit_projects_response("trim".to_owned(), snapshot);
+        let encoded = serde_json::to_vec(&response).expect("response encodes");
+        assert!(encoded.len() <= MAX_RESPONSE_BYTES);
+        match response.result {
+            ProtocolResult::Ok {
+                projects: Some(projects),
+                ..
+            } => {
+                assert!(projects.truncated);
+                assert!(projects.projects.len() < 400);
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
     }
 
     #[test]

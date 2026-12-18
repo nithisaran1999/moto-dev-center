@@ -7,10 +7,15 @@ use axum::http::{Request, StatusCode};
 use moto_dev_center_api::collector::{
     CollectorCache, CollectorClient, CollectorClientError, refresh_once, spawn_refresh_task,
 };
-use moto_dev_center_api::{CollectorConfig, app_with_collector};
+use moto_dev_center_api::projects::{
+    ProjectCache, refresh_projects_once, spawn_project_refresh_task,
+};
+use moto_dev_center_api::{CollectorConfig, app_with_caches, app_with_collector};
 use moto_dev_center_core::{
-    CollectionEnvironment, HostSnapshot, MAX_RESPONSE_BYTES, ProtocolErrorCode, ProtocolRequest,
-    ProtocolResponse, ProtocolResult, SnapshotFreshness,
+    CollectionEnvironment, DiscoveredProject, HostSnapshot, MAX_RESPONSE_BYTES,
+    ProjectDiscoverySnapshot, ProjectWorktree, ProtocolErrorCode, ProtocolMethod, ProtocolRequest,
+    ProtocolResponse, ProtocolResult, RemoteInfo, RemoteProvider, SnapshotFreshness,
+    WorkingTreeStatus,
 };
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -53,6 +58,7 @@ impl Drop for TempSocket {
 #[derive(Clone)]
 enum FakeBehavior {
     Success(HostSnapshot),
+    LegacyCollector(HostSnapshot),
     Malformed,
     Oversized,
     UnsupportedVersion(u32),
@@ -128,13 +134,29 @@ async fn handle_fake_connection(mut stream: UnixStream, behavior: FakeBehavior) 
             _ => return,
         }
     };
-    let request_id = serde_json::from_str::<ProtocolRequest>(&request_line)
-        .ok()
-        .map(|request| request.request_id);
+    let parsed = serde_json::from_str::<ProtocolRequest>(&request_line).ok();
+    let request_id = parsed.as_ref().map(|request| request.request_id.clone());
+    let method = parsed.as_ref().map(|request| request.method);
 
     match behavior {
         FakeBehavior::Success(snapshot) => {
-            let response = ProtocolResponse::ok(request_id.unwrap_or_default(), snapshot);
+            let response = if method == Some(ProtocolMethod::GetProjects) {
+                ProtocolResponse::ok_projects(request_id.unwrap_or_default(), sample_projects())
+            } else {
+                ProtocolResponse::ok(request_id.unwrap_or_default(), snapshot)
+            };
+            write_protocol_response(&mut stream, &response).await;
+        }
+        FakeBehavior::LegacyCollector(snapshot) => {
+            let response = if method == Some(ProtocolMethod::GetProjects) {
+                ProtocolResponse::error(
+                    request_id,
+                    ProtocolErrorCode::UnsupportedMethod,
+                    "unsupported method \"get_projects\"",
+                )
+            } else {
+                ProtocolResponse::ok(request_id.unwrap_or_default(), snapshot)
+            };
             write_protocol_response(&mut stream, &response).await;
         }
         FakeBehavior::Malformed => {
@@ -152,7 +174,8 @@ async fn handle_fake_connection(mut stream: UnixStream, behavior: FakeBehavior) 
                 protocol_version: version,
                 request_id,
                 result: ProtocolResult::Ok {
-                    snapshot: sample_snapshot(),
+                    snapshot: Some(sample_snapshot()),
+                    projects: None,
                 },
             };
             write_protocol_response(&mut stream, &response).await;
@@ -182,6 +205,47 @@ fn sample_snapshot() -> HostSnapshot {
         os_name: "Test Linux".to_owned(),
         os_version: Some("1".to_owned()),
         uptime_seconds: 42,
+    }
+}
+
+fn sample_projects() -> ProjectDiscoverySnapshot {
+    ProjectDiscoverySnapshot {
+        collected_at_unix_ms: 1_700_000_000_000,
+        environment: CollectionEnvironment::Container,
+        projects: vec![DiscoveredProject {
+            name: "demo".to_owned(),
+            path: "/tmp/demo".to_owned(),
+            branch: Some("main".to_owned()),
+            detached_head: false,
+            head_commit: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+            working_tree: WorkingTreeStatus {
+                clean: false,
+                staged: 0,
+                unstaged: 1,
+                untracked: 0,
+                conflicted: 0,
+                has_conflicts: false,
+            },
+            remote: RemoteInfo {
+                provider: RemoteProvider::Github,
+                sanitized_url: Some("github.com/example/demo".to_owned()),
+            },
+            worktrees: vec![ProjectWorktree {
+                path: "/tmp/demo-worktree".to_owned(),
+                branch: Some("feature".to_owned()),
+                detached_head: false,
+                head_commit: Some("abcdef0123456789abcdef0123456789abcdef01".to_owned()),
+                working_tree: WorkingTreeStatus {
+                    clean: true,
+                    staged: 0,
+                    unstaged: 0,
+                    untracked: 0,
+                    conflicted: 0,
+                    has_conflicts: false,
+                },
+            }],
+        }],
+        truncated: false,
     }
 }
 
@@ -394,4 +458,203 @@ async fn background_refresh_task_connects_and_stops_on_abort() {
     handle.abort();
     let _ = handle.await;
     server.stop().await;
+}
+
+#[tokio::test]
+async fn client_fetches_projects_and_surfaces_project_errors() {
+    let success =
+        FakeServer::start("projects-success", FakeBehavior::Success(sample_snapshot())).await;
+    let client = CollectorClient::new(success.path(), Duration::from_millis(300));
+    let projects = client
+        .fetch_projects()
+        .await
+        .expect("project fetch succeeds");
+    assert_eq!(projects.projects.len(), 1);
+    assert_eq!(projects.projects[0].name, "demo");
+    assert_eq!(projects.projects[0].worktrees.len(), 1);
+    assert_eq!(projects.environment, CollectionEnvironment::Container);
+    let snapshot = client.fetch_snapshot().await.expect("snapshot still works");
+    assert_eq!(snapshot.hostname, "container-test-host");
+    success.stop().await;
+
+    let legacy = FakeServer::start(
+        "projects-legacy",
+        FakeBehavior::LegacyCollector(sample_snapshot()),
+    )
+    .await;
+    let legacy_client = CollectorClient::new(legacy.path(), Duration::from_millis(300));
+    let error = legacy_client
+        .fetch_projects()
+        .await
+        .expect_err("legacy collector rejects project method");
+    assert!(matches!(
+        error,
+        CollectorClientError::Protocol {
+            code: ProtocolErrorCode::UnsupportedMethod,
+            ..
+        }
+    ));
+    let legacy_snapshot = legacy_client
+        .fetch_snapshot()
+        .await
+        .expect("legacy snapshot still works");
+    assert_eq!(legacy_snapshot.hostname, "container-test-host");
+    legacy.stop().await;
+
+    let timeout_server = FakeServer::start(
+        "projects-timeout",
+        FakeBehavior::Silent(Duration::from_millis(500)),
+    )
+    .await;
+    let timeout_client = CollectorClient::new(timeout_server.path(), Duration::from_millis(50));
+    assert!(matches!(
+        timeout_client.fetch_projects().await.expect_err("timeout"),
+        CollectorClientError::Timeout
+    ));
+    timeout_server.stop().await;
+
+    let malformed = FakeServer::start("projects-malformed", FakeBehavior::Malformed).await;
+    let malformed_client = CollectorClient::new(malformed.path(), Duration::from_millis(300));
+    assert!(matches!(
+        malformed_client
+            .fetch_projects()
+            .await
+            .expect_err("malformed"),
+        CollectorClientError::InvalidResponse(_)
+    ));
+    malformed.stop().await;
+
+    let oversized = FakeServer::start("projects-oversized", FakeBehavior::Oversized).await;
+    let oversized_client = CollectorClient::new(oversized.path(), Duration::from_millis(300));
+    assert!(matches!(
+        oversized_client
+            .fetch_projects()
+            .await
+            .expect_err("oversized"),
+        CollectorClientError::ResponseTooLarge
+    ));
+    oversized.stop().await;
+}
+
+#[tokio::test]
+async fn project_refresh_flow_reports_states_and_retains_cache() {
+    let server =
+        FakeServer::start("projects-refresh", FakeBehavior::Success(sample_snapshot())).await;
+    let collector_cache = CollectorCache::new(Duration::from_secs(30));
+    let project_cache = ProjectCache::new(Duration::from_secs(30));
+    let client = CollectorClient::new(server.path(), Duration::from_millis(300));
+
+    refresh_projects_once(&client, &project_cache).await;
+    let status = project_cache.status().await;
+    assert!(status.collector.connected);
+    assert_eq!(status.freshness, SnapshotFreshness::Fresh);
+    assert!(status.collector.last_error.is_none());
+    assert_eq!(
+        status
+            .snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.projects.len()),
+        Some(1)
+    );
+
+    let router = app_with_caches(collector_cache.clone(), project_cache.clone());
+    let (code, body) = get_json(router.clone(), "/api/projects").await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(body["collector"]["connected"], true);
+    assert_eq!(body["freshness"], "fresh");
+    assert_eq!(body["snapshot"]["environment"], "container");
+    assert_eq!(body["snapshot"]["projects"][0]["name"], "demo");
+    assert_eq!(
+        body["snapshot"]["projects"][0]["remote"]["sanitized_url"],
+        "github.com/example/demo"
+    );
+    let (status_code, projects_body) = get_json(router.clone(), "/api/collector/status").await;
+    assert_eq!(status_code, StatusCode::OK);
+    assert_eq!(projects_body["collector"]["connected"], false);
+    assert_eq!(projects_body["freshness"], "unavailable");
+    let (health_code, health) = get_json(router, "/api/health").await;
+    assert_eq!(health_code, StatusCode::OK);
+    assert_eq!(health["status"], "ok");
+
+    server.stop().await;
+    refresh_projects_once(&client, &project_cache).await;
+    let status = project_cache.status().await;
+    assert!(!status.collector.connected);
+    assert!(status.collector.last_error.is_some());
+    assert_eq!(status.freshness, SnapshotFreshness::Fresh);
+    assert!(status.snapshot.is_some());
+
+    let stale = project_cache
+        .status_at(SystemTime::now() + Duration::from_secs(31))
+        .await;
+    assert_eq!(stale.freshness, SnapshotFreshness::Stale);
+    assert!(stale.snapshot.is_some());
+
+    let router = app_with_caches(collector_cache, project_cache);
+    let (code, body) = get_json(router, "/api/projects").await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(body["collector"]["connected"], false);
+    assert!(body["collector"]["last_error"].is_string());
+    assert_eq!(body["snapshot"]["projects"][0]["name"], "demo");
+}
+
+#[tokio::test]
+async fn legacy_collector_leaves_projects_unavailable_without_breaking_host_status() {
+    let legacy = FakeServer::start(
+        "projects-legacy-flow",
+        FakeBehavior::LegacyCollector(sample_snapshot()),
+    )
+    .await;
+    let collector_cache = CollectorCache::new(Duration::from_secs(30));
+    let project_cache = ProjectCache::new(Duration::from_secs(30));
+    let client = CollectorClient::new(legacy.path(), Duration::from_millis(300));
+
+    refresh_once(&client, &collector_cache).await;
+    refresh_projects_once(&client, &project_cache).await;
+    let host_status = collector_cache.status().await;
+    assert!(host_status.collector.connected);
+    assert_eq!(host_status.freshness, SnapshotFreshness::Fresh);
+    let project_status = project_cache.status().await;
+    assert!(!project_status.collector.connected);
+    assert!(project_status.collector.last_error.is_some());
+    assert_eq!(project_status.freshness, SnapshotFreshness::Unavailable);
+    assert!(project_status.snapshot.is_none());
+
+    let router = app_with_caches(collector_cache, project_cache);
+    let (code, body) = get_json(router.clone(), "/api/collector/status").await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(body["collector"]["connected"], true);
+    let (project_code, project_body) = get_json(router.clone(), "/api/projects").await;
+    assert_eq!(project_code, StatusCode::OK);
+    assert_eq!(project_body["freshness"], "unavailable");
+    assert!(project_body["snapshot"].is_null());
+    let (health_code, _) = get_json(router, "/api/health").await;
+    assert_eq!(health_code, StatusCode::OK);
+
+    legacy.stop().await;
+}
+
+#[tokio::test]
+async fn project_refresh_task_handles_missing_collector_and_stops_on_abort() {
+    let socket = TempSocket::new("projects-absent");
+    let cache = ProjectCache::new(Duration::from_secs(30));
+    let client = CollectorClient::new(socket.path(), Duration::from_millis(100));
+    let handle = spawn_project_refresh_task(client, cache.clone(), Duration::from_millis(20));
+
+    let mut attempted = false;
+    for _ in 0..50 {
+        let status = cache.status().await;
+        if status.collector.last_attempt_unix_ms.is_some() {
+            attempted = true;
+            assert!(!status.collector.connected);
+            assert!(status.collector.last_error.is_some());
+            assert_eq!(status.freshness, SnapshotFreshness::Unavailable);
+            assert!(status.snapshot.is_none());
+            break;
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+    assert!(attempted, "project refresh task records failed attempt");
+    handle.abort();
+    let _ = handle.await;
 }

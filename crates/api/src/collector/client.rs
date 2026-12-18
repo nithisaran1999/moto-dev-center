@@ -7,8 +7,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use moto_dev_center_core::{
-    HostSnapshot, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, PROTOCOL_VERSION, ProtocolErrorCode,
-    ProtocolMethod, ProtocolRequest, ProtocolResponse, ProtocolResult,
+    HostSnapshot, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, PROTOCOL_VERSION,
+    ProjectDiscoverySnapshot, ProtocolErrorCode, ProtocolMethod, ProtocolRequest, ProtocolResponse,
+    ProtocolResult,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
@@ -89,7 +90,7 @@ impl CollectorClient {
         &self.socket_path
     }
 
-    /// Fetch one snapshot using protocol version 1.
+    /// Fetch one host snapshot using protocol version 1.
     pub async fn fetch_snapshot(&self) -> Result<HostSnapshot, CollectorClientError> {
         match tokio::time::timeout(self.request_timeout, self.fetch_snapshot_inner()).await {
             Ok(result) => result,
@@ -97,7 +98,50 @@ impl CollectorClient {
         }
     }
 
+    /// Fetch one project discovery snapshot using protocol version 1.
+    pub async fn fetch_projects(&self) -> Result<ProjectDiscoverySnapshot, CollectorClientError> {
+        match tokio::time::timeout(self.request_timeout, self.fetch_projects_inner()).await {
+            Ok(result) => result,
+            Err(_) => Err(CollectorClientError::Timeout),
+        }
+    }
+
     async fn fetch_snapshot_inner(&self) -> Result<HostSnapshot, CollectorClientError> {
+        let response = self.request(ProtocolMethod::GetSnapshot).await?;
+        match response.result {
+            ProtocolResult::Ok {
+                snapshot: Some(snapshot),
+                ..
+            } => Ok(snapshot),
+            ProtocolResult::Ok { .. } => Err(CollectorClientError::InvalidResponse(
+                "protocol response did not include a host snapshot".to_owned(),
+            )),
+            ProtocolResult::Error { code, message } => {
+                Err(CollectorClientError::Protocol { code, message })
+            }
+        }
+    }
+
+    async fn fetch_projects_inner(&self) -> Result<ProjectDiscoverySnapshot, CollectorClientError> {
+        let response = self.request(ProtocolMethod::GetProjects).await?;
+        match response.result {
+            ProtocolResult::Ok {
+                projects: Some(projects),
+                ..
+            } => Ok(projects),
+            ProtocolResult::Ok { .. } => Err(CollectorClientError::InvalidResponse(
+                "protocol response did not include a project snapshot".to_owned(),
+            )),
+            ProtocolResult::Error { code, message } => {
+                Err(CollectorClientError::Protocol { code, message })
+            }
+        }
+    }
+
+    async fn request(
+        &self,
+        method: ProtocolMethod,
+    ) -> Result<ProtocolResponse, CollectorClientError> {
         let request_id = format!(
             "api-{}-{}",
             std::process::id(),
@@ -106,7 +150,7 @@ impl CollectorClient {
         let request = ProtocolRequest {
             protocol_version: PROTOCOL_VERSION,
             request_id: request_id.clone(),
-            method: ProtocolMethod::GetSnapshot,
+            method,
         };
         let mut payload = serde_json::to_vec(&request).map_err(|error| {
             CollectorClientError::InvalidResponse(format!("failed to encode request: {error}"))
@@ -142,13 +186,7 @@ impl CollectorClient {
                 "protocol response request_id mismatch".to_owned(),
             ));
         }
-
-        match response.result {
-            ProtocolResult::Ok { snapshot } => Ok(snapshot),
-            ProtocolResult::Error { code, message } => {
-                Err(CollectorClientError::Protocol { code, message })
-            }
-        }
+        Ok(response)
     }
 }
 

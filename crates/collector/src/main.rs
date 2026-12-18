@@ -1,5 +1,6 @@
 use moto_dev_center_collector::{
-    CollectorServer, Config, ServerConfig, init_tracing, server::ServerError,
+    CollectorServer, Config, ProjectDiscoveryConfig, ServerConfig, init_tracing,
+    server::ServerError,
 };
 
 async fn shutdown_signal() {
@@ -50,7 +51,12 @@ async fn main() {
         "starting Moto Dev Center collector"
     );
 
-    let server_config = ServerConfig::new(socket_path);
+    let discovery_config = ProjectDiscoveryConfig::new(
+        config.project_roots.clone(),
+        config.gitlab_hosts.clone(),
+        config.discovery_limits.clone(),
+    );
+    let server_config = ServerConfig::new(socket_path).with_project_discovery(discovery_config);
     let server = match CollectorServer::bind(server_config) {
         Ok(server) => server,
         Err(error) => {
