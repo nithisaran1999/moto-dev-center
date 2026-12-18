@@ -19,13 +19,14 @@ This repository is Moto Dev Center, a private self-hosted Developer Control Plan
 
 ## Host and container responsibilities
 
-- **Host (Arch Linux)**: Workmux, tmux, Git worktree orchestration, Docker/DevContainer orchestration, SSH agent, host `/srv/pi` shared Pi configuration, and the sibling worktree root (`../moto-dev-center-worktrees`).
-- **Container (`dev-moto-dev-center`)**: Rust with rustfmt/clippy, Bun/Node, Just, Git CLI, OpenSpec, Pi, SQLite, and the project workspace. The container is persistent and reused by all linked worktrees.
-- The main repository and sibling worktree root must be mounted at identical absolute host/container paths. Do not introduce per-worktree containers or Docker-in-Docker.
+- **Host (Arch Linux)**: Workmux, tmux, Git worktree orchestration, Docker/DevContainer orchestration, SSH agent, host `/srv/pi` shared Pi configuration, and the sibling worktree root at `/home/moto/projects/moto-dev-center-worktrees` (configured as `../moto-dev-center-worktrees`).
+- **Container (`dev-moto-dev-center`)**: Rust with rustfmt/clippy, Bun/Node, Just, Git CLI, OpenSpec, Pi, SQLite, and the project workspace. The container is persistent and reused by all linked worktrees. Verified versions: Workmux 0.1.286, tmux 3.8a, Docker 29.10.2 on the host, and Pi 1.10.0 in the container.
+- The main repository (`/home/moto/projects/moto-dev-center`) and sibling worktree root (`/home/moto/projects/moto-dev-center-worktrees`) must be mounted at identical absolute host/container paths; linked worktrees are created under `/home/moto/projects/moto-dev-center-worktrees/<workspace>`. Do not introduce per-worktree containers or Docker-in-Docker.
+- The host SSH agent socket is bind-mounted from `${localEnv:SSH_AUTH_SOCK}` to `/tmp/ssh-auth.sock`, and container environment `SSH_AUTH_SOCK=/tmp/ssh-auth.sock` is set so VS Code and host `docker exec` panes inherit forwarding. No private keys or `~/.ssh` are mounted.
 - `/srv/pi` is mounted read-only. Never write to, replace, or copy back into shared Pi configuration or credentials. A container-local writable Pi profile is derived from it without overwriting the source.
 - Pi sessions are stored outside `/srv/pi` and the repository, partitioned by canonical absolute workspace path. Do not share session directories between workspaces or commit session data.
 - Project `.agents/skills/` and `.pi/prompts/` must remain discoverable in every worktree; do not hide them with shared Pi configuration.
-- Host configuration is an **explicit prerequisite** and is unverified by repository automation. Never install development tools on the host, and never modify global Workmux configuration automatically.
+- Host configuration is an **explicit prerequisite** and is not verified by repository automation. Never install development tools on the host, and never modify global Workmux configuration automatically.
 
 ## Boundaries and safety rules
 
@@ -38,7 +39,7 @@ This repository is Moto Dev Center, a private self-hosted Developer Control Plan
 - Do not commit secrets, credentials, tokens, private configuration, `.env` files, keys, shared Pi configuration, Pi sessions, worktree runtime data, or agent session/runtime data.
 - Do not execute destructive Git commands (`git reset --hard`, `git clean -fdx`, forced worktree removal, or automatic branch deletion).
 - Do not perform `git commit`, `git push`, merge, archive OpenSpec changes, or deploy automatically. Only do so when explicitly requested.
-- Treat host prerequisites, installed Workmux schema compatibility, and agent status tracking as unverified until checked on the host. Do not claim live Workmux agent status; see README for the compatibility finding.
+- Host prerequisites and Workmux schema compatibility were verified manually for this change (Workmux 0.1.286, tmux 3.8a, Docker 29.10.2, Pi 1.10.0) and remain explicit prerequisites. Workmux recognizes the project workspace, but live agent status tracking is not yet working; do not claim live Workmux agent status. See README for the compatibility finding.
 
 ## Development workflow
 
@@ -68,7 +69,7 @@ Before reporting work complete, run `just check` and `just build`. For changes t
 
 ## Worktree and agent workflow
 
-- Create workspaces on the host with Workmux; `.workmux.yaml` defaults the base branch to `main` and creates worktrees under `../moto-dev-center-worktrees`.
+- Create workspaces on the host with Workmux; `.workmux.yaml` defaults the base branch to `main` and creates worktrees at `/home/moto/projects/moto-dev-center-worktrees/<name>` (configured via `../moto-dev-center-worktrees`).
 - The Workmux pane launches Pi in `dev-moto-dev-center` at the exact worktree working directory through `scripts/container-pi` and `scripts/pi-workspace.sh`.
 - In a new worktree, initialize dependencies with `just setup-frozen` inside the container. Do not modify lockfiles or install host packages.
 - Assign tasks to Pi via a Workmux prompt (`workmux add <branch> -p "..."`) or interactively after Pi starts. Verify the working directory is the linked worktree, not the main repository.
@@ -79,7 +80,7 @@ Before reporting work complete, run `just check` and `just build`. For changes t
 
 ## Recovery
 
-If `just workspace-verify` fails, follow the recovery procedures in `README.md` and `docs/architecture.md`: inspect and correct host paths, ownership, mounts, `/srv/pi` readability/read-only status, and SSH agent availability; restart or recreate `dev-moto-dev-center` on the host when mounts are stale; never mount the Docker or tmux socket as a workaround.
+If `just workspace-verify` fails, follow the recovery procedures in `README.md` and `docs/architecture.md`: inspect and correct host paths, ownership, mounts, `/srv/pi` readability/read-only status, and SSH agent availability (`${SSH_AUTH_SOCK}` mounted at `/tmp/ssh-auth.sock` with container `SSH_AUTH_SOCK=/tmp/ssh-auth.sock`); restart or recreate `dev-moto-dev-center` on the host when mounts are stale; never mount the Docker or tmux socket as a workaround.
 
 ## OpenSpec process
 

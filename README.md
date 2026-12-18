@@ -19,22 +19,26 @@ The project runs inside one persistent DevContainer named `dev-moto-dev-center` 
 
 - **Host responsibilities**: create and manage Git worktrees with Workmux, open tmux windows/panes, launch the project container through Docker/DevContainer orchestration, forward the SSH agent, and provide `/srv/pi` and the sibling worktree root.
 - **Container responsibilities**: run the Rust and frontend toolchains, `just`, `openspec`, and `pi`; access the main repository and linked worktrees at identical absolute paths; read shared Pi configuration read-only; keep Pi sessions workspace-local.
-- **Persistent workspace**: the main repository is mounted at its absolute host path and resolves to the same path inside the container. A dedicated sibling root named `moto-dev-center-worktrees` next to the repository is mounted at the same absolute path so linked worktrees are visible inside the same container.
+- **Persistent workspace**: the main repository is mounted at `/home/moto/projects/moto-dev-center`, which resolves to the same absolute path inside the container. A dedicated sibling worktree root at `/home/moto/projects/moto-dev-center-worktrees` (configured as `../moto-dev-center-worktrees` in `.workmux.yaml`) is mounted at that same absolute path, so linked worktrees such as `/home/moto/projects/moto-dev-center-worktrees/<workspace>` are visible inside the same container.
+- **SSH agent forwarding**: the host agent socket from `${localEnv:SSH_AUTH_SOCK}` is bind-mounted into the container at `/tmp/ssh-auth.sock`, and `containerEnv` sets `SSH_AUTH_SOCK=/tmp/ssh-auth.sock` so both VS Code and host `docker exec` panes inherit forwarding. Private keys and `~/.ssh` are not mounted.
 - **Pi integration**: `/srv/pi` is mounted read-only. A container-local writable Pi profile is initialized from it without modifying the shared source, and each canonical workspace path gets its own session directory under `$HOME/.pi/workspaces/`.
 - **Isolation**: the container does not mount the Docker socket or the host tmux socket and does not require Docker access inside the container.
 
-### Host prerequisites (explicit and unverified)
+### Host prerequisites (explicit; verified versions recorded)
 
-Repository automation does **not** install development tools on the host and does **not** modify global Workmux configuration. Treat the host configuration as an explicit prerequisite and verify it before using Workmux or Pi; the repository cannot verify host state from inside the container.
+Repository automation does **not** install development tools on the host and does **not** modify global Workmux configuration. Treat the host configuration as an explicit prerequisite; repository automation cannot verify host state from inside the container.
+
+Verified for this change: Workmux 0.1.286, tmux 3.8a, Docker 29.10.2, and Pi 1.10.0. Main and linked worktree verification, SSH forwarding and identities, missing-container/missing-worktree failure handling, frozen dependency installation, separate workspace-scoped Pi session directories, and absence of Docker or host tmux socket mounts all passed. Workmux recognizes the workspace from the project config, but live agent status tracking is not yet working.
 
 Required host state on Arch Linux:
 
-- Workmux, tmux, Git, Docker/DevContainer orchestration, and a running SSH agent are already installed and working.
-- The repository is checked out at a stable absolute path (for this host, `/home/moto/projects/moto-dev-center`).
-- The sibling worktree root exists next to the repository (for this host, `/home/moto/projects/moto-dev-center-worktrees`) and is owned/accessible by the host user.
-- `/srv/pi` exists on the host with readable shared Pi configuration and credentials; it must be mounted read-only into the container.
+- Workmux 0.1.286, tmux 3.8a, Git, Docker 29.10.2 / DevContainer orchestration, and a running host SSH agent are installed and working. Pi 1.10.0 runs inside the container.
+- The repository is checked out at `/home/moto/projects/moto-dev-center` and mounted at the same absolute path in the container.
+- The sibling worktree root exists at `/home/moto/projects/moto-dev-center-worktrees` (configured as `../moto-dev-center-worktrees`) and is owned/accessible by the host user. It is mounted at `/home/moto/projects/moto-dev-center-worktrees` in the container, and Workmux creates linked worktrees such as `/home/moto/projects/moto-dev-center-worktrees/<workspace>`.
+- The host SSH agent is running and `SSH_AUTH_SOCK` is set before container creation. The socket `${SSH_AUTH_SOCK}` is bind-mounted to `/tmp/ssh-auth.sock`, `SSH_AUTH_SOCK=/tmp/ssh-auth.sock` is set in the container environment, and `ssh-add -L` works inside the container.
+- `/srv/pi` exists on the host with readable shared Pi configuration and credentials; it is mounted read-only at `/srv/pi`.
 - The persistent container is named `dev-moto-dev-center`.
-- The installed host Workmux version supports the project-level schema used by `.workmux.yaml` (`main_branch`, `base_branch`, `worktree_dir`, `agent`, `panes`). This repository was written against Workmux's documented project schema; verify the installed host version before relying on it.
+- Workmux 0.1.286 supports the project-level schema used by `.workmux.yaml` (`main_branch`, `base_branch`, `worktree_dir`, `agent`, `panes`) and recognizes the workspace. Verify the installed host version before relying on other capabilities; live agent status tracking is not yet working (see below).
 
 Useful read-only host checks:
 
@@ -42,9 +46,11 @@ Useful read-only host checks:
 command -v workmux tmux git docker
 workmux --version
 tmux -V
+docker --version
 test -r /srv/pi && echo "/srv/pi readable"
-test -d ../moto-dev-center-worktrees && echo "sibling worktree root present"
+test -d /home/moto/projects/moto-dev-center-worktrees && echo "sibling worktree root present"
 test -S "${SSH_AUTH_SOCK:-}" && echo "SSH agent socket present"
+ssh-add -L >/dev/null && echo "SSH agent identities available"
 docker inspect -f '{{.State.Running}}' dev-moto-dev-center
 ```
 
@@ -101,7 +107,7 @@ The web dev server proxies `/api` to `http://127.0.0.1:3000`, so the browser can
 
 ## Workmux workspace workflow
 
-The tracked `.workmux.yaml` uses `main` as the default base branch, creates worktrees under the sibling `moto-dev-center-worktrees` root, and launches Pi inside `dev-moto-dev-center` at the exact worktree path through `scripts/container-pi` and `scripts/pi-workspace.sh`.
+The tracked `.workmux.yaml` uses `main` as the default base branch, creates worktrees under `/home/moto/projects/moto-dev-center-worktrees` (`worktree_dir: "../moto-dev-center-worktrees"`), and launches Pi inside `dev-moto-dev-center` at the exact worktree path through `scripts/container-pi` and `scripts/pi-workspace.sh`.
 
 1. **Create a workspace (on the host):**
 
@@ -109,7 +115,7 @@ The tracked `.workmux.yaml` uses `main` as the default base branch, creates work
    workmux add feature/my-task
    ```
 
-   Workmux creates a linked worktree under the sibling root and opens its tmux window. To start from `main`, omit a base override. While validating an unmerged change, use a one-off override instead of changing the default: `workmux add wm-smoke --base <branch>`.
+   Workmux creates a linked worktree at `/home/moto/projects/moto-dev-center-worktrees/<name>` and opens its tmux window. To start from `main`, omit a base override. While validating an unmerged change, use a one-off override instead of changing the default: `workmux add wm-smoke --base <branch>`.
 
 2. **Initialize dependencies inside the workspace:**
 
@@ -185,11 +191,12 @@ Do not use `--force`, `git worktree remove --force`, `git reset --hard`, or `git
 
 ## Agent status tracking compatibility
 
-The host configuration is not verified by this repository, so treat the installed Workmux version as a prerequisite. Investigation against Workmux's documented/current source (0.1.288) and the installed Pi version (1.10.0) found:
+Verified on this host with installed Workmux 0.1.286 and Pi 1.10.0: Workmux recognizes the project workspace from `.workmux.yaml`, but live agent status tracking is **not yet working**.
 
-- Workmux's Pi status tracking uses a Pi extension that invokes `workmux register-agent` and `workmux set-window-status` from inside the Pi process. Workmux is a host tool; it is not installed in the container, and the host tmux socket is intentionally not exposed to the container.
+- Workmux's Pi status tracking requires a Pi extension in the agent directory that invokes `workmux register-agent` and `workmux set-window-status` from inside the Pi process. Workmux is a host tool; it is not installed in the container, and the host tmux socket is intentionally not exposed to the container.
 - Pi's program-status/OSC 7501 reporting is not forwarded by tmux by default.
-- Therefore live Workmux agent status tracking is **unsupported in this containerized architecture** unless a future design explicitly bridges status without exposing the host tmux socket or installing Workmux in the container. Project automation and documentation do not present unverified status as live.
+- No optional non-global Workmux or Pi configuration has been verified to bridge status reporting without exposing the host tmux socket or installing Workmux in the container.
+- Therefore live Workmux agent status tracking remains **unsupported/not working in this containerized architecture as currently configured**. Project automation and documentation do not present unverified status as live.
 
 ## Workmux smoke-test procedure (manual host action)
 
@@ -200,7 +207,7 @@ Run this on the host after confirming the host prerequisites and that `dev-moto-
    workmux add wm-smoke --base feat/development-tooling
    ```
    (After the change is on `main`, omit `--base`.)
-2. Confirm the window runs in `dev-moto-dev-center` and Pi's working directory is the linked worktree path under `../moto-dev-center-worktrees/` (not the main repository). Inside Pi, verify:
+2. Confirm the window runs in `dev-moto-dev-center` and Pi's working directory is the linked worktree path under `/home/moto/projects/moto-dev-center-worktrees/` (for example `/home/moto/projects/moto-dev-center-worktrees/wm-smoke`), not the main repository. Inside Pi, verify:
    ```text
    !pwd
    !git rev-parse --show-toplevel
@@ -257,10 +264,10 @@ openspec/      # OpenSpec project configuration, specs, and changes
 
 Run `just workspace-verify` inside the container first; it reports actionable errors without repairing anything. Then correct the host state and restart/recreate the container as needed:
 
-- **Missing or stale sibling worktree root**: on the host, create/check `../moto-dev-center-worktrees`, ensure it is owned by the host user, and verify the DevContainer mount uses the same absolute path. Recreate `dev-moto-dev-center` on the host if mounts are stale.
+- **Missing or stale sibling worktree root**: on the host, create/check `/home/moto/projects/moto-dev-center-worktrees` (configured as `../moto-dev-center-worktrees`), ensure it is owned by the host user, and verify the DevContainer mount maps `${localWorkspaceFolder}/../moto-dev-center-worktrees` to `/home/moto/projects/moto-dev-center-worktrees`. Recreate `dev-moto-dev-center` on the host if mounts are stale.
 - **Missing/unreadable or writable `/srv/pi`**: verify the host `/srv/pi` path is readable and mounted read-only at `/srv/pi`; recreate the container if the mount is missing. Never write to shared Pi configuration or credentials.
 - **Ownership or permission errors**: check host directory ownership/UID mapping. Correct ownership on the host as the host user, then restart/recreate the container; do not chown files as root inside the container.
-- **SSH forwarding unavailable**: ensure the host SSH agent is running and `SSH_AUTH_SOCK` is set before container creation, then restart/recreate the container. Do not mount `~/.ssh` or private keys.
+- **SSH forwarding unavailable**: ensure the host SSH agent is running and `SSH_AUTH_SOCK` is set before container creation, confirm `${localEnv:SSH_AUTH_SOCK}` is mounted at `/tmp/ssh-auth.sock` and container `SSH_AUTH_SOCK=/tmp/ssh-auth.sock`, then restart/recreate the container. Do not mount `~/.ssh` or private keys.
 - **Wrong container or stale configuration**: ensure the persistent container is named `dev-moto-dev-center` and recreate it from the host after mount or environment changes, preserving repository files.
 - **Forbidden socket workaround**: never add the Docker socket or host tmux socket to the container to work around failures.
 
