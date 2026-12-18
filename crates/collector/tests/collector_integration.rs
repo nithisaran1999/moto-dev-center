@@ -1,9 +1,12 @@
+mod support;
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use moto_dev_center_collector::{
-    CollectorServer, ServerConfig, ServerError, detect_current_environment,
+    CollectorServer, DiscoveryLimits, ProjectDiscoveryConfig, ServerConfig, ServerError,
+    detect_current_environment,
 };
 use moto_dev_center_core::{
     MAX_REQUEST_BYTES, PROTOCOL_VERSION, ProtocolErrorCode, ProtocolMethod, ProtocolRequest,
@@ -14,6 +17,8 @@ use tokio::net::UnixStream;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
+
+use support::{TempDir, add_worktree, init_repo_at, set_remote};
 
 static NEXT_SOCKET: AtomicU64 = AtomicU64::new(0);
 
@@ -128,10 +133,11 @@ async fn valid_snapshot_request_returns_host_information_and_shutdown_cleans_soc
     assert_eq!(response.protocol_version, PROTOCOL_VERSION);
     assert_eq!(response.request_id.as_deref(), Some("req-1"));
     let snapshot = match response.result {
-        ProtocolResult::Ok { snapshot } => snapshot,
-        ProtocolResult::Error { code, message } => {
-            panic!("unexpected protocol error {code:?}: {message}")
-        }
+        ProtocolResult::Ok {
+            snapshot: Some(snapshot),
+            ..
+        } => snapshot,
+        other => panic!("unexpected response: {other:?}"),
     };
     assert!(!snapshot.hostname.is_empty());
     assert!(!snapshot.os_name.is_empty());
@@ -278,4 +284,67 @@ async fn shutdown_is_bounded_even_with_open_idle_connection() {
         .await
         .expect("shutdown drain is bounded");
     assert!(!socket.path().exists(), "shutdown removes owned socket");
+}
+
+fn projects_request(request_id: &str) -> ProtocolRequest {
+    ProtocolRequest {
+        protocol_version: PROTOCOL_VERSION,
+        request_id: request_id.to_owned(),
+        method: ProtocolMethod::GetProjects,
+    }
+}
+
+#[tokio::test]
+async fn projects_request_returns_discovered_repositories_and_preserves_snapshot_compatibility() {
+    let root = TempDir::new("socket-projects");
+    let main = root.child("main");
+    init_repo_at(&main);
+    set_remote(
+        &main,
+        "origin",
+        "https://user:secret@github.com/example/main.git",
+    );
+    let linked = root.child("linked");
+    add_worktree(&main, &linked, "feature");
+
+    let socket = TempSocket::new("projects");
+    let server = start_server(ServerConfig::new(socket.path()).with_project_discovery(
+        ProjectDiscoveryConfig::new(
+            vec![root.path().to_path_buf()],
+            vec!["gitlab.internal".to_owned()],
+            DiscoveryLimits::default(),
+        ),
+    ));
+
+    let response = send_request(socket.path(), &projects_request("projects-1")).await;
+    assert_eq!(response.protocol_version, PROTOCOL_VERSION);
+    assert_eq!(response.request_id.as_deref(), Some("projects-1"));
+    let snapshot = match response.result {
+        ProtocolResult::Ok {
+            snapshot: None,
+            projects: Some(projects),
+        } => projects,
+        other => panic!("unexpected response: {other:?}"),
+    };
+    assert_eq!(snapshot.projects.len(), 1);
+    let project = &snapshot.projects[0];
+    assert_eq!(project.path, main.to_string_lossy());
+    assert_eq!(project.branch.as_deref(), Some("main"));
+    assert_eq!(project.worktrees.len(), 1);
+    assert_eq!(
+        project.remote.sanitized_url.as_deref(),
+        Some("github.com/example/main")
+    );
+    assert_eq!(snapshot.environment, detect_current_environment());
+
+    let host_response = send_request(socket.path(), &snapshot_request("snapshot-after")).await;
+    assert!(matches!(
+        host_response.result,
+        ProtocolResult::Ok {
+            snapshot: Some(_),
+            projects: None
+        }
+    ));
+
+    server.shutdown().await;
 }

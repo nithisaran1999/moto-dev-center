@@ -74,12 +74,116 @@ pub struct CollectorStatusResponse {
     pub snapshot: Option<HostSnapshot>,
 }
 
+/// Summary of working-tree changes for a repository or linked worktree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkingTreeStatus {
+    /// Whether the working tree has no staged, unstaged, untracked, or conflicted changes.
+    pub clean: bool,
+    /// Number of staged changes reported by read-only inspection.
+    pub staged: u32,
+    /// Number of unstaged changes reported by read-only inspection.
+    pub unstaged: u32,
+    /// Number of untracked files reported by read-only inspection.
+    pub untracked: u32,
+    /// Number of conflicted entries reported by read-only inspection.
+    pub conflicted: u32,
+    /// Whether the repository has unresolved merge conflicts.
+    pub has_conflicts: bool,
+}
+
+/// Remote provider classification for a discovered project.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteProvider {
+    /// Remote hosted on GitHub.
+    Github,
+    /// Remote hosted on GitLab, including configured self-hosted instances.
+    Gitlab,
+    /// Remote hosted on another recognized network host.
+    Other,
+    /// No usable remote or a local/unparseable remote.
+    Unknown,
+}
+
+/// Sanitized remote information for a discovered project.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteInfo {
+    /// Classified remote provider.
+    pub provider: RemoteProvider,
+    /// Sanitized remote URL without credentials, userinfo, query, or fragment.
+    pub sanitized_url: Option<String>,
+}
+
+/// Linked worktree information associated with a discovered project.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectWorktree {
+    /// Canonical absolute path of the linked worktree.
+    pub path: String,
+    /// Current branch name, when not detached.
+    pub branch: Option<String>,
+    /// Whether HEAD is detached.
+    pub detached_head: bool,
+    /// Full HEAD commit identifier, when resolvable.
+    pub head_commit: Option<String>,
+    /// Working-tree summary for the linked worktree.
+    pub working_tree: WorkingTreeStatus,
+}
+
+/// A Git repository discovered under configured project roots.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoveredProject {
+    /// Repository directory name.
+    pub name: String,
+    /// Canonical absolute path of the main worktree.
+    pub path: String,
+    /// Current branch name, when not detached.
+    pub branch: Option<String>,
+    /// Whether HEAD is detached.
+    pub detached_head: bool,
+    /// Full HEAD commit identifier.
+    pub head_commit: String,
+    /// Working-tree summary for the main worktree.
+    pub working_tree: WorkingTreeStatus,
+    /// Classified and sanitized remote information.
+    pub remote: RemoteInfo,
+    /// Linked worktrees belonging to this repository.
+    pub worktrees: Vec<ProjectWorktree>,
+}
+
+/// Read-only project discovery snapshot from the collector.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectDiscoverySnapshot {
+    /// Collection time as milliseconds since the Unix epoch.
+    pub collected_at_unix_ms: u64,
+    /// Whether collection ran on the host or inside a container.
+    pub environment: CollectionEnvironment,
+    /// Discovered projects, sorted deterministically.
+    pub projects: Vec<DiscoveredProject>,
+    /// Whether discovery stopped early due to configured bounds or response size.
+    pub truncated: bool,
+}
+
+/// Response body for `GET /api/projects`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectsStatusResponse {
+    /// Collector connectivity state.
+    pub collector: CollectorConnectivity,
+    /// Freshness of the cached project snapshot.
+    pub freshness: SnapshotFreshness,
+    /// Age of the cached project snapshot in whole seconds.
+    pub snapshot_age_seconds: Option<u64>,
+    /// Cached project discovery snapshot, when available.
+    pub snapshot: Option<ProjectDiscoverySnapshot>,
+}
+
 /// Supported protocol request methods.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProtocolMethod {
     /// Collect and return a fresh host snapshot.
     GetSnapshot,
+    /// Collect and return a fresh project discovery snapshot.
+    GetProjects,
 }
 
 /// Request sent from the API to the collector.
@@ -115,10 +219,14 @@ pub enum ProtocolErrorCode {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum ProtocolResult {
-    /// Successful snapshot response.
+    /// Successful response carrying either a host snapshot or project snapshot.
     Ok {
-        /// Collected host snapshot.
-        snapshot: HostSnapshot,
+        /// Collected host snapshot, when requested.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        snapshot: Option<HostSnapshot>,
+        /// Collected project discovery snapshot, when requested.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        projects: Option<ProjectDiscoverySnapshot>,
     },
     /// Structured protocol error response.
     Error {
@@ -147,7 +255,23 @@ impl ProtocolResponse {
         Self {
             protocol_version: PROTOCOL_VERSION,
             request_id: Some(request_id.into()),
-            result: ProtocolResult::Ok { snapshot },
+            result: ProtocolResult::Ok {
+                snapshot: Some(snapshot),
+                projects: None,
+            },
+        }
+    }
+
+    /// Build a successful project snapshot response.
+    #[must_use]
+    pub fn ok_projects(request_id: impl Into<String>, projects: ProjectDiscoverySnapshot) -> Self {
+        Self {
+            protocol_version: PROTOCOL_VERSION,
+            request_id: Some(request_id.into()),
+            result: ProtocolResult::Ok {
+                snapshot: None,
+                projects: Some(projects),
+            },
         }
     }
 
@@ -317,5 +441,160 @@ mod tests {
         let decoded: CollectorStatusResponse =
             serde_json::from_value(value).expect("status deserializes");
         assert_eq!(decoded, status);
+    }
+
+    fn sample_working_tree() -> WorkingTreeStatus {
+        WorkingTreeStatus {
+            clean: true,
+            staged: 0,
+            unstaged: 0,
+            untracked: 0,
+            conflicted: 0,
+            has_conflicts: false,
+        }
+    }
+
+    fn sample_projects() -> ProjectDiscoverySnapshot {
+        ProjectDiscoverySnapshot {
+            collected_at_unix_ms: 1_700_000_000_000,
+            environment: CollectionEnvironment::Container,
+            projects: vec![DiscoveredProject {
+                name: "sample".to_owned(),
+                path: "/tmp/sample".to_owned(),
+                branch: Some("main".to_owned()),
+                detached_head: false,
+                head_commit: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+                working_tree: sample_working_tree(),
+                remote: RemoteInfo {
+                    provider: RemoteProvider::Github,
+                    sanitized_url: Some("github.com/example/sample".to_owned()),
+                },
+                worktrees: vec![ProjectWorktree {
+                    path: "/tmp/sample-worktree".to_owned(),
+                    branch: Some("feature".to_owned()),
+                    detached_head: false,
+                    head_commit: Some("abcdef0123456789abcdef0123456789abcdef01".to_owned()),
+                    working_tree: sample_working_tree(),
+                }],
+            }],
+            truncated: false,
+        }
+    }
+
+    #[test]
+    fn project_models_round_trip_with_expected_json_and_provider_names() {
+        let projects = sample_projects();
+        let value = serde_json::to_value(&projects).expect("projects serialize");
+        assert_eq!(value["environment"], "container");
+        assert_eq!(value["projects"][0]["name"], "sample");
+        assert_eq!(value["projects"][0]["branch"], "main");
+        assert_eq!(value["projects"][0]["detached_head"], false);
+        assert_eq!(value["projects"][0]["remote"]["provider"], "github");
+        assert_eq!(
+            value["projects"][0]["remote"]["sanitized_url"],
+            "github.com/example/sample"
+        );
+        assert_eq!(value["projects"][0]["worktrees"][0]["branch"], "feature");
+        assert_eq!(value["truncated"], false);
+        let decoded: ProjectDiscoverySnapshot =
+            serde_json::from_value(value).expect("projects deserialize");
+        assert_eq!(decoded, projects);
+
+        for (provider, expected) in [
+            (RemoteProvider::Github, "github"),
+            (RemoteProvider::Gitlab, "gitlab"),
+            (RemoteProvider::Other, "other"),
+            (RemoteProvider::Unknown, "unknown"),
+        ] {
+            assert_eq!(
+                serde_json::to_value(provider).expect("provider serializes"),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn projects_status_round_trips_freshness_and_nulls() {
+        let status = ProjectsStatusResponse {
+            collector: CollectorConnectivity {
+                connected: false,
+                last_attempt_unix_ms: Some(1_700_000_000_500),
+                last_success_unix_ms: Some(1_700_000_000_000),
+                last_error: Some("unsupported method".to_owned()),
+            },
+            freshness: SnapshotFreshness::Stale,
+            snapshot_age_seconds: Some(31),
+            snapshot: Some(sample_projects()),
+        };
+        let value = serde_json::to_value(&status).expect("status serializes");
+        assert_eq!(value["collector"]["connected"], false);
+        assert_eq!(value["freshness"], "stale");
+        assert_eq!(value["snapshot"]["projects"][0]["name"], "sample");
+        let decoded: ProjectsStatusResponse =
+            serde_json::from_value(value).expect("status deserializes");
+        assert_eq!(decoded, status);
+
+        let empty = ProjectsStatusResponse {
+            collector: CollectorConnectivity {
+                connected: false,
+                last_attempt_unix_ms: None,
+                last_success_unix_ms: None,
+                last_error: None,
+            },
+            freshness: SnapshotFreshness::Unavailable,
+            snapshot_age_seconds: None,
+            snapshot: None,
+        };
+        let value = serde_json::to_value(&empty).expect("empty status serializes");
+        assert!(value["snapshot"].is_null());
+        assert!(value["snapshot_age_seconds"].is_null());
+    }
+
+    #[test]
+    fn protocol_snapshot_compatibility_preserves_old_shape_and_decodes_old_json() {
+        let response = ProtocolResponse::ok("req-old", sample_snapshot());
+        let value = serde_json::to_value(&response).expect("response serializes");
+        assert!(value["result"].get("snapshot").is_some());
+        assert!(value["result"].get("projects").is_none());
+
+        let old_json = serde_json::json!({
+            "protocol_version": 1,
+            "request_id": "legacy",
+            "result": {
+                "status": "ok",
+                "snapshot": sample_snapshot()
+            }
+        });
+        let decoded: ProtocolResponse =
+            serde_json::from_value(old_json).expect("legacy response decodes");
+        assert_eq!(decoded.request_id.as_deref(), Some("legacy"));
+        assert!(matches!(
+            decoded.result,
+            ProtocolResult::Ok {
+                snapshot: Some(_),
+                projects: None
+            }
+        ));
+    }
+
+    #[test]
+    fn protocol_projects_request_and_response_round_trip() {
+        let request = ProtocolRequest {
+            protocol_version: PROTOCOL_VERSION,
+            request_id: "req-projects".to_owned(),
+            method: ProtocolMethod::GetProjects,
+        };
+        let value = serde_json::to_value(&request).expect("request serializes");
+        assert_eq!(value["method"], "get_projects");
+        let decoded: ProtocolRequest = serde_json::from_value(value).expect("request deserializes");
+        assert_eq!(decoded, request);
+
+        let response = ProtocolResponse::ok_projects("req-projects", sample_projects());
+        let value = serde_json::to_value(&response).expect("response serializes");
+        assert!(value["result"].get("snapshot").is_none());
+        assert_eq!(value["result"]["projects"]["projects"][0]["name"], "sample");
+        let decoded: ProtocolResponse =
+            serde_json::from_value(value).expect("response deserializes");
+        assert_eq!(decoded, response);
     }
 }

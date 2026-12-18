@@ -10,12 +10,16 @@
 //! - No Workmux, Docker, or Pi monitoring.
 
 pub mod config;
+pub mod discovery;
 pub mod host;
 pub mod logging;
 pub mod protocol;
 pub mod server;
 
-pub use config::{Config, ConfigError};
+pub use config::{Config, ConfigError, DiscoveryLimits};
+pub use discovery::{
+    DiscoveryError, ProjectDiscoveryConfig, classify_remote_url, collect_projects,
+};
 pub use host::{
     CollectionError, collect_snapshot, detect_current_environment, detect_environment,
     parse_os_release, parse_uptime,

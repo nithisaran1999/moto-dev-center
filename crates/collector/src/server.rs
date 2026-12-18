@@ -15,8 +15,9 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
+use crate::discovery::ProjectDiscoveryConfig;
 use crate::protocol::{
-    ReadLineError, encode_response, log_response, process_request, read_bounded_line,
+    ReadLineError, encode_response, log_response, process_request_with_config, read_bounded_line,
 };
 
 /// Default per-connection I/O timeout.
@@ -33,6 +34,8 @@ pub struct ServerConfig {
     pub io_timeout: Duration,
     /// Maximum time to wait for in-flight connections during shutdown.
     pub drain_timeout: Duration,
+    /// Project discovery configuration applied to project requests.
+    pub project_discovery: ProjectDiscoveryConfig,
 }
 
 impl ServerConfig {
@@ -43,6 +46,7 @@ impl ServerConfig {
             socket_path: socket_path.into(),
             io_timeout: DEFAULT_IO_TIMEOUT,
             drain_timeout: DEFAULT_DRAIN_TIMEOUT,
+            project_discovery: ProjectDiscoveryConfig::default(),
         }
     }
 
@@ -57,6 +61,13 @@ impl ServerConfig {
     #[must_use]
     pub fn with_drain_timeout(mut self, drain_timeout: Duration) -> Self {
         self.drain_timeout = drain_timeout;
+        self
+    }
+
+    /// Configure project discovery roots, GitLab hosts, and bounds.
+    #[must_use]
+    pub fn with_project_discovery(mut self, project_discovery: ProjectDiscoveryConfig) -> Self {
+        self.project_discovery = project_discovery;
         self
     }
 }
@@ -123,6 +134,7 @@ pub struct CollectorServer {
     guard: SocketGuard,
     io_timeout: Duration,
     drain_timeout: Duration,
+    project_discovery: ProjectDiscoveryConfig,
 }
 
 impl CollectorServer {
@@ -216,6 +228,7 @@ impl CollectorServer {
             guard,
             io_timeout: config.io_timeout,
             drain_timeout: config.drain_timeout,
+            project_discovery: config.project_discovery.clone(),
         })
     }
 
@@ -235,6 +248,7 @@ impl CollectorServer {
             guard,
             io_timeout,
             drain_timeout,
+            project_discovery,
         } = self;
         let mut tasks = JoinSet::new();
         let mut shutdown = std::pin::pin!(shutdown);
@@ -248,7 +262,11 @@ impl CollectorServer {
                 accepted = listener.accept() => {
                     match accepted {
                         Ok((stream, _peer)) => {
-                            tasks.spawn(handle_connection(stream, io_timeout));
+                            tasks.spawn(handle_connection(
+                                stream,
+                                io_timeout,
+                                project_discovery.clone(),
+                            ));
                         }
                         Err(error) => {
                             tracing::warn!(%error, "failed to accept collector connection");
@@ -291,8 +309,17 @@ impl CollectorServer {
     }
 }
 
-async fn handle_connection(mut stream: UnixStream, io_timeout: Duration) {
-    match timeout(io_timeout, handle_connection_inner(&mut stream)).await {
+async fn handle_connection(
+    mut stream: UnixStream,
+    io_timeout: Duration,
+    project_discovery: ProjectDiscoveryConfig,
+) {
+    match timeout(
+        io_timeout,
+        handle_connection_inner(&mut stream, &project_discovery),
+    )
+    .await
+    {
         Ok(Ok(())) => {}
         Ok(Err(error)) => {
             tracing::warn!(%error, "collector connection error");
@@ -323,7 +350,10 @@ impl fmt::Display for ConnectionError {
 
 impl std::error::Error for ConnectionError {}
 
-async fn handle_connection_inner(stream: &mut UnixStream) -> Result<(), ConnectionError> {
+async fn handle_connection_inner(
+    stream: &mut UnixStream,
+    project_discovery: &ProjectDiscoveryConfig,
+) -> Result<(), ConnectionError> {
     let request_bytes = match read_bounded_line(stream, MAX_REQUEST_BYTES).await {
         Ok(bytes) => bytes,
         Err(ReadLineError::TooLarge) => {
@@ -344,7 +374,7 @@ async fn handle_connection_inner(stream: &mut UnixStream) -> Result<(), Connecti
         Err(ReadLineError::Io(error)) => return Err(ConnectionError::Io(error)),
     };
 
-    let response = process_request(&request_bytes);
+    let response = process_request_with_config(&request_bytes, project_discovery);
     log_response(&response);
     write_response(stream, &response).await
 }

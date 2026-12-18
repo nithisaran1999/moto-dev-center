@@ -2,7 +2,7 @@
 
 Private, self-hosted Developer Control Plane for managing projects, Git worktrees, Workmux, tmux, Pi agents, OpenSpec changes, Docker containers, and server resources.
 
-This repository provides a Rust/Axum API, a read-only host collector over a Unix domain socket, a SvelteKit static SPA dashboard shell, a repeatable Just-based development workflow, and a persistent DevContainer wired for host-side Workmux and Git worktrees. The collector currently gathers only basic host information (hostname, OS, uptime, timestamp, and host/container provenance); Workmux, Docker, Pi monitoring, and other control-plane integrations are not implemented yet.
+This repository provides a Rust/Axum API, a read-only host collector over a Unix domain socket, a SvelteKit static SPA dashboard shell, a repeatable Just-based development workflow, and a persistent DevContainer wired for host-side Workmux and Git worktrees. The collector gathers basic host information (hostname, OS, uptime, timestamp, and host/container provenance) and read-only Git project discovery from explicitly configured roots. Workmux, Docker, Pi monitoring, and other control-plane integrations are not implemented yet.
 
 ## Tech stack
 
@@ -81,6 +81,7 @@ Local URLs while `just dev` is running:
 - API health: <http://localhost:3000/api/health>
 - API version: <http://localhost:3000/api/version>
 - Collector status: <http://localhost:3000/api/collector/status>
+- Projects API: <http://localhost:3000/api/projects>
 
 The web dev server proxies `/api` to `http://127.0.0.1:3000`, so the browser can use same-origin requests during development. The dashboard displays a live backend connection indicator driven by `/api/health`.
 
@@ -223,7 +224,7 @@ Run this on the host after confirming the host prerequisites and that `dev-moto-
 
 ## Host collector
 
-The collector is a separate Rust executable (`moto-collector`) built from `crates/collector`. It reads only fixed local system files for hostname, OS name/version, and uptime, then serves versioned JSON over a Unix domain socket. The API polls it into an in-memory cache and exposes `GET /api/collector/status`; the API starts and serves all endpoints even when the collector is absent or disconnected.
+The collector is a separate Rust executable (`moto-collector`) built from `crates/collector`. It reads fixed local system files for hostname, OS name/version, and uptime plus read-only Git project metadata from configured roots, then serves versioned JSON over a Unix domain socket. The API polls it into in-memory caches and exposes `GET /api/collector/status` and `GET /api/projects`; the API starts and serves all endpoints even when the collector is absent or disconnected.
 
 Run the collector in a separate terminal while developing:
 
@@ -237,10 +238,20 @@ curl http://127.0.0.1:3000/api/collector/status
 Protocol and safety summary:
 
 - Unix domain socket default `/tmp/moto-dev-center-collector.sock` (override with `MOTO_COLLECTOR_SOCKET` for both processes); socket permissions are user-only (`0600`). This is a **development/single-user limitation**: the API and collector currently run as the same user, and `0600` prevents a separately deployed API service user from connecting. Do not weaken it to world access; the required restricted group-based access for separate service users is deferred to a future secure deployment change (see below).
-- Protocol version 1: one newline-delimited JSON request/response per connection, `get_snapshot` method, request limit 4096 bytes, response limit 65536 bytes, per-connection collector I/O timeout (2s default), and API request timeout (`MOTO_COLLECTOR_REQUEST_TIMEOUT_MS`, default 1000ms).
+- Protocol version 1: one newline-delimited JSON request/response per connection, `get_snapshot` and additive `get_projects` methods, request limit 4096 bytes, response limit 65536 bytes (oversized project responses are trimmed with `truncated: true`), per-connection collector I/O timeout (2s default), and API request timeout (`MOTO_COLLECTOR_REQUEST_TIMEOUT_MS`, default 1000ms). `get_snapshot` responses remain compatible with older clients/collectors; an older collector returns `unsupported_method` for `get_projects`, which the API reports as unavailable projects while keeping host status working.
 - Status freshness: `unavailable` when no snapshot has been cached, `fresh` when the snapshot age since the last successful refresh is within `MOTO_COLLECTOR_STALE_AFTER_SECS` (default 30s), and `stale` when older. Failed refreshes retain the last snapshot, mark `collector.connected = false`, and record `collector.last_error`.
-- The collector does not execute shell commands or external programs, access the Docker or host tmux socket, or monitor Workmux, Docker, or Pi. It introduces no database or additional service.
+- The collector does not execute shell commands, invoke external Git/helper programs, use the network, modify repositories or Git index data, run hooks/filters/textconv/fsmonitor/credential helpers, access the Docker or host tmux socket, or monitor Workmux, Docker, or Pi. It introduces no database or additional service.
 - Invalid requests, disconnections, and timeouts are handled without crashing the collector or API.
+
+### Project discovery (read-only)
+
+Project discovery is disabled unless explicitly configured with `MOTO_PROJECT_ROOTS` (colon-separated absolute directories, for example `/home/moto/projects`). There is no implicit default root and the whole filesystem is never scanned. Discovery runs with bounded directory depth, visited entries, project count, and total time; symlinks are not followed and resolved repository/Git metadata paths must stay inside configured roots. Truncated results report `truncated: true`.
+
+For each discovered repository the collector reports name, canonical path, branch or detached HEAD, full HEAD commit, bounded working-tree change counts (staged, unstaged, untracked), merge-conflict status, remote provider, sanitized remote URL, and linked worktrees attached to the owning project. Linked worktrees share the repository's common Git directory and are deduplicated so they are never counted as separate projects. Git inspection uses a pure-Rust read-only library with index refresh/writes and external filters/helpers disabled; invalid or inaccessible repositories are skipped without stopping discovery.
+
+Remote providers are classified as `github`, `gitlab`, `other`, or `unknown`. GitHub and `gitlab.com` are recognized automatically; additional self-hosted GitLab hosts are configured with `MOTO_GITLAB_HOSTS` (comma-separated `host` or `host:port`). Remote URLs are sanitized by removing credentials, userinfo, query strings, and fragments, and local/missing remotes expose no URL. Project snapshots never include repository contents, environment files, or credentials.
+
+The Projects dashboard page consumes `GET /api/projects` and renders real API data with distinct loading, empty, unavailable, disconnected, stale, truncated, and host/container provenance states. Linked worktrees are shown under their owning project; there is no demo project data. Container-collected discovery results are clearly labeled as container data and never presented as host data.
 
 ### Container test data versus actual host data
 
@@ -271,6 +282,12 @@ Backend environment variables:
 | `MOTO_COLLECTOR_REFRESH_INTERVAL_SECS` | `5` | API snapshot refresh interval in seconds (must be positive) |
 | `MOTO_COLLECTOR_STALE_AFTER_SECS` | `30` | API snapshot stale threshold in seconds (must be positive) |
 | `MOTO_COLLECTOR_REQUEST_TIMEOUT_MS` | `1000` | API collector request timeout in milliseconds (must be positive) |
+| `MOTO_PROJECT_ROOTS` | unset (discovery disabled) | Collector colon-separated absolute project roots (no implicit default) |
+| `MOTO_GITLAB_HOSTS` | unset | Collector comma-separated self-hosted GitLab hosts (`host` or `host:port`) |
+| `MOTO_PROJECT_DISCOVERY_MAX_DEPTH` | `4` | Collector maximum traversal depth below each root (positive integer) |
+| `MOTO_PROJECT_DISCOVERY_MAX_ENTRIES` | `2000` | Collector maximum visited filesystem entries per discovery run (positive integer) |
+| `MOTO_PROJECT_DISCOVERY_MAX_PROJECTS` | `100` | Collector maximum reported projects (positive integer) |
+| `MOTO_PROJECT_DISCOVERY_TIMEOUT_MS` | `750` | Collector total discovery time budget in milliseconds (positive integer, below default API timeout) |
 | `RUST_LOG` | `moto_dev_center_api=info,tower_http=info` | Log filter for structured tracing output (collector default `moto_dev_center_collector=info,moto_collector=info`) |
 
 Frontend configuration:
@@ -288,6 +305,7 @@ Frontend configuration:
 - `GET /api/health` → HTTP 200 with `{"status":"ok","service":"moto-dev-center"}`
 - `GET /api/version` → HTTP 200 with `{"name":"moto-dev-center","version":"<version>"}`
 - `GET /api/collector/status` → HTTP 200 with `collector` connectivity, `freshness` (`fresh`/`stale`/`unavailable`), `snapshot_age_seconds`, and the cached `snapshot` including `environment` provenance; returns HTTP 200 with `connected: false` and any cached snapshot when disconnected
+- `GET /api/projects` → HTTP 200 with `collector` connectivity, `freshness`, `snapshot_age_seconds`, and cached project `snapshot` (environment provenance, projects, linked worktrees, sanitized remotes, `truncated`, collection timestamp); always returns HTTP 200 with `connected: false`, `freshness: unavailable`, and null snapshot fields before any successful project refresh
 
 ## Project layout
 
@@ -326,7 +344,8 @@ Run `just workspace-verify` inside the container first; it reports actionable er
 - Navigation: Overview, Projects, Tasks, Agents, Worktrees, OpenSpec, Containers, Server, AI Usage, Settings.
 - Themes: dark, light, and system (persisted and synced with OS preference).
 - Backend status: driven by the real health endpoint; shows connected, checking, or unavailable.
-- All placeholder metrics and lists are visibly marked as **Demo data** until real integrations exist.
+- Projects page: reads the real `GET /api/projects` endpoint and shows loading, empty, unavailable, disconnected, stale-age, truncated, and host/container provenance states with linked worktrees nested under projects; no demo badge or placeholder projects.
+- Other placeholder metrics and lists remain visibly marked as **Demo data** until real integrations exist.
 
 ## OpenSpec workflow
 
@@ -349,8 +368,8 @@ This project deliberately does **not**:
 - install development tools on the host
 - modify global Workmux configuration automatically
 - execute destructive Git commands
-- extend the collector with arbitrary shell execution, Docker/tmux socket access, or Workmux/Docker/Pi monitoring
-- implement extended host collectors beyond basic hostname/OS/uptime, authentication, or production deployment
+- extend the collector with arbitrary shell execution, external Git/helper command invocation, network access, repository modification, Docker/tmux socket access, or Workmux/Docker/Pi monitoring
+- implement extended host collectors beyond basic hostname/OS/uptime and configured-root project discovery, authentication, or production deployment
 - introduce Redis or PostgreSQL
 - modify infrastructure outside the repository
 

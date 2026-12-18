@@ -6,11 +6,14 @@
 pub mod collector;
 pub mod config;
 pub mod logging;
+pub mod projects;
 
 use axum::extract::State;
 use axum::routing::get;
 use axum::{Json, Router};
-use moto_dev_center_core::{CollectorStatusResponse, HealthResponse, VersionResponse};
+use moto_dev_center_core::{
+    CollectorStatusResponse, HealthResponse, ProjectsStatusResponse, VersionResponse,
+};
 use tokio::net::TcpListener;
 use tower_http::trace::{DefaultMakeSpan, DefaultOnResponse, TraceLayer};
 use tracing::Level;
@@ -18,14 +21,31 @@ use tracing::Level;
 pub use collector::{CollectorCache, CollectorClient, CollectorConfig};
 pub use config::{Config, ConfigError};
 pub use logging::init_tracing;
+pub use projects::ProjectCache;
 
-/// Build the API router with an offline collector cache.
-pub fn app() -> Router {
-    app_with_collector(CollectorCache::new(CollectorConfig::default().stale_after))
+#[derive(Clone)]
+struct AppState {
+    collector: CollectorCache,
+    projects: ProjectCache,
 }
 
-/// Build the API router with a specific collector cache.
+/// Build the API router with offline collector and project caches.
+pub fn app() -> Router {
+    let stale_after = CollectorConfig::default().stale_after;
+    app_with_caches(
+        CollectorCache::new(stale_after),
+        ProjectCache::new(stale_after),
+    )
+}
+
+/// Build the API router with a specific collector cache and an empty project cache.
 pub fn app_with_collector(cache: CollectorCache) -> Router {
+    let stale_after = cache.stale_after();
+    app_with_caches(cache, ProjectCache::new(stale_after))
+}
+
+/// Build the API router with specific collector and project caches.
+pub fn app_with_caches(collector: CollectorCache, projects: ProjectCache) -> Router {
     let trace_layer = TraceLayer::new_for_http()
         .make_span_with(DefaultMakeSpan::new().level(Level::INFO))
         .on_response(DefaultOnResponse::new().level(Level::INFO));
@@ -34,8 +54,12 @@ pub fn app_with_collector(cache: CollectorCache) -> Router {
         .route("/api/health", get(health))
         .route("/api/version", get(version))
         .route("/api/collector/status", get(collector_status))
+        .route("/api/projects", get(projects_status))
         .layer(trace_layer)
-        .with_state(cache)
+        .with_state(AppState {
+            collector,
+            projects,
+        })
 }
 
 async fn health() -> Json<HealthResponse> {
@@ -46,8 +70,12 @@ async fn version() -> Json<VersionResponse> {
     Json(VersionResponse::current())
 }
 
-async fn collector_status(State(cache): State<CollectorCache>) -> Json<CollectorStatusResponse> {
-    Json(cache.status().await)
+async fn collector_status(State(state): State<AppState>) -> Json<CollectorStatusResponse> {
+    Json(state.collector.status().await)
+}
+
+async fn projects_status(State(state): State<AppState>) -> Json<ProjectsStatusResponse> {
+    Json(state.projects.status().await)
 }
 
 /// Resolve when the process receives SIGINT or SIGTERM.
@@ -91,6 +119,7 @@ pub async fn run(config: Config) -> Result<(), String> {
 
     let collector_config = config.collector.clone();
     let cache = CollectorCache::new(collector_config.stale_after);
+    let project_cache = ProjectCache::new(collector_config.stale_after);
     let client = CollectorClient::new(
         collector_config.socket_path.clone(),
         collector_config.request_timeout,
@@ -109,16 +138,26 @@ pub async fn run(config: Config) -> Result<(), String> {
         "starting Moto Dev Center API"
     );
 
-    let refresh_handle =
-        collector::spawn_refresh_task(client, cache.clone(), collector_config.refresh_interval);
+    let refresh_handle = collector::spawn_refresh_task(
+        client.clone(),
+        cache.clone(),
+        collector_config.refresh_interval,
+    );
+    let project_refresh_handle = projects::spawn_project_refresh_task(
+        client,
+        project_cache.clone(),
+        collector_config.refresh_interval,
+    );
 
-    let serve_result = axum::serve(listener, app_with_collector(cache))
+    let serve_result = axum::serve(listener, app_with_caches(cache, project_cache))
         .with_graceful_shutdown(shutdown_signal())
         .await;
 
     refresh_handle.abort();
     let _ = refresh_handle.await;
-    tracing::info!("collector refresh task stopped");
+    project_refresh_handle.abort();
+    let _ = project_refresh_handle.await;
+    tracing::info!("collector refresh tasks stopped");
 
     serve_result.map_err(|error| format!("server error: {error}"))?;
 
@@ -132,11 +171,14 @@ mod tests {
 
     use axum::body::{Body, to_bytes};
     use axum::http::{Request, StatusCode};
-    use moto_dev_center_core::{CollectionEnvironment, HostSnapshot, SnapshotFreshness};
+    use moto_dev_center_core::{
+        CollectionEnvironment, DiscoveredProject, HostSnapshot, ProjectDiscoverySnapshot,
+        RemoteInfo, RemoteProvider, SnapshotFreshness, WorkingTreeStatus,
+    };
     use serde_json::Value;
     use tower::ServiceExt;
 
-    use super::{CollectorCache, app, app_with_collector};
+    use super::{CollectorCache, ProjectCache, app, app_with_caches, app_with_collector};
 
     async fn get_json_from(router: axum::Router, uri: &str) -> (StatusCode, Value) {
         let response = router
@@ -261,5 +303,96 @@ mod tests {
         cache.record_success_at(sample_snapshot(), now).await;
         let status = cache.status_at(now).await;
         assert_eq!(status.freshness, SnapshotFreshness::Fresh);
+    }
+
+    fn sample_projects() -> ProjectDiscoverySnapshot {
+        ProjectDiscoverySnapshot {
+            collected_at_unix_ms: 1_700_000_000_000,
+            environment: CollectionEnvironment::Container,
+            projects: vec![DiscoveredProject {
+                name: "demo".to_owned(),
+                path: "/tmp/demo".to_owned(),
+                branch: Some("main".to_owned()),
+                detached_head: false,
+                head_commit: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+                working_tree: WorkingTreeStatus {
+                    clean: true,
+                    staged: 0,
+                    unstaged: 0,
+                    untracked: 0,
+                    conflicted: 0,
+                    has_conflicts: false,
+                },
+                remote: RemoteInfo {
+                    provider: RemoteProvider::Github,
+                    sanitized_url: Some("github.com/example/demo".to_owned()),
+                },
+                worktrees: Vec::new(),
+            }],
+            truncated: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn projects_unavailable_without_snapshot() {
+        let (status, body) = get_json("/api/projects").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["collector"]["connected"], false);
+        assert_eq!(body["freshness"], "unavailable");
+        assert!(body["snapshot"].is_null());
+        assert!(body["snapshot_age_seconds"].is_null());
+    }
+
+    #[tokio::test]
+    async fn projects_report_fresh_stale_disconnected_and_provenance() {
+        let collector_cache = CollectorCache::new(Duration::from_secs(30));
+        let project_cache = ProjectCache::new(Duration::from_secs(30));
+        let now = SystemTime::now();
+        project_cache
+            .record_success_at(sample_projects(), now)
+            .await;
+
+        let (status, body) = get_json_from(
+            app_with_caches(collector_cache.clone(), project_cache.clone()),
+            "/api/projects",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["collector"]["connected"], true);
+        assert_eq!(body["freshness"], "fresh");
+        assert_eq!(body["snapshot"]["environment"], "container");
+        assert_eq!(body["snapshot"]["projects"][0]["name"], "demo");
+        assert_eq!(
+            body["snapshot"]["projects"][0]["remote"]["sanitized_url"],
+            "github.com/example/demo"
+        );
+        assert!(body["snapshot_age_seconds"].is_u64());
+
+        project_cache
+            .record_failure_at("collector disconnected", now)
+            .await;
+        let (status, body) = get_json_from(
+            app_with_caches(collector_cache.clone(), project_cache.clone()),
+            "/api/projects",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["collector"]["connected"], false);
+        assert_eq!(body["collector"]["last_error"], "collector disconnected");
+        assert_eq!(body["freshness"], "fresh");
+        assert_eq!(body["snapshot"]["projects"][0]["name"], "demo");
+
+        let old_cache = ProjectCache::new(Duration::from_secs(1));
+        let old = SystemTime::now() - Duration::from_secs(10);
+        old_cache.record_success_at(sample_projects(), old).await;
+        let (status, body) =
+            get_json_from(app_with_caches(collector_cache, old_cache), "/api/projects").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["freshness"], "stale");
+        assert!(
+            body["snapshot_age_seconds"]
+                .as_u64()
+                .is_some_and(|age| age >= 10)
+        );
     }
 }

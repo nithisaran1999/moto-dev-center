@@ -8,9 +8,11 @@ use serde::{Deserialize, Serialize};
 pub mod collector;
 
 pub use collector::{
-    CollectionEnvironment, CollectorConnectivity, CollectorStatusResponse, HostSnapshot,
-    MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, PROTOCOL_VERSION, ProtocolErrorCode, ProtocolMethod,
-    ProtocolRequest, ProtocolResponse, ProtocolResult, SnapshotFreshness,
+    CollectionEnvironment, CollectorConnectivity, CollectorStatusResponse, DiscoveredProject,
+    HostSnapshot, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, PROTOCOL_VERSION,
+    ProjectDiscoverySnapshot, ProjectWorktree, ProjectsStatusResponse, ProtocolErrorCode,
+    ProtocolMethod, ProtocolRequest, ProtocolResponse, ProtocolResult, RemoteInfo, RemoteProvider,
+    SnapshotFreshness, WorkingTreeStatus,
 };
 
 /// Canonical service name reported by the API.
