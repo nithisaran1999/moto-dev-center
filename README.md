@@ -2,7 +2,7 @@
 
 Private, self-hosted Developer Control Plane for managing projects, Git worktrees, Workmux, tmux, Pi agents, OpenSpec changes, Docker containers, and server resources.
 
-This repository provides a Rust/Axum API, a read-only host collector over a Unix domain socket, a SvelteKit static SPA dashboard shell, a repeatable Just-based development workflow, and a persistent DevContainer wired for host-side Workmux and Git worktrees. The collector gathers basic host information (hostname, OS, uptime, timestamp, and host/container provenance), read-only Git project discovery from explicitly configured roots, and, when explicitly configured, read-only Pi agent lifecycle metadata from a restricted bridge directory. Workmux, Docker, and other control-plane integrations are not implemented yet.
+This repository provides a Rust/Axum API, a read-only host collector over a Unix domain socket, a SvelteKit static SPA dashboard shell, a repeatable Just-based development workflow, and a persistent DevContainer wired for host-side Workmux and Git worktrees. The collector gathers basic host information (hostname, OS, uptime, timestamp, and host/container provenance), read-only Git project discovery from explicitly configured roots, read-only OpenSpec progress metadata from discovered workspaces, and, when explicitly configured, read-only Pi agent lifecycle metadata from a restricted bridge directory. Workmux, Docker, and other control-plane integrations are not implemented yet.
 
 ## Tech stack
 
@@ -83,6 +83,7 @@ Local URLs while `just dev` is running:
 - API version: <http://localhost:3000/api/version>
 - Collector status: <http://localhost:3000/api/collector/status>
 - Projects API: <http://localhost:3000/api/projects>
+- OpenSpec API: <http://localhost:3000/api/openspec>
 
 The web dev server proxies `/api` to `http://127.0.0.1:3000`, so the browser can use same-origin requests during development. The dashboard displays a live backend connection indicator driven by `/api/health`.
 
@@ -252,7 +253,7 @@ Run this on the host after confirming the host prerequisites and that `dev-moto-
 
 ## Host collector
 
-The collector is a separate Rust executable (`moto-collector`) built from `crates/collector`. It reads fixed local system files for hostname, OS name/version, and uptime plus read-only Git project metadata from configured roots and, when explicitly configured, minimal agent status metadata from the restricted bridge directory, then serves versioned JSON over a Unix domain socket. The API polls it into in-memory caches and exposes `GET /api/collector/status`, `GET /api/projects`, and `GET /api/agents`; the API starts and serves all endpoints even when the collector is absent or disconnected.
+The collector is a separate Rust executable (`moto-collector`) built from `crates/collector`. It reads fixed local system files for hostname, OS name/version, and uptime plus read-only Git project metadata and OpenSpec progress metadata from configured roots and, when explicitly configured, minimal agent status metadata from the restricted bridge directory, then serves versioned JSON over a Unix domain socket. The API polls it into in-memory caches and exposes `GET /api/collector/status`, `GET /api/projects`, `GET /api/agents`, and `GET /api/openspec`; the API starts and serves all endpoints even when the collector is absent or disconnected.
 
 Run the collector in a separate terminal while developing:
 
@@ -266,9 +267,9 @@ curl http://127.0.0.1:3000/api/collector/status
 Protocol and safety summary:
 
 - Unix domain socket default `/tmp/moto-dev-center-collector.sock` (override with `MOTO_COLLECTOR_SOCKET` for both processes); socket permissions are user-only (`0600`). This is a **development/single-user limitation**: the API and collector currently run as the same user, and `0600` prevents a separately deployed API service user from connecting. Do not weaken it to world access; the required restricted group-based access for separate service users is deferred to a future secure deployment change (see below).
-- Protocol version 1: one newline-delimited JSON request/response per connection, `get_snapshot` plus additive `get_projects` and `get_agents` methods, request limit 4096 bytes, response limit 65536 bytes (oversized project or agent responses are trimmed deterministically with `truncated: true`), per-connection collector I/O timeout (2s default), and API request timeout (`MOTO_COLLECTOR_REQUEST_TIMEOUT_MS`, default 1000ms). `get_snapshot` responses remain compatible with older clients/collectors; an older collector returns `unsupported_method` for `get_projects`/`get_agents`, which the API reports as refresh failures while keeping host status and other endpoints working.
+- Protocol version 1: one newline-delimited JSON request/response per connection, `get_snapshot` plus additive `get_projects`, `get_agents`, and `get_openspec` methods, request limit 4096 bytes, response limit 65536 bytes (oversized project, agent, or OpenSpec responses are trimmed deterministically with `truncated: true`), per-connection collector I/O timeout (2s default), and API request timeout (`MOTO_COLLECTOR_REQUEST_TIMEOUT_MS`, default 1000ms). `get_snapshot` responses remain compatible with older clients/collectors; an older collector returns `unsupported_method` for `get_projects`/`get_agents`/`get_openspec`, which the API reports as refresh failures while keeping host status and other endpoints working.
 - Status freshness: `unavailable` when no snapshot has been cached, `fresh` when the snapshot age since the last successful refresh is within `MOTO_COLLECTOR_STALE_AFTER_SECS` (default 30s), and `stale` when older. Failed refreshes retain the last snapshot, mark `collector.connected = false`, and record `collector.last_error`.
-- The collector does not execute shell commands, invoke external Git/helper programs, use the network, modify repositories or Git index data, run hooks/filters/textconv/fsmonitor/credential helpers, access the Docker or host tmux socket, monitor Workmux/tmux/Docker, or read Pi session transcripts, prompts, credentials, or model output. Agent monitoring reads only validated direct metadata files under the explicitly configured restricted bridge directory. It introduces no database or additional service.
+- The collector does not execute the OpenSpec CLI, shell commands, or external Git/helper programs, use the network, modify repositories, Git index data, or OpenSpec files, run hooks/filters/textconv/fsmonitor/credential helpers, access the Docker or host tmux socket, monitor Workmux/tmux/Docker, or read Pi session transcripts, prompts, credentials, or model output. Agent monitoring reads only validated direct metadata files under the explicitly configured restricted bridge directory. OpenSpec collection reads only bounded metadata and task checkboxes from known paths inside discovered workspaces and never exposes proposal, design, specification, or task text. It introduces no database or additional service.
 - Invalid requests, disconnections, and timeouts are handled without crashing the collector or API.
 
 ### Project discovery (read-only)
@@ -290,6 +291,16 @@ The collector reads only direct regular files in the configured directory (no re
 Each agent is associated only by exact canonical workspace-path match with discovered project main paths or linked worktree paths, attaching project name/path, linked worktree path when applicable, and branch (or null for detached HEAD). Unmatched workspace paths are reported as `unmatched` without prefix/nearby heuristics. Agents are de-duplicated and sorted deterministically; `get_agents` responses are trimmed to the protocol response limit with `truncated: true`. Agent snapshots include collection timestamp and host/container provenance and never include prompts, transcripts, credentials, or model output.
 
 The Agents page consumes `GET /api/agents` and renders real API data only: loading, API failure/unavailable with retry, active-empty versus disabled/unavailable/unsupported monitoring explanations, provenance, freshness, disconnected/stale/truncated notices, and integration statuses. Agent cards show type, session id, state badges (`working`, `idle`, `waiting`, `completed`, `error`, `stale`, `unknown`), status and heartbeat timestamps, workspace path, and exact project/branch/worktree association or an unassociated label. Genuinely idle fresh agents are distinguished from stale, disconnected, unsupported, and unknown conditions; there are no demo metrics or agent control/assignment actions.
+
+The OpenSpec page consumes `GET /api/openspec` and renders real API data only: loading, request failure/unavailable with retry, empty versus unavailable snapshot explanations, host/container provenance, freshness/stale age, disconnected and truncated notices, and read-only change cards. Each card shows the change name, distinct lifecycle state (`planning`, `implementation`, `tasks_complete`, `archived`), artifact availability, completed/total task counts, an accessible progress bar, owning project and workspace paths, main versus linked worktree kind, and branch or detached-HEAD state. `tasks_complete` is labeled as all tasks checked and explicitly not as merged or deployed; archived changes are visually distinct. The page exposes only Refresh/Retry and no change creation, editing, task toggling, archival, merge, deployment, or other mutation actions, and displays no demo badges or placeholder counts.
+
+### OpenSpec change progress (read-only)
+
+OpenSpec tracking is enabled automatically for workspaces already returned by read-only project discovery from `MOTO_PROJECT_ROOTS`; it has no separate root configuration and no implicit filesystem scan. For each discovered project main worktree and linked worktree, the collector inspects only the fixed `openspec/changes` and `openspec/changes/archive` layout: active changes are direct child directories other than `archive`, and archived changes are direct child directories under `archive`. Files, hidden entries, symlinks, and inaccessible or malformed entries are ignored or skipped without failing other changes. The collector never invokes the OpenSpec CLI or any external command and never modifies, archives, or deletes discovered changes or their files.
+
+Each change reports only metadata: change name, availability of proposal/design/specs/tasks artifacts, total and completed Markdown checkbox task counts from `tasks.md`, integer progress percentage, lifecycle state (`planning`, `implementation`, `tasks_complete`, or `archived`), collection timestamp, host/container provenance, and owning project/worktree association (project name/path, workspace path, main versus linked worktree, branch or detached-HEAD state). Task counts recognize unordered and ordered Markdown list checkboxes with `[ ]`, `[x]`, or `[X]`; missing, unreadable, oversized, or malformed task files safely yield zero task counts. An active change with no completed tasks is `planning`, partial completion is `implementation`, all tasks checked is `tasks_complete`, and anything under `archive` is `archived` regardless of task counts. Completed tasks and archived state do not prove a branch was merged or deployed.
+
+Identical archived changes present in multiple worktrees of the same project are deduplicated to one entry preferring the main worktree, then the lexicographically smallest canonical workspace path; archived entries with differing metadata and active worktree changes remain separate. Collection is bounded by change count, task-file bytes, and total time (`MOTO_OPENSPEC_MAX_CHANGES` default 200, `MOTO_OPENSPEC_MAX_FILE_BYTES` default 32768, `MOTO_OPENSPEC_TIMEOUT_MS` default 750ms including nested project discovery), and hitting a bound sets `truncated: true`. `get_openspec` responses are trimmed deterministically by removing trailing changes when needed to fit the protocol response limit, and logs report only counts, provenance, and truncation state, never change names, paths, task descriptions, or artifact contents.
 
 ### Container test data versus actual host data
 
@@ -332,6 +343,9 @@ Backend environment variables:
 | `MOTO_AGENT_MAX_RECORDS` | `200` | Collector maximum processed agent metadata files per request (positive integer) |
 | `MOTO_AGENT_MAX_FILE_BYTES` | `4096` | Collector maximum agent metadata file size in bytes (positive integer) |
 | `MOTO_AGENT_TIMEOUT_MS` | `250` | Collector agent metadata collection time budget in milliseconds (positive integer) |
+| `MOTO_OPENSPEC_MAX_CHANGES` | `200` | Collector maximum processed OpenSpec changes per snapshot (positive integer) |
+| `MOTO_OPENSPEC_MAX_FILE_BYTES` | `32768` | Collector maximum bytes read from an OpenSpec `tasks.md` file (positive integer) |
+| `MOTO_OPENSPEC_TIMEOUT_MS` | `750` | Collector OpenSpec collection time budget in milliseconds, including nested project discovery (positive integer) |
 | `RUST_LOG` | `moto_dev_center_api=info,tower_http=info` | Log filter for structured tracing output (collector default `moto_dev_center_collector=info,moto_collector=info`) |
 
 Frontend configuration:
@@ -351,6 +365,7 @@ Frontend configuration:
 - `GET /api/collector/status` → HTTP 200 with `collector` connectivity, `freshness` (`fresh`/`stale`/`unavailable`), `snapshot_age_seconds`, and the cached `snapshot` including `environment` provenance; returns HTTP 200 with `connected: false` and any cached snapshot when disconnected
 - `GET /api/projects` → HTTP 200 with `collector` connectivity, `freshness`, `snapshot_age_seconds`, and cached project `snapshot` (environment provenance, projects, linked worktrees, sanitized remotes, `truncated`, collection timestamp); always returns HTTP 200 with `connected: false`, `freshness: unavailable`, and null snapshot fields before any successful project refresh
 - `GET /api/agents` → HTTP 200 with `collector` connectivity, `freshness`, `snapshot_age_seconds`, and cached agent `snapshot` (environment provenance, integration statuses for Pi bridge/Workmux native, agent records with reported/effective states, timestamps, workspace association, `truncated`, collection timestamp); returns HTTP 200 with `connected: false`, `freshness: unavailable`, and null snapshot fields before any successful refresh, and preserves stale/disconnected/unsupported/unknown states without synthesizing live status
+- `GET /api/openspec` → HTTP 200 with `collector` connectivity, `freshness` (`fresh`/`stale`/`unavailable`), `snapshot_age_seconds`, and cached OpenSpec `snapshot` (environment provenance, collection timestamp, change metadata with task counts/progress/state/artifact availability, project/worktree/branch association, archived deduplication, and `truncated`); always returns HTTP 200 with `connected: false`, `freshness: unavailable`, and null snapshot fields before any successful OpenSpec refresh, retains the last cached snapshot with the latest error when disconnected, preserves stale freshness, and never exposes task descriptions, specification contents, credentials, or private documents. OpenSpec refresh reuses the existing `MOTO_COLLECTOR_SOCKET`, refresh interval, request timeout, and stale threshold settings; an older collector returns `unsupported_method` for `get_openspec`, leaving only OpenSpec unavailable without affecting host, project, or agent endpoints.
 
 ## Project layout
 
@@ -392,6 +407,7 @@ Run `just workspace-verify` inside the container first; it reports actionable er
 - Backend status: driven by the real health endpoint; shows connected, checking, or unavailable.
 - Projects page: reads the real `GET /api/projects` endpoint and shows loading, empty, unavailable, disconnected, stale-age, truncated, and host/container provenance states with linked worktrees nested under projects; no demo badge or placeholder projects.
 - Agents page: reads the real `GET /api/agents` endpoint and shows loading, unavailable/error, active-empty versus disabled/unavailable/unsupported monitoring, disconnected, stale, truncated, provenance, integration status, and agent state/association cards; read-only with no demo content or control actions.
+- OpenSpec page: reads the real `GET /api/openspec` endpoint and shows loading, unavailable/error, empty, disconnected, stale, truncated, and provenance states with progress bars, lifecycle states, task counts, artifact availability, and project/worktree/branch associations; read-only with no demo data, merge claims, or mutation actions.
 - Other placeholder metrics and lists remain visibly marked as **Demo data** until real integrations exist.
 
 ## OpenSpec workflow
@@ -415,8 +431,8 @@ This project deliberately does **not**:
 - install development tools on the host
 - modify global Workmux configuration automatically
 - execute destructive Git commands
-- extend the collector with arbitrary shell execution, external Git/helper command invocation, network access, repository modification, Docker/tmux socket access, Workmux/tmux/Docker monitoring, or Pi transcript/prompt/credential/model-output reads
-- implement extended host collectors beyond basic hostname/OS/uptime, configured-root read-only project discovery, and configured restricted-directory agent lifecycle metadata, authentication, or production deployment
+- extend the collector with arbitrary shell execution, OpenSpec CLI invocation, external Git/helper command invocation, network access, repository or OpenSpec modification, Docker/tmux socket access, Workmux/tmux/Docker monitoring, or Pi transcript/prompt/credential/model-output reads
+- implement extended host collectors beyond basic hostname/OS/uptime, configured-root read-only project discovery, read-only OpenSpec progress metadata, and configured restricted-directory agent lifecycle metadata, authentication, or production deployment
 - introduce Redis or PostgreSQL
 - modify infrastructure outside the repository
 

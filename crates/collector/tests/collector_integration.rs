@@ -12,8 +12,9 @@ use moto_dev_center_collector::{
 };
 use moto_dev_center_core::{
     AgentIntegrationKind, AgentIntegrationStatus, AgentState, AgentWorkspaceMatch,
-    MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, PROTOCOL_VERSION, ProtocolErrorCode, ProtocolMethod,
-    ProtocolRequest, ProtocolResponse, ProtocolResult,
+    MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, OpenSpecChangeState, OpenSpecWorkspaceKind,
+    PROTOCOL_VERSION, ProtocolErrorCode, ProtocolMethod, ProtocolRequest, ProtocolResponse,
+    ProtocolResult,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
@@ -21,7 +22,7 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
-use support::{TempDir, add_worktree, init_repo_at, set_remote};
+use support::{TempDir, add_worktree, init_repo_at, set_remote, write_file};
 
 static NEXT_SOCKET: AtomicU64 = AtomicU64::new(0);
 
@@ -305,6 +306,14 @@ fn agents_request(request_id: &str) -> ProtocolRequest {
     }
 }
 
+fn openspec_request(request_id: &str) -> ProtocolRequest {
+    ProtocolRequest {
+        protocol_version: PROTOCOL_VERSION,
+        request_id: request_id.to_owned(),
+        method: ProtocolMethod::GetOpenspec,
+    }
+}
+
 fn agent_config(dir: &Path, max_records: usize) -> AgentMonitoringConfig {
     AgentMonitoringConfig::new(
         Some(dir.to_path_buf()),
@@ -366,6 +375,7 @@ async fn projects_request_returns_discovered_repositories_and_preserves_snapshot
             snapshot: None,
             projects: Some(projects),
             agents: None,
+            ..
         } => projects,
         other => panic!("unexpected response: {other:?}"),
     };
@@ -386,7 +396,8 @@ async fn projects_request_returns_discovered_repositories_and_preserves_snapshot
         ProtocolResult::Ok {
             snapshot: Some(_),
             projects: None,
-            agents: None
+            agents: None,
+            ..
         }
     ));
 
@@ -440,6 +451,7 @@ async fn agents_request_returns_snapshot_with_association_and_preserves_legacy_m
             snapshot: None,
             projects: None,
             agents: Some(agents),
+            ..
         } => agents,
         other => panic!("unexpected response: {other:?}"),
     };
@@ -474,7 +486,8 @@ async fn agents_request_returns_snapshot_with_association_and_preserves_legacy_m
         ProtocolResult::Ok {
             snapshot: Some(_),
             projects: None,
-            agents: None
+            agents: None,
+            ..
         }
     ));
     let projects_response = send_request(socket.path(), &projects_request("projects-legacy")).await;
@@ -483,7 +496,169 @@ async fn agents_request_returns_snapshot_with_association_and_preserves_legacy_m
         ProtocolResult::Ok {
             snapshot: None,
             projects: Some(_),
-            agents: None
+            agents: None,
+            ..
+        }
+    ));
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn openspec_request_returns_progress_associations_dedup_and_preserves_legacy_methods() {
+    let repo_root = TempDir::new("socket-openspec-repos");
+    let main = repo_root.child("main");
+    init_repo_at(&main);
+    let linked = repo_root.child("linked");
+    add_worktree(&main, &linked, "feat-tracker");
+
+    let canonical_main = fs::canonicalize(&main)
+        .expect("canonical main")
+        .to_string_lossy()
+        .into_owned();
+    let canonical_linked = fs::canonicalize(&linked)
+        .expect("canonical linked")
+        .to_string_lossy()
+        .into_owned();
+
+    write_file(
+        &main.join("openspec/changes/active-change/tasks.md"),
+        "# Tasks\n- [x] one\n- [ ] two\n- [ ] three\n- [ ] four\n",
+    );
+    write_file(
+        &linked.join("openspec/changes/active-change/tasks.md"),
+        "# Tasks\n- [x] one\n- [x] two\n",
+    );
+    write_file(
+        &main.join("openspec/changes/archive/2026-01-01-old/tasks.md"),
+        "# Tasks\n- [x] old\n- [ ] remaining\n",
+    );
+    write_file(
+        &linked.join("openspec/changes/archive/2026-01-01-old/tasks.md"),
+        "# Tasks\n- [x] old\n- [ ] remaining\n",
+    );
+
+    let socket = TempSocket::new("openspec");
+    let server = start_server(
+        ServerConfig::new(socket.path())
+            .with_project_discovery(ProjectDiscoveryConfig::new(
+                vec![repo_root.path().to_path_buf()],
+                Vec::new(),
+                DiscoveryLimits::default(),
+            ))
+            .with_openspec_collection(
+                moto_dev_center_collector::OpenSpecCollectionConfig::default(),
+            ),
+    );
+
+    let response = send_request(socket.path(), &openspec_request("openspec-1")).await;
+    assert_eq!(response.protocol_version, PROTOCOL_VERSION);
+    assert_eq!(response.request_id.as_deref(), Some("openspec-1"));
+    let snapshot = match response.result {
+        ProtocolResult::Ok {
+            snapshot: None,
+            projects: None,
+            agents: None,
+            openspec: Some(openspec),
+        } => openspec,
+        other => panic!("unexpected response: {other:?}"),
+    };
+    assert_eq!(snapshot.environment, detect_current_environment());
+    assert!(!snapshot.truncated);
+    assert_eq!(snapshot.changes.len(), 3);
+
+    let active_entries: Vec<_> = snapshot
+        .changes
+        .iter()
+        .filter(|change| change.name == "active-change")
+        .collect();
+    assert_eq!(active_entries.len(), 2);
+    let main_active = active_entries
+        .iter()
+        .find(|change| change.workspace.workspace_path == canonical_main)
+        .expect("main active change present");
+    assert_eq!(main_active.state, OpenSpecChangeState::Implementation);
+    assert_eq!(main_active.total_tasks, 4);
+    assert_eq!(main_active.completed_tasks, 1);
+    assert_eq!(main_active.progress_percent, 25);
+    assert_eq!(main_active.workspace.project_name, "main");
+    assert_eq!(
+        main_active.workspace.workspace_kind,
+        OpenSpecWorkspaceKind::MainWorktree
+    );
+
+    let linked_active = active_entries
+        .iter()
+        .find(|change| change.workspace.workspace_path == canonical_linked)
+        .expect("linked active change present");
+    assert_eq!(linked_active.state, OpenSpecChangeState::TasksComplete);
+    assert_eq!(linked_active.workspace.project_path, canonical_main);
+    assert_eq!(
+        linked_active.workspace.workspace_kind,
+        OpenSpecWorkspaceKind::LinkedWorktree
+    );
+    assert_eq!(
+        linked_active.workspace.branch.as_deref(),
+        Some("feat-tracker")
+    );
+
+    let archived_entries: Vec<_> = snapshot
+        .changes
+        .iter()
+        .filter(|change| change.name == "2026-01-01-old")
+        .collect();
+    assert_eq!(archived_entries.len(), 1);
+    assert_eq!(archived_entries[0].state, OpenSpecChangeState::Archived);
+    assert_eq!(archived_entries[0].workspace.workspace_path, canonical_main);
+
+    let host_response = send_request(socket.path(), &snapshot_request("host-legacy")).await;
+    assert!(matches!(
+        host_response.result,
+        ProtocolResult::Ok {
+            snapshot: Some(_),
+            projects: None,
+            agents: None,
+            openspec: None,
+        }
+    ));
+    let projects_response = send_request(socket.path(), &projects_request("projects-legacy")).await;
+    assert!(matches!(
+        projects_response.result,
+        ProtocolResult::Ok {
+            snapshot: None,
+            projects: Some(_),
+            agents: None,
+            openspec: None,
+        }
+    ));
+    let agents_response = send_request(socket.path(), &agents_request("agents-legacy")).await;
+    assert!(matches!(
+        agents_response.result,
+        ProtocolResult::Ok {
+            snapshot: None,
+            projects: None,
+            agents: Some(_),
+            openspec: None,
+        }
+    ));
+
+    let unknown = exchange_raw(
+        socket.path(),
+        br#"{"protocol_version":1,"request_id":"unknown","method":"launch_rocket"}"#,
+    )
+    .await;
+    assert_eq!(error_code(&unknown), ProtocolErrorCode::UnsupportedMethod);
+    let malformed = exchange_raw(socket.path(), b"not json").await;
+    assert_eq!(error_code(&malformed), ProtocolErrorCode::InvalidRequest);
+    let oversized = exchange_raw(socket.path(), &vec![b'a'; MAX_REQUEST_BYTES + 64]).await;
+    assert_eq!(error_code(&oversized), ProtocolErrorCode::RequestTooLarge);
+
+    let still_alive = send_request(socket.path(), &openspec_request("openspec-2")).await;
+    assert!(matches!(
+        still_alive.result,
+        ProtocolResult::Ok {
+            openspec: Some(_),
+            ..
         }
     ));
 

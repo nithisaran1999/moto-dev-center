@@ -1,6 +1,6 @@
 use moto_dev_center_collector::{
-    AgentMonitoringConfig, CollectorServer, Config, ProjectDiscoveryConfig, ServerConfig,
-    init_tracing, server::ServerError,
+    AgentMonitoringConfig, CollectorServer, Config, OpenSpecCollectionConfig,
+    ProjectDiscoveryConfig, ServerConfig, init_tracing, server::ServerError,
 };
 
 async fn shutdown_signal() {
@@ -64,9 +64,15 @@ async fn main() {
         config.agent_max_file_bytes,
         config.agent_timeout,
     );
+    let openspec_collection = OpenSpecCollectionConfig::new(
+        config.openspec_max_changes,
+        config.openspec_max_file_bytes,
+        config.openspec_timeout,
+    );
     let server_config = ServerConfig::new(socket_path)
         .with_project_discovery(discovery_config)
-        .with_agent_monitoring(agent_monitoring);
+        .with_agent_monitoring(agent_monitoring)
+        .with_openspec_collection(openspec_collection);
     let server = match CollectorServer::bind(server_config) {
         Ok(server) => server,
         Err(error) => {

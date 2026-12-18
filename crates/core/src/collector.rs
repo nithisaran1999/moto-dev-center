@@ -176,6 +176,105 @@ pub struct ProjectsStatusResponse {
     pub snapshot: Option<ProjectDiscoverySnapshot>,
 }
 
+/// Lifecycle state of a discovered OpenSpec change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenSpecChangeState {
+    /// Active change with no completed tasks or no tasks artifact.
+    Planning,
+    /// Active change with some, but not all, tasks completed.
+    Implementation,
+    /// Active change with at least one task and all tasks checked.
+    TasksComplete,
+    /// Change located under the archive directory.
+    Archived,
+}
+
+/// Kind of workspace where an OpenSpec change was found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenSpecWorkspaceKind {
+    /// Project main worktree.
+    MainWorktree,
+    /// Linked Git worktree belonging to a project.
+    LinkedWorktree,
+}
+
+/// Availability of known planning artifacts for one OpenSpec change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenSpecArtifactAvailability {
+    /// Whether `proposal.md` exists as a regular file.
+    pub proposal: bool,
+    /// Whether `design.md` exists as a regular file.
+    pub design: bool,
+    /// Whether a bounded spec artifact exists under `specs/`.
+    pub specs: bool,
+    /// Whether `tasks.md` exists as a regular file.
+    pub tasks: bool,
+}
+
+/// Project and worktree metadata associated with an OpenSpec change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenSpecWorkspaceAssociation {
+    /// Owning project directory name.
+    pub project_name: String,
+    /// Canonical absolute path of the owning project main worktree.
+    pub project_path: String,
+    /// Canonical absolute path of the workspace where the change was found.
+    pub workspace_path: String,
+    /// Whether the workspace is the project main worktree or a linked worktree.
+    pub workspace_kind: OpenSpecWorkspaceKind,
+    /// Current branch name when not detached.
+    pub branch: Option<String>,
+    /// Whether HEAD is detached in this workspace.
+    pub detached_head: bool,
+}
+
+/// Bounded metadata and task progress for one OpenSpec change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenSpecChange {
+    /// Change directory name, including any archive date prefix.
+    pub name: String,
+    /// Derived lifecycle state.
+    pub state: OpenSpecChangeState,
+    /// Planning artifact availability flags.
+    pub artifacts: OpenSpecArtifactAvailability,
+    /// Total Markdown checkbox tasks counted in `tasks.md`.
+    pub total_tasks: u32,
+    /// Completed Markdown checkbox tasks counted in `tasks.md`.
+    pub completed_tasks: u32,
+    /// Integer task progress percentage from 0 to 100.
+    pub progress_percent: u8,
+    /// Owning project and workspace association.
+    pub workspace: OpenSpecWorkspaceAssociation,
+}
+
+/// Read-only OpenSpec progress snapshot from the collector.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenSpecSnapshot {
+    /// Collection time as milliseconds since the Unix epoch.
+    pub collected_at_unix_ms: u64,
+    /// Whether collection ran on the host or inside a container.
+    pub environment: CollectionEnvironment,
+    /// Discovered changes sorted deterministically.
+    pub changes: Vec<OpenSpecChange>,
+    /// Whether collection or response trimming truncated results.
+    pub truncated: bool,
+}
+
+/// Response body for `GET /api/openspec`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenSpecStatusResponse {
+    /// Collector connectivity state.
+    pub collector: CollectorConnectivity,
+    /// Freshness of the cached OpenSpec snapshot.
+    pub freshness: SnapshotFreshness,
+    /// Age of the cached OpenSpec snapshot in whole seconds.
+    pub snapshot_age_seconds: Option<u64>,
+    /// Cached OpenSpec snapshot, when available.
+    pub snapshot: Option<OpenSpecSnapshot>,
+}
+
 /// Agent monitoring integration kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -319,6 +418,8 @@ pub enum ProtocolMethod {
     GetProjects,
     /// Collect and return a fresh agent monitoring snapshot.
     GetAgents,
+    /// Collect and return a fresh OpenSpec progress snapshot.
+    GetOpenspec,
 }
 
 /// Request sent from the API to the collector.
@@ -354,7 +455,7 @@ pub enum ProtocolErrorCode {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum ProtocolResult {
-    /// Successful response carrying a host, project, or agent snapshot.
+    /// Successful response carrying a host, project, agent, or OpenSpec snapshot.
     Ok {
         /// Collected host snapshot, when requested.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -365,6 +466,9 @@ pub enum ProtocolResult {
         /// Collected agent monitoring snapshot, when requested.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         agents: Option<AgentMonitoringSnapshot>,
+        /// Collected OpenSpec progress snapshot, when requested.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        openspec: Option<Box<OpenSpecSnapshot>>,
     },
     /// Structured protocol error response.
     Error {
@@ -397,6 +501,7 @@ impl ProtocolResponse {
                 snapshot: Some(snapshot),
                 projects: None,
                 agents: None,
+                openspec: None,
             },
         }
     }
@@ -411,6 +516,7 @@ impl ProtocolResponse {
                 snapshot: None,
                 projects: Some(projects),
                 agents: None,
+                openspec: None,
             },
         }
     }
@@ -425,6 +531,22 @@ impl ProtocolResponse {
                 snapshot: None,
                 projects: None,
                 agents: Some(agents),
+                openspec: None,
+            },
+        }
+    }
+
+    /// Build a successful OpenSpec progress snapshot response.
+    #[must_use]
+    pub fn ok_openspec(request_id: impl Into<String>, openspec: OpenSpecSnapshot) -> Self {
+        Self {
+            protocol_version: PROTOCOL_VERSION,
+            request_id: Some(request_id.into()),
+            result: ProtocolResult::Ok {
+                snapshot: None,
+                projects: None,
+                agents: None,
+                openspec: Some(Box::new(openspec)),
             },
         }
     }
@@ -727,7 +849,8 @@ mod tests {
             ProtocolResult::Ok {
                 snapshot: Some(_),
                 projects: None,
-                agents: None
+                agents: None,
+                openspec: None
             }
         ));
     }
@@ -921,8 +1044,197 @@ mod tests {
             ProtocolResult::Ok {
                 snapshot: Some(_),
                 projects: None,
-                agents: None
+                agents: None,
+                openspec: None
             }
         ));
+    }
+
+    fn sample_openspec() -> OpenSpecSnapshot {
+        OpenSpecSnapshot {
+            collected_at_unix_ms: 1_700_000_000_000,
+            environment: CollectionEnvironment::Container,
+            changes: vec![OpenSpecChange {
+                name: "add-auth".to_owned(),
+                state: OpenSpecChangeState::Implementation,
+                artifacts: OpenSpecArtifactAvailability {
+                    proposal: true,
+                    design: true,
+                    specs: false,
+                    tasks: true,
+                },
+                total_tasks: 4,
+                completed_tasks: 2,
+                progress_percent: 50,
+                workspace: OpenSpecWorkspaceAssociation {
+                    project_name: "sample".to_owned(),
+                    project_path: "/tmp/sample".to_owned(),
+                    workspace_path: "/tmp/sample-worktree".to_owned(),
+                    workspace_kind: OpenSpecWorkspaceKind::LinkedWorktree,
+                    branch: Some("feat/auth".to_owned()),
+                    detached_head: false,
+                },
+            }],
+            truncated: false,
+        }
+    }
+
+    #[test]
+    fn openspec_models_round_trip_with_expected_json_and_metadata_only_fields() {
+        let snapshot = sample_openspec();
+        let value = serde_json::to_value(&snapshot).expect("openspec snapshot serializes");
+        assert_eq!(value["environment"], "container");
+        assert_eq!(value["changes"][0]["name"], "add-auth");
+        assert_eq!(value["changes"][0]["state"], "implementation");
+        assert_eq!(value["changes"][0]["artifacts"]["proposal"], true);
+        assert_eq!(value["changes"][0]["artifacts"]["specs"], false);
+        assert_eq!(value["changes"][0]["total_tasks"], 4);
+        assert_eq!(value["changes"][0]["completed_tasks"], 2);
+        assert_eq!(value["changes"][0]["progress_percent"], 50);
+        assert_eq!(
+            value["changes"][0]["workspace"]["workspace_kind"],
+            "linked_worktree"
+        );
+        assert_eq!(value["changes"][0]["workspace"]["branch"], "feat/auth");
+        assert_eq!(value["changes"][0]["workspace"]["detached_head"], false);
+        let change_object = value["changes"][0]
+            .as_object()
+            .expect("change serializes as object");
+        let expected_change_fields: std::collections::BTreeSet<&str> = [
+            "name",
+            "state",
+            "artifacts",
+            "total_tasks",
+            "completed_tasks",
+            "progress_percent",
+            "workspace",
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            change_object
+                .keys()
+                .map(String::as_str)
+                .collect::<std::collections::BTreeSet<_>>(),
+            expected_change_fields
+        );
+        let encoded = serde_json::to_string(&snapshot).expect("openspec snapshot encodes");
+        assert!(!encoded.contains("description"));
+        assert!(!encoded.contains("spec_content"));
+        let decoded: OpenSpecSnapshot =
+            serde_json::from_value(value).expect("openspec snapshot deserializes");
+        assert_eq!(decoded, snapshot);
+
+        for (state, expected) in [
+            (OpenSpecChangeState::Planning, "planning"),
+            (OpenSpecChangeState::Implementation, "implementation"),
+            (OpenSpecChangeState::TasksComplete, "tasks_complete"),
+            (OpenSpecChangeState::Archived, "archived"),
+        ] {
+            assert_eq!(
+                serde_json::to_value(state).expect("state serializes"),
+                expected
+            );
+        }
+        for (kind, expected) in [
+            (OpenSpecWorkspaceKind::MainWorktree, "main_worktree"),
+            (OpenSpecWorkspaceKind::LinkedWorktree, "linked_worktree"),
+        ] {
+            assert_eq!(
+                serde_json::to_value(kind).expect("workspace kind serializes"),
+                expected
+            );
+        }
+
+        let status = OpenSpecStatusResponse {
+            collector: CollectorConnectivity {
+                connected: false,
+                last_attempt_unix_ms: Some(1_700_000_000_500),
+                last_success_unix_ms: Some(1_700_000_000_000),
+                last_error: Some("unsupported method".to_owned()),
+            },
+            freshness: SnapshotFreshness::Stale,
+            snapshot_age_seconds: Some(31),
+            snapshot: Some(snapshot),
+        };
+        let value = serde_json::to_value(&status).expect("openspec status serializes");
+        assert_eq!(value["freshness"], "stale");
+        assert_eq!(value["snapshot"]["changes"][0]["name"], "add-auth");
+        let decoded: OpenSpecStatusResponse =
+            serde_json::from_value(value).expect("openspec status deserializes");
+        assert_eq!(decoded, status);
+
+        let empty = OpenSpecStatusResponse {
+            collector: CollectorConnectivity {
+                connected: false,
+                last_attempt_unix_ms: None,
+                last_success_unix_ms: None,
+                last_error: None,
+            },
+            freshness: SnapshotFreshness::Unavailable,
+            snapshot_age_seconds: None,
+            snapshot: None,
+        };
+        let value = serde_json::to_value(&empty).expect("empty openspec status serializes");
+        assert!(value["snapshot"].is_null());
+        assert!(value["snapshot_age_seconds"].is_null());
+    }
+
+    #[test]
+    fn protocol_openspec_request_and_response_round_trip_preserving_other_methods() {
+        let request = ProtocolRequest {
+            protocol_version: PROTOCOL_VERSION,
+            request_id: "req-openspec".to_owned(),
+            method: ProtocolMethod::GetOpenspec,
+        };
+        let value = serde_json::to_value(&request).expect("request serializes");
+        assert_eq!(value["method"], "get_openspec");
+        let decoded: ProtocolRequest = serde_json::from_value(value).expect("request deserializes");
+        assert_eq!(decoded, request);
+
+        let response = ProtocolResponse::ok_openspec("req-openspec", sample_openspec());
+        let value = serde_json::to_value(&response).expect("response serializes");
+        assert!(value["result"].get("snapshot").is_none());
+        assert!(value["result"].get("projects").is_none());
+        assert!(value["result"].get("agents").is_none());
+        assert_eq!(
+            value["result"]["openspec"]["changes"][0]["name"],
+            "add-auth"
+        );
+        let decoded: ProtocolResponse =
+            serde_json::from_value(value).expect("response deserializes");
+        assert_eq!(decoded, response);
+
+        let legacy = serde_json::json!({
+            "protocol_version": 1,
+            "request_id": "legacy",
+            "result": {
+                "status": "ok",
+                "agents": sample_agents()
+            }
+        });
+        let decoded: ProtocolResponse =
+            serde_json::from_value(legacy).expect("legacy agent response decodes");
+        assert!(matches!(
+            decoded.result,
+            ProtocolResult::Ok {
+                snapshot: None,
+                projects: None,
+                agents: Some(_),
+                openspec: None
+            }
+        ));
+
+        for (method, expected) in [
+            (ProtocolMethod::GetSnapshot, "get_snapshot"),
+            (ProtocolMethod::GetProjects, "get_projects"),
+            (ProtocolMethod::GetAgents, "get_agents"),
+            (ProtocolMethod::GetOpenspec, "get_openspec"),
+        ] {
+            assert_eq!(
+                serde_json::to_value(method).expect("method serializes"),
+                expected
+            );
+        }
     }
 }

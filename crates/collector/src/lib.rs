@@ -16,6 +16,7 @@ pub mod config;
 pub mod discovery;
 pub mod host;
 pub mod logging;
+pub mod openspec;
 pub mod protocol;
 pub mod server;
 
@@ -29,6 +30,9 @@ pub use host::{
     parse_os_release, parse_uptime,
 };
 pub use logging::init_tracing;
+pub use openspec::{
+    OpenSpecCollectionConfig, OpenSpecCollectionError, collect_openspec, collect_openspec_at,
+};
 pub use server::{CollectorServer, ServerConfig, ServerError};
 
 /// Indicates that the read-only basic host collector is implemented.
