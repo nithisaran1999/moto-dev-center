@@ -12,44 +12,81 @@ This repository is Moto Dev Center, a private self-hosted Developer Control Plan
 - `openspec/` — OpenSpec configuration, main specs, and in-flight changes
 - `.agents/skills/` — project-level OpenSpec skills (tracked in Git)
 - `.pi/prompts/` — project-level Pi prompt templates (tracked in Git)
+- `.devcontainer/` — persistent project DevContainer configuration
+- `.workmux.yaml` — project-level Workmux worktree and agent launch configuration
+- `scripts/` — workspace verification, worktree validation, Pi profile/launch, host launcher, and smoke-test helpers
 - `justfile` — canonical development workflow commands
+
+## Host and container responsibilities
+
+- **Host (Arch Linux)**: Workmux, tmux, Git worktree orchestration, Docker/DevContainer orchestration, SSH agent, host `/srv/pi` shared Pi configuration, and the sibling worktree root (`../moto-dev-center-worktrees`).
+- **Container (`dev-moto-dev-center`)**: Rust with rustfmt/clippy, Bun/Node, Just, Git CLI, OpenSpec, Pi, SQLite, and the project workspace. The container is persistent and reused by all linked worktrees.
+- The main repository and sibling worktree root must be mounted at identical absolute host/container paths. Do not introduce per-worktree containers or Docker-in-Docker.
+- `/srv/pi` is mounted read-only. Never write to, replace, or copy back into shared Pi configuration or credentials. A container-local writable Pi profile is derived from it without overwriting the source.
+- Pi sessions are stored outside `/srv/pi` and the repository, partitioned by canonical absolute workspace path. Do not share session directories between workspaces or commit session data.
+- Project `.agents/skills/` and `.pi/prompts/` must remain discoverable in every worktree; do not hide them with shared Pi configuration.
+- Host configuration is an **explicit prerequisite** and is unverified by repository automation. Never install development tools on the host, and never modify global Workmux configuration automatically.
 
 ## Boundaries and safety rules
 
 - Keep the architecture a modular monolith; do not introduce microservices or a message broker.
 - Do not add Redis or PostgreSQL. SQLx + SQLite is the intended future persistence stack, not yet initialized.
 - Do not implement real host collectors, Docker socket access, or arbitrary shell execution.
+- Do not mount the Docker socket or host tmux socket into the DevContainer. Do not require Docker access inside the container.
 - Do not add authentication or production deployment automation in the bootstrap.
-- Do not modify infrastructure outside this repository.
-- Do not commit secrets, credentials, `.env` files, keys, or agent session/runtime data.
+- Do not modify infrastructure outside this repository. Repository automation must not create host paths, edit global Workmux configuration, or install host packages; those are documented manual host prerequisites.
+- Do not commit secrets, credentials, tokens, private configuration, `.env` files, keys, shared Pi configuration, Pi sessions, worktree runtime data, or agent session/runtime data.
+- Do not execute destructive Git commands (`git reset --hard`, `git clean -fdx`, forced worktree removal, or automatic branch deletion).
 - Do not perform `git commit`, `git push`, merge, archive OpenSpec changes, or deploy automatically. Only do so when explicitly requested.
+- Treat host prerequisites, installed Workmux schema compatibility, and agent status tracking as unverified until checked on the host. Do not claim live Workmux agent status; see README for the compatibility finding.
 
 ## Development workflow
 
 Use the Just recipes rather than ad-hoc commands:
 
 ```bash
-just doctor   # verify toolchain
-just setup    # prepare local dependencies
-just dev      # run API + web together
-just dev-api  # API only
-just dev-web  # web only
-just fmt      # format Rust and frontend
-just lint     # clippy, Prettier, ESLint, svelte-check
-just test     # Rust tests + frontend checks
-just check    # non-mutating full quality gate
-just build    # release Rust build + static SPA build
-just clean    # remove generated build artifacts
+just doctor          # verify toolchain
+just workspace-verify # validate container paths, mounts, permissions, Git, SSH, skills
+just worktree-check  # validate main or linked-worktree Git metadata without mutating
+just setup           # prepare local dependencies
+just setup-frozen    # install from lockfiles safely in a new worktree
+just dev             # run API + web together
+just dev-api         # API only
+just dev-web         # web only
+just smoke-dev       # start dev stack, verify API health and frontend, stop children
+just fmt             # format Rust and frontend
+just lint            # clippy, Prettier, ESLint, svelte-check
+just test            # Rust tests + frontend checks
+just check           # non-mutating full quality gate
+just build           # release Rust build + static SPA build
+just clean           # remove generated build artifacts
+just openspec-list   # list active changes and specs
+just openspec-validate [change] # strict OpenSpec validation
 ```
 
-Before reporting work complete, run `just check` and `just build`. For changes touching the running stack, smoke-test `just dev` and verify `GET /api/health` returns HTTP 200.
+Before reporting work complete, run `just check` and `just build`. For changes touching the running stack, smoke-test `just smoke-dev` (or `just dev` and verify `GET /api/health` returns HTTP 200) and ensure no processes or listeners remain. For workspace/mount changes, run `just workspace-verify` and `just worktree-check` inside a correctly configured container.
+
+## Worktree and agent workflow
+
+- Create workspaces on the host with Workmux; `.workmux.yaml` defaults the base branch to `main` and creates worktrees under `../moto-dev-center-worktrees`.
+- The Workmux pane launches Pi in `dev-moto-dev-center` at the exact worktree working directory through `scripts/container-pi` and `scripts/pi-workspace.sh`.
+- In a new worktree, initialize dependencies with `just setup-frozen` inside the container. Do not modify lockfiles or install host packages.
+- Assign tasks to Pi via a Workmux prompt (`workmux add <branch> -p "..."`) or interactively after Pi starts. Verify the working directory is the linked worktree, not the main repository.
+- Review and test changes in the workspace with `just worktree-check`, `just check`, `just build`, and `just smoke-dev`.
+- Push branches and open pull requests only manually after explicit approval, using the forwarded SSH agent and GitHub web UI or an already-installed host `gh`. Never install host tools automatically. Never commit, push, merge, archive, or deploy automatically.
+- Concurrent workspaces share the container network. Do not run two `just dev` stacks on the same default ports; stop one stack or use the documented `MOTO_DEV_CENTER_PORT`, `MOTO_API_PROXY_TARGET`, and `MOTO_DEV_CENTER_WEB_PORT` overrides.
+- Safe cleanup requires a clean worktree and explicit manual action. Prefer `workmux remove --keep-branch <name>` or `git worktree remove <path>` without `--force`; delete branches only manually after review/merge. Never use destructive Git commands or automatic worktree/branch removal.
+
+## Recovery
+
+If `just workspace-verify` fails, follow the recovery procedures in `README.md` and `docs/architecture.md`: inspect and correct host paths, ownership, mounts, `/srv/pi` readability/read-only status, and SSH agent availability; restart or recreate `dev-moto-dev-center` on the host when mounts are stale; never mount the Docker or tmux socket as a workaround.
 
 ## OpenSpec process
 
 - Planning artifacts live under `openspec/changes/<change-name>/`.
 - Proposal, specs, design, and tasks are created before implementation.
 - Follow the project skills in `.agents/skills/` for OpenSpec workflows (`openspec-propose`, `openspec-apply-change`, `openspec-explore`, `openspec-archive-change`, `openspec-sync-specs`, `openspec-update-change`).
-- Use `openspec validate <change-name> --strict` to validate changes.
+- Use `just openspec-validate <change-name>` or `openspec validate <change-name> --strict` to validate changes.
 - Update task checkboxes in `tasks.md` as tasks complete, but do not archive a change without explicit approval.
 
 ## Code and UI conventions

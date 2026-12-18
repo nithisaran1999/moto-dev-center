@@ -1,0 +1,8 @@
+main_branch: main
+base_branch: main
+worktree_dir: "../moto-dev-center-worktrees"
+agent: ./scripts/container-pi
+panes:
+  - name: agent
+    command: <agent>
+    focus: true

@@ -42,5 +42,8 @@ config/local.toml
 .pi/sessions/
 .pi/settings.json
 
+# Workmux runtime prompt files (normally excluded via .git/info/exclude)
+.workmux/
+
 # Temporary files
 tmp/

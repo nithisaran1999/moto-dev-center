@@ -2,11 +2,14 @@
 
 ## Overview
 
-Moto Dev Center is a private, self-hosted Developer Control Plane delivered as a modular monolith. The current bootstrap establishes the workspace, process lifecycle, HTTP contract, static dashboard shell, and developer workflow. Future capabilities—projects, Git worktrees, Workmux, tmux, Pi agents, OpenSpec changes, Docker containers, and server resources—extend the existing crate and route boundaries rather than introducing separate services.
+Moto Dev Center is a private, self-hosted Developer Control Plane delivered as a modular monolith. The current bootstrap establishes the workspace, process lifecycle, HTTP contract, static dashboard shell, developer workflow, and host/container development tooling integration. Future capabilities—projects, Git worktrees, Workmux, tmux, Pi agents, OpenSpec changes, Docker containers, and server resources—extend the existing crate and route boundaries rather than introducing separate services.
 
 ## Repository layout
 
 ```text
+.devcontainer/           # Persistent project DevContainer configuration
+.workmux.yaml            # Project-level Workmux worktree/agent configuration
+scripts/                 # Workspace verification, worktree validation, Pi launch/profile, smoke helpers
 Cargo.toml               # Virtual Cargo workspace
 crates/
   core/                  # Shared contracts and metadata
@@ -31,6 +34,58 @@ openspec/                # Specs, changes, project config
 
 SvelteKit 3 uses `#lib` as the source alias and defines public environment variables in `web/src/env.ts` via `defineEnvVars`. `PUBLIC_API_BASE_URL` is consumed through `$app/env/public` and inlined into the static build when set before building; when empty, requests are same-origin (`/api/health`).
 
+## Development tooling topology
+
+Development runs across an Arch Linux host and one persistent DevContainer named `dev-moto-dev-center`. The container uses `shutdownAction: none` so it remains available across workspace sessions; linked worktrees reuse this container instead of creating per-workspace containers.
+
+### Host versus container responsibilities
+
+- **Host**: Workmux, tmux, Git worktree orchestration, Docker/DevContainer orchestration, SSH agent ownership, the shared `/srv/pi` configuration source, and the sibling worktree root. Host configuration is an explicit, unverified prerequisite; repository automation never installs host packages or modifies global Workmux configuration.
+- **Container**: Rust/rustfmt/clippy, Bun/Node, Just, Git CLI, OpenSpec, Pi, SQLite, and the project workspace. The container does not include Workmux, tmux, or Docker and does not mount the Docker socket or host tmux socket.
+
+### Mount and path model
+
+- The main repository uses a same-path bind mount: `${localWorkspaceFolder}` on the host maps to `${localWorkspaceFolder}` in the container.
+- A dedicated sibling worktree root, `../moto-dev-center-worktrees` relative to the repository (for example `/home/moto/projects/moto-dev-center-worktrees`), is mounted at the same absolute host/container path. Only this dedicated root is mounted, not the whole parent projects directory.
+- `/srv/pi` is mounted read-only at `/srv/pi` from the host shared Pi configuration source.
+- The host SSH agent socket is forwarded to a fixed container path and `SSH_AUTH_SOCK` is set in the container environment so both VS Code and host `docker exec` panes inherit forwarding. No private SSH keys or `~/.ssh` are mounted.
+- Host paths and ownership must exist before container creation; missing bind sources or permission errors fail clearly rather than being auto-repaired.
+
+Git worktrees store absolute repository metadata paths in their `.git` files and `gitdir` pointers. Because the main repository and sibling root keep identical absolute paths in host and container, and the container user maps to the host UID via the existing DevContainer settings, Git resolves common metadata without rewriting pointers. `just worktree-check` validates `git rev-parse --git-dir`, `git rev-parse --git-common-dir`, HEAD, status, and `git worktree list --porcelain` without mutating refs or worktrees.
+
+### Workmux and Pi launch flow
+
+1. On the host, Workmux reads the tracked `.workmux.yaml` (`main_branch: main`, `base_branch: main`, `worktree_dir: "../moto-dev-center-worktrees"`), creates a linked worktree, and opens a tmux window with the project pane command.
+2. The pane resolves the configured agent `./scripts/container-pi`. That host-side wrapper verifies the Docker CLI, verifies `dev-moto-dev-center` is running, verifies the exact worktree path is visible inside the container, and fails with an actionable error if a prerequisite is missing. It never starts a fallback container.
+3. The wrapper runs `docker exec -it -e TERM=... -w <worktree path> dev-moto-dev-center ./scripts/pi-workspace.sh`, preserving the same absolute worktree path as the working directory.
+4. `scripts/pi-workspace.sh` initializes the container-local writable Pi profile from read-only `/srv/pi`, derives a deterministic workspace key from the canonical absolute working directory, sets `PI_CODING_AGENT_DIR` and `PI_CODING_AGENT_SESSION_DIR`, and executes `pi` with the provided arguments. Project `.agents/skills/` and `.pi/prompts/` in the worktree remain discoverable because the launcher does not disable project skill discovery and shared configuration is not copied over project `.pi` assets.
+5. Multiple Workmux workspaces are multiple tmux windows running concurrent processes in the same container at different same-path worktrees. Each has its own checkout and session directory; the main shared constraint is the container network namespace.
+
+### Shared Pi configuration and sessions
+
+`/srv/pi` is treated as host-owned shared configuration and mounted read-only. `scripts/pi-profile-init.sh` copies missing entries into a container-local writable profile (default `$HOME/.pi/container-agent`) with `cp -a --no-clobber`, preserving private modes and never writing to `/srv/pi`. It refuses paths resolving inside `/srv/pi` or the tracked repository. Existing local profile files are preserved; recreating the container refreshes from the shared source. Pi sessions live under `$HOME/.pi/workspaces/<workspace-hash>/sessions`, outside `/srv/pi` and the repository.
+
+### Agent status tracking compatibility
+
+Investigation against Workmux's documented/current source (0.1.288) and installed Pi (1.10.0) found that Workmux Pi status tracking requires a Pi extension in the agent directory that calls `workmux register-agent` and `workmux set-window-status` from inside the Pi process. In this architecture Pi runs inside `dev-moto-dev-center`, where Workmux is not installed, and the host tmux socket is intentionally not exposed. Pi program-status/OSC 7501 reporting is also not forwarded by tmux by default. Live Workmux agent status tracking is therefore **unsupported** in this containerized architecture. The actual installed host Workmux version is an explicit prerequisite to verify; documentation and automation must not present unverified status as live.
+
+### Concurrent development-server ports
+
+All workspaces share the container network namespace, so the default API port (`3000`) and frontend port (`5173`) collide if two workspaces run development servers simultaneously. Run one stack at a time or override `MOTO_DEV_CENTER_PORT`, `MOTO_API_PROXY_TARGET`, and `MOTO_DEV_CENTER_WEB_PORT` manually. `just smoke-dev` checks configured port availability and fails clearly rather than stealing a port. Custom ports may need corresponding host port forwarding.
+
+### Validation and recovery
+
+`just workspace-verify` performs non-mutating checks for workspace path parity evidence inside the container, main/sibling paths, read/write permissions, Git metadata, `/srv/pi` readability and read-only status, project skills/prompts, forwarded SSH agent accessibility, and absence of forbidden Docker sockets. `just worktree-check` validates main or linked-worktree metadata without changing refs. Failures exit non-zero with diagnostics and never repair files or mounts.
+
+Recovery is host-side:
+
+- **Missing or stale sibling root**: create/check `../moto-dev-center-worktrees` on the host, ensure host-user ownership and the same-path DevContainer mount, then recreate `dev-moto-dev-center` if the mount is stale.
+- **Missing, unreadable, or writable `/srv/pi`**: correct the host path and read-only mount; never write into shared configuration or credentials; recreate the container if needed.
+- **Ownership or permission errors**: correct host ownership as the host user and restart/recreate the container; do not chown as root inside the container.
+- **Unavailable SSH forwarding**: ensure the host SSH agent is running and `SSH_AUTH_SOCK` is set before container creation, then restart/recreate the container; never mount `~/.ssh` or private keys.
+- **Wrong container or stale environment**: confirm `dev-moto-dev-center` and recreate it from the host after configuration changes, preserving repository files.
+- Never mount the Docker socket or host tmux socket as a workaround.
+
 ## Backend request lifecycle
 
 1. `main` initializes structured tracing (`tracing-subscriber` + `EnvFilter`, default `moto_dev_center_api=info,tower_http=info`).
@@ -46,7 +101,7 @@ SvelteKit 3 uses `#lib` as the source alias and defines public environment varia
 
 ## Frontend/backend boundary
 
-During development, Vite runs on port `5173` and proxies `/api` to `http://127.0.0.1:3000` (overridable with `MOTO_API_PROXY_TARGET`). The browser makes same-origin requests, so no CORS configuration is needed in the bootstrap.
+During development, Vite runs on port `5173` by default and proxies `/api` to `http://127.0.0.1:3000` (overridable with `MOTO_API_PROXY_TARGET`). The browser makes same-origin requests, so no CORS configuration is needed in the bootstrap.
 
 The dashboard layout owns the persistent desktop sidebar, mobile sheet navigation, header with backend connection badge, and theme switcher. The health client in `web/src/lib/health.svelte.ts` polls `/api/health` with a request timeout, exposing `checking`, `connected`, and `unavailable`; only HTTP 200 with `status: "ok"` produces `connected`.
 
@@ -73,3 +128,4 @@ Static SPA hosting expectations:
 - Redis or PostgreSQL
 - Persistence, database schema, or migrations
 - Automatic git commits, pushes, merges, archives, or deployments
+- Installing host development tools or modifying global Workmux configuration automatically

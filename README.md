@@ -2,7 +2,7 @@
 
 Private, self-hosted Developer Control Plane for managing projects, Git worktrees, Workmux, tmux, Pi agents, OpenSpec changes, Docker containers, and server resources.
 
-This repository is currently at the **bootstrap foundation** stage: it provides a Rust/Axum API, a SvelteKit static SPA dashboard shell, and a repeatable Just-based development workflow. Real host collectors and control-plane integrations are intentionally not implemented yet.
+This repository is at the **bootstrap foundation** stage with host/container development tooling integrated: it provides a Rust/Axum API, a SvelteKit static SPA dashboard shell, a repeatable Just-based development workflow, and a persistent DevContainer wired for host-side Workmux and Git worktrees. Real host collectors and control-plane integrations are intentionally not implemented yet.
 
 ## Tech stack
 
@@ -11,24 +11,62 @@ This repository is currently at the **bootstrap foundation** stage: it provides 
 - SQLx + SQLite is the designated future persistence stack (not wired up in bootstrap)
 - SvelteKit + Svelte 5 + TypeScript, Bun
 - Tailwind CSS + shadcn-svelte + Lucide icons
-- Just, OpenSpec, GitHub
+- Just, OpenSpec, Workmux, tmux, Git, Pi Agent, GitHub
 
-## Prerequisites
+## Host and container responsibilities
 
-The existing DevContainer provides the required toolchain: Rust (with rustfmt and clippy), Bun, Node/npm, Just, Git, pi, OpenSpec, and SQLite. On a host machine, install those tools or open the repository in its DevContainer.
+The project runs inside one persistent DevContainer named `dev-moto-dev-center` on an Arch Linux host. Workmux, tmux, Git worktree orchestration, Docker/DevContainer orchestration, the SSH agent, and the shared Pi configuration source live on the **host**. Rust, Bun, Node, Just, OpenSpec, Pi, and SQLite live in the **container**.
 
-Check your environment with:
+- **Host responsibilities**: create and manage Git worktrees with Workmux, open tmux windows/panes, launch the project container through Docker/DevContainer orchestration, forward the SSH agent, and provide `/srv/pi` and the sibling worktree root.
+- **Container responsibilities**: run the Rust and frontend toolchains, `just`, `openspec`, and `pi`; access the main repository and linked worktrees at identical absolute paths; read shared Pi configuration read-only; keep Pi sessions workspace-local.
+- **Persistent workspace**: the main repository is mounted at its absolute host path and resolves to the same path inside the container. A dedicated sibling root named `moto-dev-center-worktrees` next to the repository is mounted at the same absolute path so linked worktrees are visible inside the same container.
+- **Pi integration**: `/srv/pi` is mounted read-only. A container-local writable Pi profile is initialized from it without modifying the shared source, and each canonical workspace path gets its own session directory under `$HOME/.pi/workspaces/`.
+- **Isolation**: the container does not mount the Docker socket or the host tmux socket and does not require Docker access inside the container.
+
+### Host prerequisites (explicit and unverified)
+
+Repository automation does **not** install development tools on the host and does **not** modify global Workmux configuration. Treat the host configuration as an explicit prerequisite and verify it before using Workmux or Pi; the repository cannot verify host state from inside the container.
+
+Required host state on Arch Linux:
+
+- Workmux, tmux, Git, Docker/DevContainer orchestration, and a running SSH agent are already installed and working.
+- The repository is checked out at a stable absolute path (for this host, `/home/moto/projects/moto-dev-center`).
+- The sibling worktree root exists next to the repository (for this host, `/home/moto/projects/moto-dev-center-worktrees`) and is owned/accessible by the host user.
+- `/srv/pi` exists on the host with readable shared Pi configuration and credentials; it must be mounted read-only into the container.
+- The persistent container is named `dev-moto-dev-center`.
+- The installed host Workmux version supports the project-level schema used by `.workmux.yaml` (`main_branch`, `base_branch`, `worktree_dir`, `agent`, `panes`). This repository was written against Workmux's documented project schema; verify the installed host version before relying on it.
+
+Useful read-only host checks:
+
+```bash
+command -v workmux tmux git docker
+workmux --version
+tmux -V
+test -r /srv/pi && echo "/srv/pi readable"
+test -d ../moto-dev-center-worktrees && echo "sibling worktree root present"
+test -S "${SSH_AUTH_SOCK:-}" && echo "SSH agent socket present"
+docker inspect -f '{{.State.Running}}' dev-moto-dev-center
+```
+
+If any prerequisite is missing or unverified, stop and correct it on the host before using the workflow. Do not install host tools or edit global Workmux configuration from repository automation.
+
+## Prerequisites and environment check
+
+Inside the DevContainer, the required toolchain is Rust (with rustfmt and clippy), Bun, Node/npm, Just, Git, pi, OpenSpec, and SQLite. Check it with:
 
 ```bash
 just doctor
 ```
 
+`just workspace-verify` additionally checks workspace paths, permissions, `/srv/pi`, Git metadata, project skills, and SSH forwarding. It fails clearly when host mounts are missing or incorrect and does not attempt automatic repair.
+
 ## Quick start
 
 ```bash
-just setup   # fetch Cargo dependencies and install frontend dependencies
-just doctor  # verify required tools
-just dev     # start API and web together
+just setup       # fetch Cargo dependencies and install frontend dependencies
+just setup-frozen # install from lockfiles without rewriting them (recommended for new worktrees)
+just doctor      # verify required tools
+just dev         # start API and web together
 ```
 
 Local URLs while `just dev` is running:
@@ -44,16 +82,134 @@ The web dev server proxies `/api` to `http://127.0.0.1:3000`, so the browser can
 | Command | Purpose |
 | --- | --- |
 | `just setup` | Fetch Cargo dependencies and install frontend dependencies with Bun |
+| `just setup-frozen` | Install dependencies from lockfiles with `cargo fetch --locked` and `bun install --frozen-lockfile`; safe for new worktrees |
 | `just doctor` | Report workspace/branch and verify required tool versions |
+| `just workspace-verify` | Non-mutating check of container paths, sibling root, `/srv/pi`, permissions, Git metadata, project skills, SSH forwarding, and forbidden Docker sockets |
+| `just worktree-check` | Non-destructive validation of main or linked-worktree Git metadata and worktree listing |
+| `just openspec-list` | List active OpenSpec changes and available specs |
+| `just openspec-validate [change]` | Strictly validate a named change, or all active changes when omitted |
 | `just dev` | Run the API and web dev server together, stopping both on Ctrl-C |
 | `just dev-api` | Run only the Rust API (`crates/api`) |
 | `just dev-web` | Run only the SvelteKit web server (`web/`) |
+| `just smoke-dev` | Start the development stack, verify API health and frontend reachability, and stop all started processes |
 | `just fmt` | Format Rust and frontend code |
 | `just lint` | Run clippy, Prettier check, ESLint, and svelte-check |
 | `just test` | Run backend tests and frontend checks |
 | `just check` | Non-mutating quality gate: format check, lint, and tests |
 | `just build` | Build the Rust release binary and static frontend SPA |
 | `just clean` | Remove generated Rust and frontend build artifacts |
+
+## Workmux workspace workflow
+
+The tracked `.workmux.yaml` uses `main` as the default base branch, creates worktrees under the sibling `moto-dev-center-worktrees` root, and launches Pi inside `dev-moto-dev-center` at the exact worktree path through `scripts/container-pi` and `scripts/pi-workspace.sh`.
+
+1. **Create a workspace (on the host):**
+
+   ```bash
+   workmux add feature/my-task
+   ```
+
+   Workmux creates a linked worktree under the sibling root and opens its tmux window. To start from `main`, omit a base override. While validating an unmerged change, use a one-off override instead of changing the default: `workmux add wm-smoke --base <branch>`.
+
+2. **Initialize dependencies inside the workspace:**
+
+   ```bash
+   just setup-frozen
+   ```
+
+   This runs inside the linked worktree and container, uses the lockfiles without rewriting them, and does not install host packages.
+
+3. **Assign a task to Pi Agent:**
+
+   ```bash
+   workmux add feature/my-task -p "Implement the requested change and run the checks"
+   ```
+
+   Workmux injects the prompt into the pane's `<agent>` command; the launcher enters `dev-moto-dev-center` with the worktree as Pi's working directory. You can also start Pi and type the task interactively. Pi uses the container-local profile derived from `/srv/pi` and a workspace-specific session directory.
+
+4. **Review and test changes in the workspace:**
+
+   ```bash
+   just worktree-check
+   just check
+   just build
+   just smoke-dev
+   ```
+
+   Inspect the diff and run the relevant checks before asking for commit or push approval.
+
+5. **Push manually and open a GitHub pull request:**
+
+   After review and explicit approval, commit and push from the workspace using the forwarded SSH agent:
+
+   ```bash
+   git status
+   git add <files>
+   git commit -m "<message>"
+   git push -u origin <branch>
+   ```
+
+   Open the pull request through the GitHub web UI, or use a host `gh` installation only if it already exists. Do not install host tools automatically. **Commits, pushes, merges, archives, and deployments are manual actions and are never performed automatically.**
+
+## Concurrent workspaces and port limitations
+
+All workspaces share the single `dev-moto-dev-center` container and its network namespace. The default API port (`3000`) and frontend port (`5173`) therefore collide if two workspaces run development servers at the same time. Run one `just dev` stack at a time, or choose manual overrides, for example:
+
+```bash
+MOTO_DEV_CENTER_PORT=3001 \
+MOTO_API_PROXY_TARGET=http://127.0.0.1:3001 \
+MOTO_DEV_CENTER_WEB_PORT=5174 \
+just dev
+```
+
+`just smoke-dev` checks that its configured ports are available and fails clearly instead of stealing a port from another workspace. Custom ports may also need corresponding host port forwarding for browser access.
+
+## Safe worktree cleanup
+
+Before removing a workspace, stop its Pi/tmux session and verify it is clean:
+
+```bash
+git status --porcelain
+```
+
+Only proceed when the output is empty. Prefer a non-destructive removal that keeps the branch for explicit review:
+
+```bash
+# From the main repository or host, keeping the branch:
+workmux remove --keep-branch <name>
+# Or directly, without --force:
+git worktree remove /path/to/moto-dev-center-worktrees/<name>
+```
+
+Do not use `--force`, `git worktree remove --force`, `git reset --hard`, or `git clean -fdx`. Delete a branch only as an explicit manual decision after merge/review, for example `git branch -d <branch>` when it is fully merged. Repository automation never deletes branches or removes worktrees.
+
+## Agent status tracking compatibility
+
+The host configuration is not verified by this repository, so treat the installed Workmux version as a prerequisite. Investigation against Workmux's documented/current source (0.1.288) and the installed Pi version (1.10.0) found:
+
+- Workmux's Pi status tracking uses a Pi extension that invokes `workmux register-agent` and `workmux set-window-status` from inside the Pi process. Workmux is a host tool; it is not installed in the container, and the host tmux socket is intentionally not exposed to the container.
+- Pi's program-status/OSC 7501 reporting is not forwarded by tmux by default.
+- Therefore live Workmux agent status tracking is **unsupported in this containerized architecture** unless a future design explicitly bridges status without exposing the host tmux socket or installing Workmux in the container. Project automation and documentation do not present unverified status as live.
+
+## Workmux smoke-test procedure (manual host action)
+
+Run this on the host after confirming the host prerequisites and that `dev-moto-dev-center` is running with current mounts. Do not run cleanup automatically.
+
+1. From the main repository on the host, create a temporary workspace. Use the change branch as a one-off base if it is not yet on `main`:
+   ```bash
+   workmux add wm-smoke --base feat/development-tooling
+   ```
+   (After the change is on `main`, omit `--base`.)
+2. Confirm the window runs in `dev-moto-dev-center` and Pi's working directory is the linked worktree path under `../moto-dev-center-worktrees/` (not the main repository). Inside Pi, verify:
+   ```text
+   !pwd
+   !git rev-parse --show-toplevel
+   !just worktree-check
+   !test -d .agents/skills/openspec && echo "project skills available"
+   !printf '%s\n' "$PI_CODING_AGENT_SESSION_DIR"
+   ```
+   Confirm the session path is outside `/srv/pi` and the repository, and differs from the main workspace's session path.
+3. Leave cleanup to explicit manual steps: stop Pi/tmux, confirm a clean worktree, then use the safe cleanup commands above with `--keep-branch` and delete the branch only by explicit decision. The procedure never commits, pushes, merges, removes worktrees, or deletes branches automatically.
 
 ## Configuration
 
@@ -71,6 +227,7 @@ Frontend configuration:
 | --- | --- | --- |
 | `PUBLIC_API_BASE_URL` | empty (same origin) | Optional API base URL, inlined into the static SPA build when set before `just build` |
 | `MOTO_API_PROXY_TARGET` | `http://127.0.0.1:3000` | Dev-server `/api` proxy target |
+| `MOTO_DEV_CENTER_WEB_PORT` | `5173` | Optional frontend dev-server port for `just dev`, `just dev-web`, and `just smoke-dev` |
 
 > When running the API inside a DevContainer and accessing it directly from the host, set `MOTO_DEV_CENTER_HOST=0.0.0.0` if needed. The default web dev workflow only needs port 5173 because `/api` is proxied inside the container.
 
@@ -82,16 +239,30 @@ Frontend configuration:
 ## Project layout
 
 ```text
+.devcontainer/ # Persistent project DevContainer definition
+scripts/       # Workspace verification, worktree validation, Pi launch/profile, smoke test, host launcher
 crates/
-  api/        # Axum router, configuration, logging, graceful shutdown, tests
-  collector/  # Reserved future host-collection boundary (no collectors yet)
-  core/       # Shared domain contracts and service metadata
-web/          # SvelteKit + Svelte 5 + TypeScript static SPA dashboard
-docs/         # Architecture documentation
-openspec/     # OpenSpec project configuration, specs, and changes
-.agents/      # Project-level OpenSpec skills tracked in Git
-.pi/prompts/  # Project-level Pi prompt templates tracked in Git
+  api/         # Axum router, configuration, logging, graceful shutdown, tests
+  collector/   # Reserved future host-collection boundary (no collectors yet)
+  core/        # Shared domain contracts and service metadata
+web/           # SvelteKit + Svelte 5 + TypeScript static SPA dashboard
+docs/          # Architecture documentation
+openspec/      # OpenSpec project configuration, specs, and changes
+.agents/       # Project-level OpenSpec skills tracked in Git
+.pi/prompts/   # Project-level Pi prompt templates tracked in Git
+.workmux.yaml  # Project-level Workmux configuration
 ```
+
+## Recovery from incorrect mounts and permissions
+
+Run `just workspace-verify` inside the container first; it reports actionable errors without repairing anything. Then correct the host state and restart/recreate the container as needed:
+
+- **Missing or stale sibling worktree root**: on the host, create/check `../moto-dev-center-worktrees`, ensure it is owned by the host user, and verify the DevContainer mount uses the same absolute path. Recreate `dev-moto-dev-center` on the host if mounts are stale.
+- **Missing/unreadable or writable `/srv/pi`**: verify the host `/srv/pi` path is readable and mounted read-only at `/srv/pi`; recreate the container if the mount is missing. Never write to shared Pi configuration or credentials.
+- **Ownership or permission errors**: check host directory ownership/UID mapping. Correct ownership on the host as the host user, then restart/recreate the container; do not chown files as root inside the container.
+- **SSH forwarding unavailable**: ensure the host SSH agent is running and `SSH_AUTH_SOCK` is set before container creation, then restart/recreate the container. Do not mount `~/.ssh` or private keys.
+- **Wrong container or stale configuration**: ensure the persistent container is named `dev-moto-dev-center` and recreate it from the host after mount or environment changes, preserving repository files.
+- **Forbidden socket workaround**: never add the Docker socket or host tmux socket to the container to work around failures.
 
 ## Static SPA hosting
 
@@ -111,23 +282,25 @@ Project-level OpenSpec skills live in `.agents/skills/` and Pi prompt templates 
 Typical workflow:
 
 ```bash
-openspec list
-openspec status --change <change-name>
-openspec validate <change-name> --strict
+just openspec-list
+just openspec-validate add-development-tooling
+just openspec-validate
+openspec status --change add-development-tooling
 ```
 
 ## Safety constraints
 
-This bootstrap deliberately does **not**:
+This project deliberately does **not**:
 
-- implement real host collectors
-- access the Docker socket
-- expose arbitrary shell execution
-- implement authentication or production deployment
+- mount the Docker socket or host tmux socket into the container
+- install development tools on the host
+- modify global Workmux configuration automatically
+- execute destructive Git commands
+- implement real host collectors, arbitrary shell execution, authentication, or production deployment
 - introduce Redis or PostgreSQL
 - modify infrastructure outside the repository
 
-Do not commit secrets, credentials, or agent session data. Do not commit, push, merge, archive, or deploy automatically unless explicitly requested.
+Do not commit secrets, credentials, tokens, private configuration, or agent session data. Do not commit, push, merge, archive, or deploy automatically unless explicitly requested.
 
 ## Documentation
 

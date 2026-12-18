@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+CONTAINER_NAME="${MOTO_DEV_CENTER_CONTAINER:-dev-moto-dev-center}"
+WORKTREE_PATH="$(pwd -P)"
+
+if ! command -v docker >/dev/null 2>&1; then
+  echo "ERROR: docker CLI is required on the host to launch Pi in '$CONTAINER_NAME'." >&2
+  echo "       Install Docker/DevContainer orchestration on the host before using Workmux." >&2
+  exit 1
+fi
+
+running="$(docker inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null || true)"
+if [[ "$running" != "true" ]]; then
+  echo "ERROR: persistent container '$CONTAINER_NAME' is not running." >&2
+  echo "       Start/open the project DevContainer on the host, then retry Workmux." >&2
+  echo "       This launcher will not start a replacement container." >&2
+  exit 1
+fi
+
+if ! docker exec "$CONTAINER_NAME" test -d "$WORKTREE_PATH" >/dev/null 2>&1; then
+  echo "ERROR: worktree path '$WORKTREE_PATH' is not visible inside '$CONTAINER_NAME'." >&2
+  echo "       Verify the host sibling worktree root is mounted at the same absolute path and recreate the container if the mount is stale." >&2
+  exit 1
+fi
+
+exec docker exec -it \
+  -e "TERM=${TERM:-xterm-256color}" \
+  -w "$WORKTREE_PATH" \
+  "$CONTAINER_NAME" \
+  ./scripts/pi-workspace.sh "$@"
