@@ -21,6 +21,18 @@ pub const DISCOVERY_MAX_ENTRIES_ENV: &str = "MOTO_PROJECT_DISCOVERY_MAX_ENTRIES"
 pub const DISCOVERY_MAX_PROJECTS_ENV: &str = "MOTO_PROJECT_DISCOVERY_MAX_PROJECTS";
 /// Environment variable overriding the total discovery time budget in milliseconds.
 pub const DISCOVERY_TIMEOUT_MS_ENV: &str = "MOTO_PROJECT_DISCOVERY_TIMEOUT_MS";
+/// Environment variable configuring the restricted agent status bridge directory.
+pub const AGENT_STATUS_DIR_ENV: &str = "MOTO_AGENT_STATUS_DIR";
+/// Environment variable configuring the agent heartbeat stale threshold in seconds.
+pub const AGENT_STALE_AFTER_SECS_ENV: &str = "MOTO_AGENT_STALE_AFTER_SECS";
+/// Environment variable configuring agent record retention in seconds.
+pub const AGENT_RETENTION_SECS_ENV: &str = "MOTO_AGENT_RETENTION_SECS";
+/// Environment variable overriding maximum processed agent records.
+pub const AGENT_MAX_RECORDS_ENV: &str = "MOTO_AGENT_MAX_RECORDS";
+/// Environment variable overriding maximum agent metadata file bytes.
+pub const AGENT_MAX_FILE_BYTES_ENV: &str = "MOTO_AGENT_MAX_FILE_BYTES";
+/// Environment variable overriding the agent collection time budget in milliseconds.
+pub const AGENT_TIMEOUT_MS_ENV: &str = "MOTO_AGENT_TIMEOUT_MS";
 
 /// Default maximum directory traversal depth below each configured root.
 pub const DEFAULT_DISCOVERY_MAX_DEPTH: usize = 4;
@@ -30,6 +42,16 @@ pub const DEFAULT_DISCOVERY_MAX_ENTRIES: usize = 2000;
 pub const DEFAULT_DISCOVERY_MAX_PROJECTS: usize = 100;
 /// Default discovery time budget, kept below the default API request timeout.
 pub const DEFAULT_DISCOVERY_TIMEOUT_MS: u64 = 750;
+/// Default heartbeat age after which active agents become stale.
+pub const DEFAULT_AGENT_STALE_AFTER_SECS: u64 = 30;
+/// Default age after which agent records are omitted.
+pub const DEFAULT_AGENT_RETENTION_SECS: u64 = 3600;
+/// Default maximum number of agent metadata files processed per request.
+pub const DEFAULT_AGENT_MAX_RECORDS: usize = 200;
+/// Default maximum agent metadata file size in bytes.
+pub const DEFAULT_AGENT_MAX_FILE_BYTES: usize = 4096;
+/// Default agent collection time budget in milliseconds.
+pub const DEFAULT_AGENT_TIMEOUT_MS: u64 = 250;
 
 /// Bounded discovery limits.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,6 +88,18 @@ pub struct Config {
     pub gitlab_hosts: Vec<String>,
     /// Bounds applied to project discovery.
     pub discovery_limits: DiscoveryLimits,
+    /// Optional restricted agent status bridge directory.
+    pub agent_status_dir: Option<PathBuf>,
+    /// Heartbeat age after which active agents become stale.
+    pub agent_stale_after: Duration,
+    /// Age after which agent records are omitted.
+    pub agent_retention: Duration,
+    /// Maximum processed agent metadata files per request.
+    pub agent_max_records: usize,
+    /// Maximum agent metadata file size in bytes.
+    pub agent_max_file_bytes: usize,
+    /// Agent collection time budget.
+    pub agent_timeout: Duration,
 }
 
 /// Error returned when collector configuration is invalid.
@@ -100,7 +134,13 @@ impl Config {
         let max_entries = env::var(DISCOVERY_MAX_ENTRIES_ENV).ok();
         let max_projects = env::var(DISCOVERY_MAX_PROJECTS_ENV).ok();
         let timeout_ms = env::var(DISCOVERY_TIMEOUT_MS_ENV).ok();
-        Self::from_all_values(
+        let agent_status_dir = env::var(AGENT_STATUS_DIR_ENV).ok();
+        let agent_stale_after = env::var(AGENT_STALE_AFTER_SECS_ENV).ok();
+        let agent_retention = env::var(AGENT_RETENTION_SECS_ENV).ok();
+        let agent_max_records = env::var(AGENT_MAX_RECORDS_ENV).ok();
+        let agent_max_file_bytes = env::var(AGENT_MAX_FILE_BYTES_ENV).ok();
+        let agent_timeout_ms = env::var(AGENT_TIMEOUT_MS_ENV).ok();
+        Self::from_full_values(
             socket.as_deref(),
             roots.as_deref(),
             gitlab_hosts.as_deref(),
@@ -108,6 +148,12 @@ impl Config {
             max_entries.as_deref(),
             max_projects.as_deref(),
             timeout_ms.as_deref(),
+            agent_status_dir.as_deref(),
+            agent_stale_after.as_deref(),
+            agent_retention.as_deref(),
+            agent_max_records.as_deref(),
+            agent_max_file_bytes.as_deref(),
+            agent_timeout_ms.as_deref(),
         )
     }
 
@@ -116,7 +162,7 @@ impl Config {
         Self::from_all_values(socket_path, None, None, None, None, None, None)
     }
 
-    /// Build configuration from optional raw environment values.
+    /// Build configuration from optional raw discovery values with default agent settings.
     #[allow(clippy::too_many_arguments)]
     pub fn from_all_values(
         socket_path: Option<&str>,
@@ -126,6 +172,40 @@ impl Config {
         max_entries: Option<&str>,
         max_projects: Option<&str>,
         timeout_ms: Option<&str>,
+    ) -> Result<Self, ConfigError> {
+        Self::from_full_values(
+            socket_path,
+            project_roots,
+            gitlab_hosts,
+            max_depth,
+            max_entries,
+            max_projects,
+            timeout_ms,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+    }
+
+    /// Build configuration from optional raw environment values including agent monitoring.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_full_values(
+        socket_path: Option<&str>,
+        project_roots: Option<&str>,
+        gitlab_hosts: Option<&str>,
+        max_depth: Option<&str>,
+        max_entries: Option<&str>,
+        max_projects: Option<&str>,
+        timeout_ms: Option<&str>,
+        agent_status_dir: Option<&str>,
+        agent_stale_after_secs: Option<&str>,
+        agent_retention_secs: Option<&str>,
+        agent_max_records: Option<&str>,
+        agent_max_file_bytes: Option<&str>,
+        agent_timeout_ms: Option<&str>,
     ) -> Result<Self, ConfigError> {
         let socket_path = match socket_path {
             Some(value) if value.trim().is_empty() => {
@@ -142,6 +222,32 @@ impl Config {
 
         let project_roots = parse_project_roots(project_roots)?;
         let gitlab_hosts = parse_gitlab_hosts(gitlab_hosts)?;
+        let agent_status_dir = parse_agent_status_dir(agent_status_dir)?;
+        let agent_stale_after = Duration::from_secs(parse_positive_u64(
+            agent_stale_after_secs,
+            AGENT_STALE_AFTER_SECS_ENV,
+            DEFAULT_AGENT_STALE_AFTER_SECS,
+        )?);
+        let agent_retention = Duration::from_secs(parse_positive_u64(
+            agent_retention_secs,
+            AGENT_RETENTION_SECS_ENV,
+            DEFAULT_AGENT_RETENTION_SECS,
+        )?);
+        let agent_max_records = parse_positive_usize(
+            agent_max_records,
+            AGENT_MAX_RECORDS_ENV,
+            DEFAULT_AGENT_MAX_RECORDS,
+        )?;
+        let agent_max_file_bytes = parse_positive_usize(
+            agent_max_file_bytes,
+            AGENT_MAX_FILE_BYTES_ENV,
+            DEFAULT_AGENT_MAX_FILE_BYTES,
+        )?;
+        let agent_timeout = Duration::from_millis(parse_positive_u64(
+            agent_timeout_ms,
+            AGENT_TIMEOUT_MS_ENV,
+            DEFAULT_AGENT_TIMEOUT_MS,
+        )?);
         let limits = DiscoveryLimits {
             max_depth: parse_positive_usize(
                 max_depth,
@@ -170,6 +276,12 @@ impl Config {
             project_roots,
             gitlab_hosts,
             discovery_limits: limits,
+            agent_status_dir,
+            agent_stale_after,
+            agent_retention,
+            agent_max_records,
+            agent_max_file_bytes,
+            agent_timeout,
         })
     }
 
@@ -212,6 +324,28 @@ fn parse_project_roots(value: Option<&str>) -> Result<Vec<PathBuf>, ConfigError>
         }
     }
     Ok(roots)
+}
+
+fn parse_agent_status_dir(value: Option<&str>) -> Result<Option<PathBuf>, ConfigError> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    if value.trim().is_empty() {
+        return Ok(None);
+    }
+    if value.contains('\0') {
+        return Err(ConfigError::new(format!(
+            "{AGENT_STATUS_DIR_ENV} must not contain NUL characters"
+        )));
+    }
+    let path = PathBuf::from(value.trim());
+    if !path.is_absolute() {
+        return Err(ConfigError::new(format!(
+            "{AGENT_STATUS_DIR_ENV} must be an absolute path, got {:?}",
+            value.trim()
+        )));
+    }
+    Ok(Some(path))
 }
 
 fn parse_gitlab_hosts(value: Option<&str>) -> Result<Vec<String>, ConfigError> {
@@ -311,6 +445,132 @@ mod tests {
         assert!(config.project_roots.is_empty());
         assert!(config.gitlab_hosts.is_empty());
         assert_eq!(config.discovery_limits, DiscoveryLimits::default());
+        assert_eq!(config.agent_status_dir, None);
+        assert_eq!(
+            config.agent_stale_after,
+            Duration::from_secs(DEFAULT_AGENT_STALE_AFTER_SECS)
+        );
+        assert_eq!(
+            config.agent_retention,
+            Duration::from_secs(DEFAULT_AGENT_RETENTION_SECS)
+        );
+        assert_eq!(config.agent_max_records, DEFAULT_AGENT_MAX_RECORDS);
+        assert_eq!(config.agent_max_file_bytes, DEFAULT_AGENT_MAX_FILE_BYTES);
+        assert_eq!(
+            config.agent_timeout,
+            Duration::from_millis(DEFAULT_AGENT_TIMEOUT_MS)
+        );
+    }
+
+    #[test]
+    fn agent_status_dir_is_optional_and_validated() {
+        for raw in [None, Some(""), Some("   ")] {
+            let config = Config::from_full_values(
+                None, None, None, None, None, None, None, raw, None, None, None, None, None,
+            )
+            .expect("blank agent status dir disables monitoring");
+            assert_eq!(config.agent_status_dir, None);
+        }
+
+        let config = Config::from_full_values(
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(" /run/moto-dev-center/agent-status "),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("absolute agent status dir is valid");
+        assert_eq!(
+            config.agent_status_dir,
+            Some(PathBuf::from("/run/moto-dev-center/agent-status"))
+        );
+
+        for raw in ["relative/status", "/bad\0status"] {
+            let error = Config::from_full_values(
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(raw),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect_err("invalid agent status dir is rejected");
+            assert!(error.to_string().contains(AGENT_STATUS_DIR_ENV));
+        }
+    }
+
+    #[test]
+    fn accepts_agent_monitoring_overrides_and_rejects_invalid_values() {
+        let config = Config::from_full_values(
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("45"),
+            Some("7200"),
+            Some("50"),
+            Some("8192"),
+            Some("500"),
+        )
+        .expect("agent overrides are valid");
+        assert_eq!(config.agent_stale_after, Duration::from_secs(45));
+        assert_eq!(config.agent_retention, Duration::from_secs(7200));
+        assert_eq!(config.agent_max_records, 50);
+        assert_eq!(config.agent_max_file_bytes, 8192);
+        assert_eq!(config.agent_timeout, Duration::from_millis(500));
+
+        let cases = [
+            (
+                Some("0"),
+                None,
+                None,
+                None,
+                None,
+                AGENT_STALE_AFTER_SECS_ENV,
+            ),
+            (None, Some("-1"), None, None, None, AGENT_RETENTION_SECS_ENV),
+            (None, None, Some("many"), None, None, AGENT_MAX_RECORDS_ENV),
+            (None, None, None, Some("0"), None, AGENT_MAX_FILE_BYTES_ENV),
+            (None, None, None, None, Some("0"), AGENT_TIMEOUT_MS_ENV),
+        ];
+        for (stale, retention, max_records, max_bytes, timeout, env_name) in cases {
+            let error = Config::from_full_values(
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                stale,
+                retention,
+                max_records,
+                max_bytes,
+                timeout,
+            )
+            .expect_err("invalid agent override is rejected");
+            assert!(error.to_string().contains(env_name));
+        }
     }
 
     #[test]

@@ -15,9 +15,10 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
+use crate::agents::AgentMonitoringConfig;
 use crate::discovery::ProjectDiscoveryConfig;
 use crate::protocol::{
-    ReadLineError, encode_response, log_response, process_request_with_config, read_bounded_line,
+    ReadLineError, encode_response, log_response, process_request_with_configs, read_bounded_line,
 };
 
 /// Default per-connection I/O timeout.
@@ -36,6 +37,8 @@ pub struct ServerConfig {
     pub drain_timeout: Duration,
     /// Project discovery configuration applied to project requests.
     pub project_discovery: ProjectDiscoveryConfig,
+    /// Agent monitoring configuration applied to agent requests.
+    pub agent_monitoring: AgentMonitoringConfig,
 }
 
 impl ServerConfig {
@@ -47,6 +50,7 @@ impl ServerConfig {
             io_timeout: DEFAULT_IO_TIMEOUT,
             drain_timeout: DEFAULT_DRAIN_TIMEOUT,
             project_discovery: ProjectDiscoveryConfig::default(),
+            agent_monitoring: AgentMonitoringConfig::default(),
         }
     }
 
@@ -68,6 +72,13 @@ impl ServerConfig {
     #[must_use]
     pub fn with_project_discovery(mut self, project_discovery: ProjectDiscoveryConfig) -> Self {
         self.project_discovery = project_discovery;
+        self
+    }
+
+    /// Configure agent monitoring bridge directory and bounds.
+    #[must_use]
+    pub fn with_agent_monitoring(mut self, agent_monitoring: AgentMonitoringConfig) -> Self {
+        self.agent_monitoring = agent_monitoring;
         self
     }
 }
@@ -135,6 +146,7 @@ pub struct CollectorServer {
     io_timeout: Duration,
     drain_timeout: Duration,
     project_discovery: ProjectDiscoveryConfig,
+    agent_monitoring: AgentMonitoringConfig,
 }
 
 impl CollectorServer {
@@ -229,6 +241,7 @@ impl CollectorServer {
             io_timeout: config.io_timeout,
             drain_timeout: config.drain_timeout,
             project_discovery: config.project_discovery.clone(),
+            agent_monitoring: config.agent_monitoring.clone(),
         })
     }
 
@@ -249,6 +262,7 @@ impl CollectorServer {
             io_timeout,
             drain_timeout,
             project_discovery,
+            agent_monitoring,
         } = self;
         let mut tasks = JoinSet::new();
         let mut shutdown = std::pin::pin!(shutdown);
@@ -266,6 +280,7 @@ impl CollectorServer {
                                 stream,
                                 io_timeout,
                                 project_discovery.clone(),
+                                agent_monitoring.clone(),
                             ));
                         }
                         Err(error) => {
@@ -313,10 +328,11 @@ async fn handle_connection(
     mut stream: UnixStream,
     io_timeout: Duration,
     project_discovery: ProjectDiscoveryConfig,
+    agent_monitoring: AgentMonitoringConfig,
 ) {
     match timeout(
         io_timeout,
-        handle_connection_inner(&mut stream, &project_discovery),
+        handle_connection_inner(&mut stream, &project_discovery, &agent_monitoring),
     )
     .await
     {
@@ -353,6 +369,7 @@ impl std::error::Error for ConnectionError {}
 async fn handle_connection_inner(
     stream: &mut UnixStream,
     project_discovery: &ProjectDiscoveryConfig,
+    agent_monitoring: &AgentMonitoringConfig,
 ) -> Result<(), ConnectionError> {
     let request_bytes = match read_bounded_line(stream, MAX_REQUEST_BYTES).await {
         Ok(bytes) => bytes,
@@ -374,7 +391,8 @@ async fn handle_connection_inner(
         Err(ReadLineError::Io(error)) => return Err(ConnectionError::Io(error)),
     };
 
-    let response = process_request_with_config(&request_bytes, project_discovery);
+    let response =
+        process_request_with_configs(&request_bytes, project_discovery, agent_monitoring);
     log_response(&response);
     write_response(stream, &response).await
 }

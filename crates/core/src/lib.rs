@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 pub mod collector;
 
 pub use collector::{
+    AgentIntegration, AgentIntegrationKind, AgentIntegrationStatus, AgentMonitoringSnapshot,
+    AgentRecord, AgentState, AgentWorkspaceAssociation, AgentWorkspaceMatch, AgentsStatusResponse,
     CollectionEnvironment, CollectorConnectivity, CollectorStatusResponse, DiscoveredProject,
     HostSnapshot, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, PROTOCOL_VERSION,
     ProjectDiscoverySnapshot, ProjectWorktree, ProjectsStatusResponse, ProtocolErrorCode,

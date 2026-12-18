@@ -75,6 +75,10 @@ test-collector:
     cargo test -p moto-dev-center-collector
     cargo test -p moto-dev-center-api
 
+# Run project-scoped Pi agent status bridge tests
+test-bridge:
+    bun test tests/agent-status-extension.test.ts
+
 # Run the SvelteKit web development server
 dev-web:
     cd web && bun run dev -- --host 0.0.0.0 --port "${MOTO_DEV_CENTER_WEB_PORT:-5173}"
@@ -90,9 +94,10 @@ lint:
     cd web && bun run lint
     cd web && bun run check
 
-# Run backend tests and frontend checks
+# Run backend tests, bridge tests, and frontend checks
 test:
     cargo test --workspace
+    bun test tests/agent-status-extension.test.ts
     cd web && bun run check
 
 # Run the full non-mutating quality gate

@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use moto_dev_center_core::{
-    HostSnapshot, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, PROTOCOL_VERSION,
+    AgentMonitoringSnapshot, HostSnapshot, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, PROTOCOL_VERSION,
     ProjectDiscoverySnapshot, ProtocolErrorCode, ProtocolMethod, ProtocolRequest, ProtocolResponse,
     ProtocolResult,
 };
@@ -106,6 +106,14 @@ impl CollectorClient {
         }
     }
 
+    /// Fetch one agent monitoring snapshot using protocol version 1.
+    pub async fn fetch_agents(&self) -> Result<AgentMonitoringSnapshot, CollectorClientError> {
+        match tokio::time::timeout(self.request_timeout, self.fetch_agents_inner()).await {
+            Ok(result) => result,
+            Err(_) => Err(CollectorClientError::Timeout),
+        }
+    }
+
     async fn fetch_snapshot_inner(&self) -> Result<HostSnapshot, CollectorClientError> {
         let response = self.request(ProtocolMethod::GetSnapshot).await?;
         match response.result {
@@ -131,6 +139,22 @@ impl CollectorClient {
             } => Ok(projects),
             ProtocolResult::Ok { .. } => Err(CollectorClientError::InvalidResponse(
                 "protocol response did not include a project snapshot".to_owned(),
+            )),
+            ProtocolResult::Error { code, message } => {
+                Err(CollectorClientError::Protocol { code, message })
+            }
+        }
+    }
+
+    async fn fetch_agents_inner(&self) -> Result<AgentMonitoringSnapshot, CollectorClientError> {
+        let response = self.request(ProtocolMethod::GetAgents).await?;
+        match response.result {
+            ProtocolResult::Ok {
+                agents: Some(agents),
+                ..
+            } => Ok(agents),
+            ProtocolResult::Ok { .. } => Err(CollectorClientError::InvalidResponse(
+                "protocol response did not include an agent snapshot".to_owned(),
             )),
             ProtocolResult::Error { code, message } => {
                 Err(CollectorClientError::Protocol { code, message })

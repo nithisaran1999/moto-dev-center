@@ -4,18 +4,22 @@ use std::time::{Duration, SystemTime};
 
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
+use moto_dev_center_api::agents::{AgentCache, refresh_agents_once, spawn_agent_refresh_task};
 use moto_dev_center_api::collector::{
     CollectorCache, CollectorClient, CollectorClientError, refresh_once, spawn_refresh_task,
 };
 use moto_dev_center_api::projects::{
     ProjectCache, refresh_projects_once, spawn_project_refresh_task,
 };
-use moto_dev_center_api::{CollectorConfig, app_with_caches, app_with_collector};
+use moto_dev_center_api::{
+    CollectorConfig, app_with_all_caches, app_with_caches, app_with_collector,
+};
 use moto_dev_center_core::{
-    CollectionEnvironment, DiscoveredProject, HostSnapshot, MAX_RESPONSE_BYTES,
-    ProjectDiscoverySnapshot, ProjectWorktree, ProtocolErrorCode, ProtocolMethod, ProtocolRequest,
-    ProtocolResponse, ProtocolResult, RemoteInfo, RemoteProvider, SnapshotFreshness,
-    WorkingTreeStatus,
+    AgentIntegration, AgentIntegrationKind, AgentIntegrationStatus, AgentMonitoringSnapshot,
+    AgentRecord, AgentState, AgentWorkspaceAssociation, AgentWorkspaceMatch, CollectionEnvironment,
+    DiscoveredProject, HostSnapshot, MAX_RESPONSE_BYTES, ProjectDiscoverySnapshot, ProjectWorktree,
+    ProtocolErrorCode, ProtocolMethod, ProtocolRequest, ProtocolResponse, ProtocolResult,
+    RemoteInfo, RemoteProvider, SnapshotFreshness, WorkingTreeStatus,
 };
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -140,22 +144,30 @@ async fn handle_fake_connection(mut stream: UnixStream, behavior: FakeBehavior) 
 
     match behavior {
         FakeBehavior::Success(snapshot) => {
-            let response = if method == Some(ProtocolMethod::GetProjects) {
-                ProtocolResponse::ok_projects(request_id.unwrap_or_default(), sample_projects())
-            } else {
-                ProtocolResponse::ok(request_id.unwrap_or_default(), snapshot)
+            let response = match method {
+                Some(ProtocolMethod::GetProjects) => {
+                    ProtocolResponse::ok_projects(request_id.unwrap_or_default(), sample_projects())
+                }
+                Some(ProtocolMethod::GetAgents) => {
+                    ProtocolResponse::ok_agents(request_id.unwrap_or_default(), sample_agents())
+                }
+                _ => ProtocolResponse::ok(request_id.unwrap_or_default(), snapshot),
             };
             write_protocol_response(&mut stream, &response).await;
         }
         FakeBehavior::LegacyCollector(snapshot) => {
-            let response = if method == Some(ProtocolMethod::GetProjects) {
-                ProtocolResponse::error(
+            let response = match method {
+                Some(ProtocolMethod::GetProjects) => ProtocolResponse::error(
                     request_id,
                     ProtocolErrorCode::UnsupportedMethod,
                     "unsupported method \"get_projects\"",
-                )
-            } else {
-                ProtocolResponse::ok(request_id.unwrap_or_default(), snapshot)
+                ),
+                Some(ProtocolMethod::GetAgents) => ProtocolResponse::error(
+                    request_id,
+                    ProtocolErrorCode::UnsupportedMethod,
+                    "unsupported method \"get_agents\"",
+                ),
+                _ => ProtocolResponse::ok(request_id.unwrap_or_default(), snapshot),
             };
             write_protocol_response(&mut stream, &response).await;
         }
@@ -176,6 +188,7 @@ async fn handle_fake_connection(mut stream: UnixStream, behavior: FakeBehavior) 
                 result: ProtocolResult::Ok {
                     snapshot: Some(sample_snapshot()),
                     projects: None,
+                    agents: None,
                 },
             };
             write_protocol_response(&mut stream, &response).await;
@@ -244,6 +257,42 @@ fn sample_projects() -> ProjectDiscoverySnapshot {
                     has_conflicts: false,
                 },
             }],
+        }],
+        truncated: false,
+    }
+}
+
+fn sample_agents() -> AgentMonitoringSnapshot {
+    AgentMonitoringSnapshot {
+        collected_at_unix_ms: 1_700_000_000_000,
+        environment: CollectionEnvironment::Container,
+        stale_after_seconds: 30,
+        retention_seconds: 3600,
+        integrations: vec![
+            AgentIntegration {
+                kind: AgentIntegrationKind::PiProjectStatusBridge,
+                status: AgentIntegrationStatus::Active,
+            },
+            AgentIntegration {
+                kind: AgentIntegrationKind::WorkmuxNativeStatus,
+                status: AgentIntegrationStatus::Unsupported,
+            },
+        ],
+        agents: vec![AgentRecord {
+            agent_type: "pi".to_owned(),
+            session_id: "session-demo".to_owned(),
+            reported_state: AgentState::Idle,
+            state: AgentState::Idle,
+            status_updated_at_unix_ms: 1_700_000_000_000,
+            heartbeat_unix_ms: 1_700_000_000_000,
+            workspace: AgentWorkspaceAssociation {
+                workspace_path: "/tmp/demo".to_owned(),
+                match_kind: AgentWorkspaceMatch::Project,
+                project_name: Some("demo".to_owned()),
+                project_path: Some("/tmp/demo".to_owned()),
+                worktree_path: None,
+                branch: Some("main".to_owned()),
+            },
         }],
         truncated: false,
     }
@@ -655,6 +704,213 @@ async fn project_refresh_task_handles_missing_collector_and_stops_on_abort() {
         sleep(Duration::from_millis(10)).await;
     }
     assert!(attempted, "project refresh task records failed attempt");
+    handle.abort();
+    let _ = handle.await;
+}
+
+#[tokio::test]
+async fn client_fetches_agents_and_surfaces_errors() {
+    let success =
+        FakeServer::start("agents-success", FakeBehavior::Success(sample_snapshot())).await;
+    let client = CollectorClient::new(success.path(), Duration::from_millis(300));
+    let agents = client.fetch_agents().await.expect("agent fetch succeeds");
+    assert_eq!(agents.agents.len(), 1);
+    assert_eq!(agents.agents[0].session_id, "session-demo");
+    assert_eq!(agents.environment, CollectionEnvironment::Container);
+    assert_eq!(
+        agents.integrations[1].status,
+        AgentIntegrationStatus::Unsupported
+    );
+    let snapshot = client.fetch_snapshot().await.expect("snapshot still works");
+    assert_eq!(snapshot.hostname, "container-test-host");
+    let projects = client.fetch_projects().await.expect("projects still works");
+    assert_eq!(projects.projects.len(), 1);
+    success.stop().await;
+
+    let legacy = FakeServer::start(
+        "agents-legacy",
+        FakeBehavior::LegacyCollector(sample_snapshot()),
+    )
+    .await;
+    let legacy_client = CollectorClient::new(legacy.path(), Duration::from_millis(300));
+    let error = legacy_client
+        .fetch_agents()
+        .await
+        .expect_err("legacy collector rejects agent method");
+    assert!(matches!(
+        error,
+        CollectorClientError::Protocol {
+            code: ProtocolErrorCode::UnsupportedMethod,
+            ..
+        }
+    ));
+    assert!(
+        legacy_client
+            .fetch_snapshot()
+            .await
+            .expect("legacy snapshot works")
+            .hostname
+            .eq("container-test-host")
+    );
+    legacy.stop().await;
+
+    let timeout_server = FakeServer::start(
+        "agents-timeout",
+        FakeBehavior::Silent(Duration::from_millis(500)),
+    )
+    .await;
+    let timeout_client = CollectorClient::new(timeout_server.path(), Duration::from_millis(50));
+    assert!(matches!(
+        timeout_client.fetch_agents().await.expect_err("timeout"),
+        CollectorClientError::Timeout
+    ));
+    timeout_server.stop().await;
+
+    let malformed = FakeServer::start("agents-malformed", FakeBehavior::Malformed).await;
+    let malformed_client = CollectorClient::new(malformed.path(), Duration::from_millis(300));
+    assert!(matches!(
+        malformed_client
+            .fetch_agents()
+            .await
+            .expect_err("malformed"),
+        CollectorClientError::InvalidResponse(_)
+    ));
+    malformed.stop().await;
+
+    let oversized = FakeServer::start("agents-oversized", FakeBehavior::Oversized).await;
+    let oversized_client = CollectorClient::new(oversized.path(), Duration::from_millis(300));
+    assert!(matches!(
+        oversized_client
+            .fetch_agents()
+            .await
+            .expect_err("oversized"),
+        CollectorClientError::ResponseTooLarge
+    ));
+    oversized.stop().await;
+}
+
+#[tokio::test]
+async fn agent_refresh_flow_reports_states_and_retains_cache() {
+    let server =
+        FakeServer::start("agents-refresh", FakeBehavior::Success(sample_snapshot())).await;
+    let collector_cache = CollectorCache::new(Duration::from_secs(30));
+    let project_cache = ProjectCache::new(Duration::from_secs(30));
+    let agent_cache = AgentCache::new(Duration::from_secs(30));
+    let client = CollectorClient::new(server.path(), Duration::from_millis(300));
+
+    refresh_agents_once(&client, &agent_cache).await;
+    let status = agent_cache.status().await;
+    assert!(status.collector.connected);
+    assert_eq!(status.freshness, SnapshotFreshness::Fresh);
+    assert!(status.collector.last_error.is_none());
+    assert_eq!(status.snapshot.as_ref().map(|s| s.agents.len()), Some(1));
+
+    let router = app_with_all_caches(
+        collector_cache.clone(),
+        project_cache.clone(),
+        agent_cache.clone(),
+    );
+    let (code, body) = get_json(router.clone(), "/api/agents").await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(body["collector"]["connected"], true);
+    assert_eq!(body["freshness"], "fresh");
+    assert_eq!(body["snapshot"]["environment"], "container");
+    assert_eq!(body["snapshot"]["agents"][0]["session_id"], "session-demo");
+    assert_eq!(body["snapshot"]["agents"][0]["state"], "idle");
+    assert_eq!(body["snapshot"]["integrations"][1]["status"], "unsupported");
+    let (host_code, host_body) = get_json(router.clone(), "/api/collector/status").await;
+    assert_eq!(host_code, StatusCode::OK);
+    assert_eq!(host_body["freshness"], "unavailable");
+    let (project_code, project_body) = get_json(router.clone(), "/api/projects").await;
+    assert_eq!(project_code, StatusCode::OK);
+    assert_eq!(project_body["freshness"], "unavailable");
+    let (health_code, health) = get_json(router, "/api/health").await;
+    assert_eq!(health_code, StatusCode::OK);
+    assert_eq!(health["status"], "ok");
+
+    server.stop().await;
+    refresh_agents_once(&client, &agent_cache).await;
+    let status = agent_cache.status().await;
+    assert!(!status.collector.connected);
+    assert!(status.collector.last_error.is_some());
+    assert_eq!(status.freshness, SnapshotFreshness::Fresh);
+    assert!(status.snapshot.is_some());
+
+    let stale = agent_cache
+        .status_at(SystemTime::now() + Duration::from_secs(31))
+        .await;
+    assert_eq!(stale.freshness, SnapshotFreshness::Stale);
+    assert!(stale.snapshot.is_some());
+
+    let router = app_with_all_caches(collector_cache, project_cache, agent_cache);
+    let (code, body) = get_json(router, "/api/agents").await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(body["collector"]["connected"], false);
+    assert!(body["collector"]["last_error"].is_string());
+    assert_eq!(body["snapshot"]["agents"][0]["session_id"], "session-demo");
+}
+
+#[tokio::test]
+async fn legacy_collector_leaves_agents_unavailable_without_breaking_other_status() {
+    let legacy = FakeServer::start(
+        "agents-legacy-flow",
+        FakeBehavior::LegacyCollector(sample_snapshot()),
+    )
+    .await;
+    let collector_cache = CollectorCache::new(Duration::from_secs(30));
+    let project_cache = ProjectCache::new(Duration::from_secs(30));
+    let agent_cache = AgentCache::new(Duration::from_secs(30));
+    let client = CollectorClient::new(legacy.path(), Duration::from_millis(300));
+
+    refresh_once(&client, &collector_cache).await;
+    refresh_projects_once(&client, &project_cache).await;
+    refresh_agents_once(&client, &agent_cache).await;
+
+    let host_status = collector_cache.status().await;
+    assert!(host_status.collector.connected);
+    assert_eq!(host_status.freshness, SnapshotFreshness::Fresh);
+    let agent_status = agent_cache.status().await;
+    assert!(!agent_status.collector.connected);
+    assert!(agent_status.collector.last_error.is_some());
+    assert_eq!(agent_status.freshness, SnapshotFreshness::Unavailable);
+    assert!(agent_status.snapshot.is_none());
+
+    let router = app_with_all_caches(collector_cache, project_cache, agent_cache);
+    let (host_code, host_body) = get_json(router.clone(), "/api/collector/status").await;
+    assert_eq!(host_code, StatusCode::OK);
+    assert_eq!(host_body["collector"]["connected"], true);
+    let (project_code, project_body) = get_json(router.clone(), "/api/projects").await;
+    assert_eq!(project_code, StatusCode::OK);
+    assert_eq!(project_body["freshness"], "unavailable");
+    let (agent_code, agent_body) = get_json(router, "/api/agents").await;
+    assert_eq!(agent_code, StatusCode::OK);
+    assert_eq!(agent_body["freshness"], "unavailable");
+    assert!(agent_body["snapshot"].is_null());
+
+    legacy.stop().await;
+}
+
+#[tokio::test]
+async fn agent_refresh_task_handles_missing_collector_and_stops_on_abort() {
+    let socket = TempSocket::new("agents-absent");
+    let cache = AgentCache::new(Duration::from_secs(30));
+    let client = CollectorClient::new(socket.path(), Duration::from_millis(100));
+    let handle = spawn_agent_refresh_task(client, cache.clone(), Duration::from_millis(20));
+
+    let mut attempted = false;
+    for _ in 0..50 {
+        let status = cache.status().await;
+        if status.collector.last_attempt_unix_ms.is_some() {
+            attempted = true;
+            assert!(!status.collector.connected);
+            assert!(status.collector.last_error.is_some());
+            assert_eq!(status.freshness, SnapshotFreshness::Unavailable);
+            assert!(status.snapshot.is_none());
+            break;
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+    assert!(attempted, "agent refresh task records failed attempt");
     handle.abort();
     let _ = handle.await;
 }
