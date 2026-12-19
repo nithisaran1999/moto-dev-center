@@ -72,7 +72,9 @@ async fn main() {
     let server_config = ServerConfig::new(socket_path)
         .with_project_discovery(discovery_config)
         .with_agent_monitoring(agent_monitoring)
-        .with_openspec_collection(openspec_collection);
+        .with_openspec_collection(openspec_collection)
+        .with_system_collection(config.system.clone())
+        .with_docker_collection(config.docker.clone());
     let server = match CollectorServer::bind(server_config) {
         Ok(server) => server,
         Err(error) => {

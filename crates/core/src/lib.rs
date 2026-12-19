@@ -10,13 +10,16 @@ pub mod collector;
 pub use collector::{
     AgentIntegration, AgentIntegrationKind, AgentIntegrationStatus, AgentMonitoringSnapshot,
     AgentRecord, AgentState, AgentWorkspaceAssociation, AgentWorkspaceMatch, AgentsStatusResponse,
-    CollectionEnvironment, CollectorConnectivity, CollectorStatusResponse, DiscoveredProject,
-    HostSnapshot, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, OpenSpecArtifactAvailability,
-    OpenSpecChange, OpenSpecChangeState, OpenSpecSnapshot, OpenSpecStatusResponse,
-    OpenSpecWorkspaceAssociation, OpenSpecWorkspaceKind, PROTOCOL_VERSION,
-    ProjectDiscoverySnapshot, ProjectWorktree, ProjectsStatusResponse, ProtocolErrorCode,
-    ProtocolMethod, ProtocolRequest, ProtocolResponse, ProtocolResult, RemoteInfo, RemoteProvider,
-    SnapshotFreshness, WorkingTreeStatus,
+    CollectionEnvironment, CollectorConnectivity, CollectorStatusResponse, ContainerHealth,
+    ContainerRecord, ContainerSnapshot, ContainerState, ContainerStatistics,
+    ContainersStatusResponse, CpuMetrics, DiscoveredProject, DiskUsage, DockerAvailability,
+    DockerStatus, HostSnapshot, LoadAverages, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, MemoryUsage,
+    MetricStatus, MetricValue, MountMetrics, OpenSpecArtifactAvailability, OpenSpecChange,
+    OpenSpecChangeState, OpenSpecSnapshot, OpenSpecStatusResponse, OpenSpecWorkspaceAssociation,
+    OpenSpecWorkspaceKind, PROTOCOL_VERSION, ProjectDiscoverySnapshot, ProjectWorktree,
+    ProjectsStatusResponse, ProtocolErrorCode, ProtocolMethod, ProtocolRequest, ProtocolResponse,
+    ProtocolResult, RemoteInfo, RemoteProvider, SharedServiceKind, SnapshotFreshness, SwapUsage,
+    SystemSnapshot, SystemStatusResponse, WorkingTreeStatus,
 };
 
 /// Canonical service name reported by the API.

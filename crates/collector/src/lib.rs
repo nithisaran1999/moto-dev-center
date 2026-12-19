@@ -14,17 +14,23 @@
 pub mod agents;
 pub mod config;
 pub mod discovery;
+pub mod docker;
 pub mod host;
 pub mod logging;
 pub mod openspec;
 pub mod protocol;
 pub mod server;
+pub mod system;
 
 pub use agents::{AgentMonitoringConfig, AgentMonitoringError, collect_agents, collect_agents_at};
-pub use config::{Config, ConfigError, DiscoveryLimits};
+pub use config::{
+    Config, ConfigError, DiscoveryLimits, DockerConfig, SharedServiceMapping, SystemConfig,
+    SystemSourcePaths,
+};
 pub use discovery::{
     DiscoveryError, ProjectDiscoveryConfig, classify_remote_url, collect_projects,
 };
+pub use docker::{collect_containers, collect_containers_at};
 pub use host::{
     CollectionError, collect_snapshot, detect_current_environment, detect_environment,
     parse_os_release, parse_uptime,
@@ -34,6 +40,7 @@ pub use openspec::{
     OpenSpecCollectionConfig, OpenSpecCollectionError, collect_openspec, collect_openspec_at,
 };
 pub use server::{CollectorServer, ServerConfig, ServerError};
+pub use system::collect_system;
 
 /// Indicates that the read-only basic host collector is implemented.
 pub const COLLECTION_IMPLEMENTED: bool = true;

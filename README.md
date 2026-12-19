@@ -2,7 +2,7 @@
 
 Private, self-hosted Developer Control Plane for managing projects, Git worktrees, Workmux, tmux, Pi agents, OpenSpec changes, Docker containers, and server resources.
 
-This repository provides a Rust/Axum API, a read-only host collector over a Unix domain socket, a SvelteKit static SPA dashboard shell, a repeatable Just-based development workflow, and a persistent DevContainer wired for host-side Workmux and Git worktrees. The collector gathers basic host information (hostname, OS, uptime, timestamp, and host/container provenance), read-only Git project discovery from explicitly configured roots, read-only OpenSpec progress metadata from discovered workspaces, and, when explicitly configured, read-only Pi agent lifecycle metadata from a restricted bridge directory. Workmux, Docker, and other control-plane integrations are not implemented yet.
+This repository provides a Rust/Axum API, a read-only host collector over a Unix domain socket, a SvelteKit static SPA dashboard shell, a repeatable Just-based development workflow, and a persistent DevContainer wired for host-side Workmux and Git worktrees. The collector gathers host identity and resource metrics, read-only Git project and OpenSpec metadata, restricted Pi agent lifecycle metadata, and explicitly enabled native-host Docker inventory. Workmux control and other unimplemented integrations remain future work.
 
 ## Tech stack
 
@@ -84,6 +84,8 @@ Local URLs while `just dev` is running:
 - Collector status: <http://localhost:3000/api/collector/status>
 - Projects API: <http://localhost:3000/api/projects>
 - OpenSpec API: <http://localhost:3000/api/openspec>
+- System API: <http://localhost:3000/api/system>
+- Containers API: <http://localhost:3000/api/containers>
 
 The web dev server proxies `/api` to `http://127.0.0.1:3000`, so the browser can use same-origin requests during development. The dashboard displays a live backend connection indicator driven by `/api/health`.
 
@@ -253,7 +255,7 @@ Run this on the host after confirming the host prerequisites and that `dev-moto-
 
 ## Host collector
 
-The collector is a separate Rust executable (`moto-collector`) built from `crates/collector`. It reads fixed local system files for hostname, OS name/version, and uptime plus read-only Git project metadata and OpenSpec progress metadata from configured roots and, when explicitly configured, minimal agent status metadata from the restricted bridge directory, then serves versioned JSON over a Unix domain socket. The API polls it into in-memory caches and exposes `GET /api/collector/status`, `GET /api/projects`, `GET /api/agents`, and `GET /api/openspec`; the API starts and serves all endpoints even when the collector is absent or disconnected.
+The collector is a separate Rust executable (`moto-collector`) built from `crates/collector`. It reads fixed local identity/resource sources, configured Git/OpenSpec metadata, restricted agent metadata, and opt-in native-host Docker data, then serves versioned JSON over a Unix domain socket. The API polls six independent in-memory caches and exposes `GET /api/collector/status`, `GET /api/projects`, `GET /api/agents`, `GET /api/openspec`, `GET /api/system`, and `GET /api/containers`; every endpoint remains available when the collector is absent or disconnected.
 
 Run the collector in a separate terminal while developing:
 
@@ -267,10 +269,26 @@ curl http://127.0.0.1:3000/api/collector/status
 Protocol and safety summary:
 
 - Unix domain socket default `/tmp/moto-dev-center-collector.sock` (override with `MOTO_COLLECTOR_SOCKET` for both processes); socket permissions are user-only (`0600`). This is a **development/single-user limitation**: the API and collector currently run as the same user, and `0600` prevents a separately deployed API service user from connecting. Do not weaken it to world access; the required restricted group-based access for separate service users is deferred to a future secure deployment change (see below).
-- Protocol version 1: one newline-delimited JSON request/response per connection, `get_snapshot` plus additive `get_projects`, `get_agents`, and `get_openspec` methods, request limit 4096 bytes, response limit 65536 bytes (oversized project, agent, or OpenSpec responses are trimmed deterministically with `truncated: true`), per-connection collector I/O timeout (2s default), and API request timeout (`MOTO_COLLECTOR_REQUEST_TIMEOUT_MS`, default 1000ms). `get_snapshot` responses remain compatible with older clients/collectors; an older collector returns `unsupported_method` for `get_projects`/`get_agents`/`get_openspec`, which the API reports as refresh failures while keeping host status and other endpoints working.
+- Protocol version 1: one newline-delimited JSON request/response per connection, `get_snapshot` plus additive `get_projects`, `get_agents`, `get_openspec`, `get_system`, and `get_containers`, request limit 4096 bytes, response limit 65536 bytes, per-connection collector I/O timeout (2s default), and API request timeout (`MOTO_COLLECTOR_REQUEST_TIMEOUT_MS`, default 1000ms). Oversized domain responses are trimmed deterministically with `truncated: true`. `get_snapshot` responses remain compatible; an older collector returns `unsupported_method` for newer methods, which the API isolates to that refresh domain.
 - Status freshness: `unavailable` when no snapshot has been cached, `fresh` when the snapshot age since the last successful refresh is within `MOTO_COLLECTOR_STALE_AFTER_SECS` (default 30s), and `stale` when older. Failed refreshes retain the last snapshot, mark `collector.connected = false`, and record `collector.last_error`.
-- The collector does not execute the OpenSpec CLI, shell commands, or external Git/helper programs, use the network, modify repositories, Git index data, or OpenSpec files, run hooks/filters/textconv/fsmonitor/credential helpers, access the Docker or host tmux socket, monitor Workmux/tmux/Docker, or read Pi session transcripts, prompts, credentials, or model output. Agent monitoring reads only validated direct metadata files under the explicitly configured restricted bridge directory. OpenSpec collection reads only bounded metadata and task checkboxes from known paths inside discovered workspaces and never exposes proposal, design, specification, or task text. It introduces no database or additional service.
+- The collector does not execute shell/external commands, use general network access, modify repositories/OpenSpec/Docker, run Git helpers, access host tmux, or read private Pi content. Docker access is limited to explicitly enabled native-host, fixed read-only API GETs; the API and DevContainer never receive a Docker socket mount. Agent and OpenSpec collection remain bounded metadata-only reads, and no database or additional service is introduced.
 - Invalid requests, disconnections, and timeouts are handled without crashing the collector or API.
+
+### System resource monitoring (read-only)
+
+System snapshots preserve hostname, OS, uptime, collection time, host/container provenance, and actual sample start/completion timestamps. CPU utilization is measured from two aggregate `/proc/stat` reads 100ms apart by default (`MOTO_SYSTEM_SAMPLE_INTERVAL_MS`, bounded 1–750ms): busy-counter delta divided by total-counter delta. Guest fields are excluded because Linux already accounts for them in user/nice time; load averages are shown separately and never treated as percentages. CPU model and logical cores come from `/proc/cpuinfo`, and load comes from `/proc/loadavg`.
+
+RAM comes from `/proc/meminfo`: used memory is `MemTotal - MemAvailable`; swap used is `SwapTotal - SwapFree`. Disk usage uses direct `statvfs` calls for deduplicated absolute paths from `MOTO_SYSTEM_MOUNTS` (default `/`, blank disables mounts), reporting total, available, used, and percentage independently per mount. Recognized CPU thermal zones are read below `/sys/class/thermal`; unsupported sensors and failed metrics carry `unsupported`, `unavailable`, or `not_applicable` with null values rather than fake zeros. Zero swap explicitly reports no swap configured. Container-provenance metrics describe the container's view and are never labeled as actual host resources.
+
+Manual live verification inside the DevContainer with the real collector, API, and frontend (no mock metrics) confirmed the Server and Containers pages load real API-backed data: `/api/system` reported fresh container-provenance CPU/load, RAM/swap, and root-mount usage, while CPU temperature reported `unsupported` because no supported sensor was exposed; `/api/containers` reported a fresh Docker `disabled` state with empty inventory, and no Docker socket was present or mounted. The manually started services were stopped afterwards. Native-host Docker inventory and CPU-temperature verification remain pending deployment to a native host collector.
+
+### Docker inventory (read-only, opt-in native host)
+
+Docker monitoring is disabled by default and performs no socket I/O unless `MOTO_DOCKER_ENABLED=true` on a collector with native host provenance. Container-provenance execution reports `unsupported` without opening a socket. Production access is fixed to `/var/run/docker.sock`; there is no TCP endpoint or arbitrary socket-path environment override. **Docker socket access grants elevated host privileges and must be enabled only through an explicit manual host decision.** No repository automation enables it, and the API/DevContainer never mount it.
+
+The client permits only Docker API v1.41 `GET /_ping`, `GET /containers/json?all=1`, `GET /containers/{id}/json`, and `GET /containers/{id}/stats?stream=false&one-shot=true`. Docker API compatibility: the collector uses v1.41, while Docker 29.10.2 reports server API 1.57 with minimum supported API 1.40, so the collector's v1.41 requests fall within the server's supported range. Inventory includes running and stopped containers with name, image, state, health, creation time, and uptime where valid. Running-container CPU uses current/previous CPU and system deltas times online CPUs (and may exceed 100%); memory subtracts cgroup file cache with underflow guards and reports a percentage only for a positive limit. Standard DevContainer label presence yields only a boolean. Exact `MOTO_DOCKER_SHARED_SERVICES` mappings such as `shared-postgres=postgresql,cache=redis,other-service=other` yield explicit service kinds without image heuristics.
+
+Docker responses are reduced to allowlisted fields: environment variables, secrets, logs, arbitrary labels, mount paths, and mount contents are never returned or logged. Requests are bounded by total time (`MOTO_DOCKER_TIMEOUT_MS`, default 750ms), 100 containers, four concurrent requests, 1 MiB per response, and the protocol limit. `disabled`, `unsupported`, and `unavailable` are fresh successful collector snapshots with empty inventory, not collector disconnections. Optional inspect/stats failures affect only their container; enrichment timeout preserves inventory with `truncated: true`. Automated tests use temporary mock Docker Unix sockets only and never require a real daemon.
 
 ### Project discovery (read-only)
 
@@ -346,6 +364,11 @@ Backend environment variables:
 | `MOTO_OPENSPEC_MAX_CHANGES` | `200` | Collector maximum processed OpenSpec changes per snapshot (positive integer) |
 | `MOTO_OPENSPEC_MAX_FILE_BYTES` | `32768` | Collector maximum bytes read from an OpenSpec `tasks.md` file (positive integer) |
 | `MOTO_OPENSPEC_TIMEOUT_MS` | `750` | Collector OpenSpec collection time budget in milliseconds, including nested project discovery (positive integer) |
+| `MOTO_SYSTEM_MOUNTS` | `/` | Collector colon-separated absolute disk mount paths; blank disables mounts; duplicates are removed |
+| `MOTO_SYSTEM_SAMPLE_INTERVAL_MS` | `100` | CPU counter sample interval in milliseconds (1–750) |
+| `MOTO_DOCKER_ENABLED` | `false` | Explicit native-host Docker opt-in (`true` or `false`); no container-provenance socket access |
+| `MOTO_DOCKER_SHARED_SERVICES` | unset | Comma-separated exact `container-name=postgresql|redis|other` classifications |
+| `MOTO_DOCKER_TIMEOUT_MS` | `750` | Total Docker collection deadline in milliseconds (1–1500) |
 | `RUST_LOG` | `moto_dev_center_api=info,tower_http=info` | Log filter for structured tracing output (collector default `moto_dev_center_collector=info,moto_collector=info`) |
 
 Frontend configuration:
@@ -366,6 +389,8 @@ Frontend configuration:
 - `GET /api/projects` → HTTP 200 with `collector` connectivity, `freshness`, `snapshot_age_seconds`, and cached project `snapshot` (environment provenance, projects, linked worktrees, sanitized remotes, `truncated`, collection timestamp); always returns HTTP 200 with `connected: false`, `freshness: unavailable`, and null snapshot fields before any successful project refresh
 - `GET /api/agents` → HTTP 200 with `collector` connectivity, `freshness`, `snapshot_age_seconds`, and cached agent `snapshot` (environment provenance, integration statuses for Pi bridge/Workmux native, agent records with reported/effective states, timestamps, workspace association, `truncated`, collection timestamp); returns HTTP 200 with `connected: false`, `freshness: unavailable`, and null snapshot fields before any successful refresh, and preserves stale/disconnected/unsupported/unknown states without synthesizing live status
 - `GET /api/openspec` → HTTP 200 with `collector` connectivity, `freshness` (`fresh`/`stale`/`unavailable`), `snapshot_age_seconds`, and cached OpenSpec `snapshot` (environment provenance, collection timestamp, change metadata with task counts/progress/state/artifact availability, project/worktree/branch association, archived deduplication, and `truncated`); always returns HTTP 200 with `connected: false`, `freshness: unavailable`, and null snapshot fields before any successful OpenSpec refresh, retains the last cached snapshot with the latest error when disconnected, preserves stale freshness, and never exposes task descriptions, specification contents, credentials, or private documents. OpenSpec refresh reuses the existing `MOTO_COLLECTOR_SOCKET`, refresh interval, request timeout, and stale threshold settings; an older collector returns `unsupported_method` for `get_openspec`, leaving only OpenSpec unavailable without affecting host, project, or agent endpoints.
+- `GET /api/system` → HTTP 200 with independent collector connectivity/freshness and cached system identity, sampling timestamps, CPU/RAM/swap/mount values, per-metric availability, provenance, and truncation; null snapshot before any success, cached snapshot after disconnect.
+- `GET /api/containers` → HTTP 200 with independent collector connectivity/freshness and cached Docker status/inventory/statistics/provenance/truncation. Docker `disabled`, `unsupported`, and `unavailable` are successful fresh collector snapshots; collector failures retain the prior snapshot with `connected: false`.
 
 ## Project layout
 
@@ -408,6 +433,8 @@ Run `just workspace-verify` inside the container first; it reports actionable er
 - Projects page: reads the real `GET /api/projects` endpoint and shows loading, empty, unavailable, disconnected, stale-age, truncated, and host/container provenance states with linked worktrees nested under projects; no demo badge or placeholder projects.
 - Agents page: reads the real `GET /api/agents` endpoint and shows loading, unavailable/error, active-empty versus disabled/unavailable/unsupported monitoring, disconnected, stale, truncated, provenance, integration status, and agent state/association cards; read-only with no demo content or control actions.
 - OpenSpec page: reads the real `GET /api/openspec` endpoint and shows loading, unavailable/error, empty, disconnected, stale, truncated, and provenance states with progress bars, lifecycle states, task counts, artifact availability, and project/worktree/branch associations; read-only with no demo data, merge claims, or mutation actions.
+- Server page: reads `GET /api/system` and renders host/container-scoped identity, CPU/load/temperature, RAM/swap, and configured-disk usage bars with numeric labels, sampling timestamps, metric availability, and all cache/provenance states; no demo metrics.
+- Containers page: reads `GET /api/containers` and distinguishes Docker disabled/unsupported/unavailable/available-empty states from collector failures, then renders real running/stopped inventory, health, uptime, container-scoped CPU/memory, and DevContainer/PostgreSQL/Redis/other badges. Only Refresh/Retry actions; no logs, environment, mounts, secrets, or container controls.
 - Other placeholder metrics and lists remain visibly marked as **Demo data** until real integrations exist.
 
 ## OpenSpec workflow
@@ -431,8 +458,8 @@ This project deliberately does **not**:
 - install development tools on the host
 - modify global Workmux configuration automatically
 - execute destructive Git commands
-- extend the collector with arbitrary shell execution, OpenSpec CLI invocation, external Git/helper command invocation, network access, repository or OpenSpec modification, Docker/tmux socket access, Workmux/tmux/Docker monitoring, or Pi transcript/prompt/credential/model-output reads
-- implement extended host collectors beyond basic hostname/OS/uptime, configured-root read-only project discovery, read-only OpenSpec progress metadata, and configured restricted-directory agent lifecycle metadata, authentication, or production deployment
+- extend the collector with arbitrary shell execution, OpenSpec CLI invocation, external Git/helper command invocation, general network access, repository/OpenSpec/Docker mutation, host tmux access, Workmux/tmux monitoring, or Pi transcript/prompt/credential/model-output reads
+- allow Docker access outside the documented native-host opt-in GET boundary, expose Docker environment/secrets/logs/mounts, implement container controls, or add authentication/production deployment automation
 - introduce Redis or PostgreSQL
 - modify infrastructure outside the repository
 

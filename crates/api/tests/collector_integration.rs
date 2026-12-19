@@ -8,24 +8,31 @@ use moto_dev_center_api::agents::{AgentCache, refresh_agents_once, spawn_agent_r
 use moto_dev_center_api::collector::{
     CollectorCache, CollectorClient, CollectorClientError, refresh_once, spawn_refresh_task,
 };
+use moto_dev_center_api::containers::{
+    ContainerCache, refresh_containers_once, spawn_container_refresh_task,
+};
 use moto_dev_center_api::openspec::{
     OpenSpecCache, refresh_openspec_once, spawn_openspec_refresh_task,
 };
 use moto_dev_center_api::projects::{
     ProjectCache, refresh_projects_once, spawn_project_refresh_task,
 };
+use moto_dev_center_api::system::{SystemCache, refresh_system_once, spawn_system_refresh_task};
 use moto_dev_center_api::{
-    CollectorConfig, app_with_all_caches, app_with_caches, app_with_collector,
-    app_with_complete_caches,
+    CollectorConfig, app, app_with_all_caches, app_with_caches, app_with_collector,
+    app_with_complete_caches, app_with_infrastructure_caches, app_with_system_cache,
 };
 use moto_dev_center_core::{
     AgentIntegration, AgentIntegrationKind, AgentIntegrationStatus, AgentMonitoringSnapshot,
     AgentRecord, AgentState, AgentWorkspaceAssociation, AgentWorkspaceMatch, CollectionEnvironment,
-    DiscoveredProject, HostSnapshot, MAX_RESPONSE_BYTES, OpenSpecArtifactAvailability,
-    OpenSpecChange, OpenSpecChangeState, OpenSpecSnapshot, OpenSpecWorkspaceAssociation,
-    OpenSpecWorkspaceKind, ProjectDiscoverySnapshot, ProjectWorktree, ProtocolErrorCode,
-    ProtocolMethod, ProtocolRequest, ProtocolResponse, ProtocolResult, RemoteInfo, RemoteProvider,
-    SnapshotFreshness, WorkingTreeStatus,
+    ContainerHealth, ContainerRecord, ContainerSnapshot, ContainerState, ContainerStatistics,
+    CpuMetrics, DiscoveredProject, DiskUsage, DockerAvailability, DockerStatus, HostSnapshot,
+    LoadAverages, MAX_RESPONSE_BYTES, MemoryUsage, MetricStatus, MetricValue, MountMetrics,
+    OpenSpecArtifactAvailability, OpenSpecChange, OpenSpecChangeState, OpenSpecSnapshot,
+    OpenSpecWorkspaceAssociation, OpenSpecWorkspaceKind, ProjectDiscoverySnapshot, ProjectWorktree,
+    ProtocolErrorCode, ProtocolMethod, ProtocolRequest, ProtocolResponse, ProtocolResult,
+    RemoteInfo, RemoteProvider, SharedServiceKind, SnapshotFreshness, SwapUsage, SystemSnapshot,
+    WorkingTreeStatus,
 };
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -68,6 +75,8 @@ impl Drop for TempSocket {
 #[derive(Clone)]
 enum FakeBehavior {
     Success(HostSnapshot),
+    Containers(ContainerSnapshot),
+    InfrastructureUnsupported(HostSnapshot),
     LegacyCollector(HostSnapshot),
     Malformed,
     Oversized,
@@ -160,6 +169,47 @@ async fn handle_fake_connection(mut stream: UnixStream, behavior: FakeBehavior) 
                 Some(ProtocolMethod::GetOpenspec) => {
                     ProtocolResponse::ok_openspec(request_id.unwrap_or_default(), sample_openspec())
                 }
+                Some(ProtocolMethod::GetSystem) => {
+                    ProtocolResponse::ok_system(request_id.unwrap_or_default(), sample_system())
+                }
+                Some(ProtocolMethod::GetContainers) => ProtocolResponse::ok_containers(
+                    request_id.unwrap_or_default(),
+                    sample_containers(),
+                ),
+                _ => ProtocolResponse::ok(request_id.unwrap_or_default(), snapshot),
+            };
+            write_protocol_response(&mut stream, &response).await;
+        }
+        FakeBehavior::Containers(containers) => {
+            let response = match method {
+                Some(ProtocolMethod::GetContainers) => {
+                    ProtocolResponse::ok_containers(request_id.unwrap_or_default(), containers)
+                }
+                Some(ProtocolMethod::GetSystem) => {
+                    ProtocolResponse::ok_system(request_id.unwrap_or_default(), sample_system())
+                }
+                _ => ProtocolResponse::ok(request_id.unwrap_or_default(), sample_snapshot()),
+            };
+            write_protocol_response(&mut stream, &response).await;
+        }
+        FakeBehavior::InfrastructureUnsupported(snapshot) => {
+            let response = match method {
+                Some(ProtocolMethod::GetSystem) | Some(ProtocolMethod::GetContainers) => {
+                    ProtocolResponse::error(
+                        request_id,
+                        ProtocolErrorCode::UnsupportedMethod,
+                        "infrastructure methods are unavailable",
+                    )
+                }
+                Some(ProtocolMethod::GetProjects) => {
+                    ProtocolResponse::ok_projects(request_id.unwrap_or_default(), sample_projects())
+                }
+                Some(ProtocolMethod::GetAgents) => {
+                    ProtocolResponse::ok_agents(request_id.unwrap_or_default(), sample_agents())
+                }
+                Some(ProtocolMethod::GetOpenspec) => {
+                    ProtocolResponse::ok_openspec(request_id.unwrap_or_default(), sample_openspec())
+                }
                 _ => ProtocolResponse::ok(request_id.unwrap_or_default(), snapshot),
             };
             write_protocol_response(&mut stream, &response).await;
@@ -181,6 +231,16 @@ async fn handle_fake_connection(mut stream: UnixStream, behavior: FakeBehavior) 
                     ProtocolErrorCode::UnsupportedMethod,
                     "unsupported method \"get_openspec\"",
                 ),
+                Some(ProtocolMethod::GetSystem) => ProtocolResponse::error(
+                    request_id,
+                    ProtocolErrorCode::UnsupportedMethod,
+                    "unsupported method \"get_system\"",
+                ),
+                Some(ProtocolMethod::GetContainers) => ProtocolResponse::error(
+                    request_id,
+                    ProtocolErrorCode::UnsupportedMethod,
+                    "unsupported method \"get_containers\"",
+                ),
                 _ => ProtocolResponse::ok(request_id.unwrap_or_default(), snapshot),
             };
             write_protocol_response(&mut stream, &response).await;
@@ -200,10 +260,12 @@ async fn handle_fake_connection(mut stream: UnixStream, behavior: FakeBehavior) 
                 protocol_version: version,
                 request_id,
                 result: ProtocolResult::Ok {
-                    snapshot: Some(sample_snapshot()),
+                    snapshot: Some(Box::new(sample_snapshot())),
                     projects: None,
                     agents: None,
                     openspec: None,
+                    system: None,
+                    containers: None,
                 },
             };
             write_protocol_response(&mut stream, &response).await;
@@ -233,6 +295,94 @@ fn sample_snapshot() -> HostSnapshot {
         os_name: "Test Linux".to_owned(),
         os_version: Some("1".to_owned()),
         uptime_seconds: 42,
+    }
+}
+
+fn sample_system() -> SystemSnapshot {
+    SystemSnapshot {
+        host: sample_snapshot(),
+        sample_started_at_unix_ms: 1_699_999_999_900,
+        sample_completed_at_unix_ms: 1_700_000_000_000,
+        cpu: CpuMetrics {
+            model: Some("Fixture CPU".to_owned()),
+            logical_cores: MetricValue::available(4),
+            usage_percent: MetricValue::available(25.0),
+            load_averages: MetricValue::available(LoadAverages {
+                one: 0.25,
+                five: 0.5,
+                fifteen: 0.75,
+            }),
+        },
+        memory: MetricValue::available(MemoryUsage {
+            total_bytes: 4_000,
+            available_bytes: 1_000,
+            used_bytes: 3_000,
+            used_percent: 75.0,
+        }),
+        swap: MetricValue::available(SwapUsage {
+            total_bytes: 0,
+            free_bytes: 0,
+            used_bytes: 0,
+            used_percent: MetricValue::unavailable(
+                MetricStatus::NotApplicable,
+                "swap is not configured",
+            ),
+        }),
+        temperature_celsius: MetricValue::unavailable(
+            MetricStatus::Unsupported,
+            "no supported sensor",
+        ),
+        mounts: vec![MountMetrics {
+            path: "/".to_owned(),
+            usage: MetricValue::available(DiskUsage {
+                total_bytes: 10_000,
+                available_bytes: 2_500,
+                used_bytes: 7_500,
+                used_percent: 75.0,
+            }),
+        }],
+        truncated: false,
+    }
+}
+
+fn sample_containers() -> ContainerSnapshot {
+    sample_containers_with_status(DockerStatus::Disabled)
+}
+
+fn sample_containers_with_status(status: DockerStatus) -> ContainerSnapshot {
+    ContainerSnapshot {
+        collected_at_unix_ms: 1_700_000_000_000,
+        environment: CollectionEnvironment::Host,
+        docker: DockerAvailability {
+            status,
+            reason: Some("fixture Docker state".to_owned()),
+        },
+        containers: Vec::new(),
+        truncated: false,
+    }
+}
+
+fn sample_populated_containers() -> ContainerSnapshot {
+    ContainerSnapshot {
+        containers: vec![ContainerRecord {
+            id: "0123456789abcdef".to_owned(),
+            name: "shared-postgres".to_owned(),
+            image: "postgres:18".to_owned(),
+            state: ContainerState::Running,
+            health: ContainerHealth::Healthy,
+            created_at_unix_ms: Some(1_699_999_000_000),
+            uptime_seconds: Some(1_100),
+            devcontainer: true,
+            shared_service: Some(SharedServiceKind::PostgreSql),
+            statistics: ContainerStatistics {
+                sampled_at_unix_ms: Some(1_700_000_000_000),
+                cpu_percent: MetricValue::available(125.0),
+                memory_used_bytes: MetricValue::available(750),
+                memory_limit_bytes: MetricValue::available(2_000),
+                memory_usage_percent: MetricValue::available(37.5),
+            },
+        }],
+        ..sample_containers_with_status(DockerStatus::Available)
     }
 }
 
@@ -340,6 +490,21 @@ fn sample_agents() -> AgentMonitoringSnapshot {
         }],
         truncated: false,
     }
+}
+
+async fn get_json_from(router: axum::Router, uri: &str) -> (StatusCode, Value) {
+    get_json(router, uri).await
+}
+
+fn infrastructure_router(system: SystemCache, containers: ContainerCache) -> axum::Router {
+    app_with_infrastructure_caches(
+        CollectorCache::new(Duration::from_secs(30)),
+        ProjectCache::new(Duration::from_secs(30)),
+        AgentCache::new(Duration::from_secs(30)),
+        OpenSpecCache::new(Duration::from_secs(30)),
+        system,
+        containers,
+    )
 }
 
 async fn get_json(router: axum::Router, uri: &str) -> (StatusCode, Value) {
@@ -551,6 +716,388 @@ async fn background_refresh_task_connects_and_stops_on_abort() {
     handle.abort();
     let _ = handle.await;
     server.stop().await;
+}
+
+#[tokio::test]
+async fn all_refresh_domains_start_independently_and_stop_on_shutdown() {
+    let server = FakeServer::start(
+        "all-refresh-domains",
+        FakeBehavior::InfrastructureUnsupported(sample_snapshot()),
+    )
+    .await;
+    let client = CollectorClient::new(server.path(), Duration::from_millis(100));
+    let collector = CollectorCache::new(Duration::from_secs(30));
+    let projects = ProjectCache::new(Duration::from_secs(30));
+    let agents = AgentCache::new(Duration::from_secs(30));
+    let openspec = OpenSpecCache::new(Duration::from_secs(30));
+    let system = SystemCache::new(Duration::from_secs(30));
+    let containers = ContainerCache::new(Duration::from_secs(30));
+    let interval = Duration::from_millis(10);
+    let handles = vec![
+        spawn_refresh_task(client.clone(), collector.clone(), interval),
+        spawn_project_refresh_task(client.clone(), projects.clone(), interval),
+        spawn_agent_refresh_task(client.clone(), agents.clone(), interval),
+        spawn_openspec_refresh_task(client.clone(), openspec.clone(), interval),
+        spawn_system_refresh_task(client.clone(), system.clone(), interval),
+        spawn_container_refresh_task(client, containers.clone(), interval),
+    ];
+
+    let mut ready = false;
+    for _ in 0..100 {
+        if collector.status().await.collector.connected
+            && projects.status().await.collector.connected
+            && agents.status().await.collector.connected
+            && openspec.status().await.collector.connected
+            && system.status().await.collector.last_error.is_some()
+            && containers.status().await.collector.last_error.is_some()
+        {
+            ready = true;
+            break;
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+    assert!(ready, "all refresh domains attempted independently");
+    assert!(!system.status().await.collector.connected);
+    assert!(!containers.status().await.collector.connected);
+
+    let router =
+        app_with_infrastructure_caches(collector, projects, agents, openspec, system, containers);
+    for uri in ["/api/projects", "/api/agents", "/api/openspec"] {
+        let (status, body) = get_json(router.clone(), uri).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body["collector"]["connected"].as_bool().unwrap());
+        assert!(body["snapshot"].is_object());
+    }
+    for uri in ["/api/system", "/api/containers"] {
+        let (status, body) = get_json(router.clone(), uri).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!body["collector"]["connected"].as_bool().unwrap());
+        assert!(body["snapshot"].is_null());
+    }
+
+    for handle in handles {
+        handle.abort();
+        let _ = handle.await;
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn client_fetches_infrastructure_and_surfaces_all_failure_modes() {
+    let success = FakeServer::start(
+        "infrastructure-client-success",
+        FakeBehavior::Success(sample_snapshot()),
+    )
+    .await;
+    let client = CollectorClient::new(success.path(), Duration::from_millis(300));
+    let system = client.fetch_system().await.expect("system fetch succeeds");
+    assert_eq!(system.cpu.usage_percent.value, Some(25.0));
+    assert_eq!(system.host.environment, CollectionEnvironment::Container);
+    let containers = client
+        .fetch_containers()
+        .await
+        .expect("containers fetch succeeds");
+    assert_eq!(containers.docker.status, DockerStatus::Disabled);
+    let host = client
+        .fetch_snapshot()
+        .await
+        .expect("legacy fetch still works");
+    assert_eq!(host.hostname, "container-test-host");
+    success.stop().await;
+
+    let legacy = FakeServer::start(
+        "infrastructure-client-legacy",
+        FakeBehavior::LegacyCollector(sample_snapshot()),
+    )
+    .await;
+    let client = CollectorClient::new(legacy.path(), Duration::from_millis(300));
+    for error in [
+        client.fetch_system().await.expect_err("system unsupported"),
+        client
+            .fetch_containers()
+            .await
+            .expect_err("containers unsupported"),
+    ] {
+        assert!(matches!(
+            error,
+            CollectorClientError::Protocol {
+                code: ProtocolErrorCode::UnsupportedMethod,
+                ..
+            }
+        ));
+    }
+    legacy.stop().await;
+
+    let malformed =
+        FakeServer::start("infrastructure-client-malformed", FakeBehavior::Malformed).await;
+    let client = CollectorClient::new(malformed.path(), Duration::from_millis(300));
+    assert!(matches!(
+        client.fetch_system().await.expect_err("malformed system"),
+        CollectorClientError::InvalidResponse(_)
+    ));
+    assert!(matches!(
+        client
+            .fetch_containers()
+            .await
+            .expect_err("malformed containers"),
+        CollectorClientError::InvalidResponse(_)
+    ));
+    malformed.stop().await;
+
+    let oversized =
+        FakeServer::start("infrastructure-client-oversized", FakeBehavior::Oversized).await;
+    let client = CollectorClient::new(oversized.path(), Duration::from_millis(300));
+    assert!(matches!(
+        client.fetch_system().await.expect_err("oversized system"),
+        CollectorClientError::ResponseTooLarge
+    ));
+    assert!(matches!(
+        client
+            .fetch_containers()
+            .await
+            .expect_err("oversized containers"),
+        CollectorClientError::ResponseTooLarge
+    ));
+    oversized.stop().await;
+
+    let silent = FakeServer::start(
+        "infrastructure-client-timeout",
+        FakeBehavior::Silent(Duration::from_millis(500)),
+    )
+    .await;
+    let client = CollectorClient::new(silent.path(), Duration::from_millis(30));
+    assert!(matches!(
+        client.fetch_system().await.expect_err("system timeout"),
+        CollectorClientError::Timeout
+    ));
+    assert!(matches!(
+        client
+            .fetch_containers()
+            .await
+            .expect_err("containers timeout"),
+        CollectorClientError::Timeout
+    ));
+    silent.stop().await;
+}
+
+#[tokio::test]
+async fn system_api_reports_fresh_stale_disconnected_and_partial_metrics() {
+    let (status, body) = get_json(app(), "/api/system").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["freshness"], "unavailable");
+    assert!(body["snapshot"].is_null());
+
+    let server = FakeServer::start(
+        "system-api-success",
+        FakeBehavior::Success(sample_snapshot()),
+    )
+    .await;
+    let client = CollectorClient::new(server.path(), Duration::from_millis(300));
+    let system_cache = SystemCache::new(Duration::from_secs(30));
+    refresh_system_once(&client, &system_cache).await;
+    let router = app_with_system_cache(
+        CollectorCache::new(Duration::from_secs(30)),
+        ProjectCache::new(Duration::from_secs(30)),
+        AgentCache::new(Duration::from_secs(30)),
+        OpenSpecCache::new(Duration::from_secs(30)),
+        system_cache.clone(),
+    );
+    let (status, body) = get_json_from(router.clone(), "/api/system").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body["collector"]["connected"].as_bool().unwrap());
+    assert_eq!(body["freshness"], "fresh");
+    assert_eq!(body["snapshot"]["environment"], "container");
+    assert_eq!(
+        body["snapshot"]["sample_started_at_unix_ms"],
+        1_699_999_999_900_u64
+    );
+    assert_eq!(body["snapshot"]["cpu"]["usage_percent"]["value"], 25.0);
+    assert_eq!(
+        body["snapshot"]["temperature_celsius"]["status"],
+        "unsupported"
+    );
+    assert!(body["snapshot"]["temperature_celsius"]["value"].is_null());
+
+    let (status, projects) = get_json_from(router.clone(), "/api/projects").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(projects["freshness"], "unavailable");
+    let (status, agents) = get_json_from(router.clone(), "/api/agents").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(agents["freshness"], "unavailable");
+    let (status, openspec) = get_json_from(router.clone(), "/api/openspec").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(openspec["freshness"], "unavailable");
+
+    server.stop().await;
+    refresh_system_once(&client, &system_cache).await;
+    let (status, body) = get_json_from(router.clone(), "/api/system").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!body["collector"]["connected"].as_bool().unwrap());
+    assert!(body["collector"]["last_error"].is_string());
+    assert_eq!(body["snapshot"]["cpu"]["usage_percent"]["value"], 25.0);
+
+    let old_cache = SystemCache::new(Duration::from_secs(1));
+    old_cache
+        .record_success_at(sample_system(), SystemTime::now() - Duration::from_secs(10))
+        .await;
+    let stale_router = app_with_system_cache(
+        CollectorCache::new(Duration::from_secs(30)),
+        ProjectCache::new(Duration::from_secs(30)),
+        AgentCache::new(Duration::from_secs(30)),
+        OpenSpecCache::new(Duration::from_secs(30)),
+        old_cache,
+    );
+    let (status, body) = get_json_from(stale_router, "/api/system").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["freshness"], "stale");
+    assert!(
+        body["snapshot_age_seconds"]
+            .as_u64()
+            .is_some_and(|age| age >= 10)
+    );
+}
+
+#[tokio::test]
+async fn system_refresh_isolates_timeout_malformed_and_unsupported_failures() {
+    for (label, behavior) in [
+        (
+            "system-refresh-timeout",
+            FakeBehavior::Silent(Duration::from_millis(500)),
+        ),
+        ("system-refresh-malformed", FakeBehavior::Malformed),
+        (
+            "system-refresh-unsupported",
+            FakeBehavior::LegacyCollector(sample_snapshot()),
+        ),
+    ] {
+        let server = FakeServer::start(label, behavior).await;
+        let cache = SystemCache::new(Duration::from_secs(30));
+        let client = CollectorClient::new(server.path(), Duration::from_millis(30));
+        refresh_system_once(&client, &cache).await;
+        let status = cache.status().await;
+        assert!(!status.collector.connected);
+        assert!(status.collector.last_error.is_some());
+        assert_eq!(status.freshness, SnapshotFreshness::Unavailable);
+        server.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn containers_api_distinguishes_docker_states_from_collector_failures() {
+    let (status, body) = get_json(app(), "/api/containers").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["freshness"], "unavailable");
+    assert!(body["snapshot"].is_null());
+
+    for (docker_status, expected) in [
+        (DockerStatus::Disabled, "disabled"),
+        (DockerStatus::Unsupported, "unsupported"),
+        (DockerStatus::Unavailable, "unavailable"),
+    ] {
+        let server = FakeServer::start(
+            "containers-api-docker-state",
+            FakeBehavior::Containers(sample_containers_with_status(docker_status)),
+        )
+        .await;
+        let cache = ContainerCache::new(Duration::from_secs(30));
+        let client = CollectorClient::new(server.path(), Duration::from_millis(300));
+        refresh_containers_once(&client, &cache).await;
+        let router = infrastructure_router(SystemCache::new(Duration::from_secs(30)), cache);
+        let (status, body) = get_json_from(router, "/api/containers").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body["collector"]["connected"].as_bool().unwrap());
+        assert_eq!(body["freshness"], "fresh");
+        assert_eq!(body["snapshot"]["docker"]["status"], expected);
+        assert_eq!(body["snapshot"]["environment"], "host");
+        server.stop().await;
+    }
+
+    let server = FakeServer::start(
+        "containers-api-disconnect",
+        FakeBehavior::Containers(sample_populated_containers()),
+    )
+    .await;
+    let cache = ContainerCache::new(Duration::from_secs(30));
+    let client = CollectorClient::new(server.path(), Duration::from_millis(300));
+    refresh_containers_once(&client, &cache).await;
+    let router = infrastructure_router(SystemCache::new(Duration::from_secs(30)), cache.clone());
+    let (status, body) = get_json_from(router.clone(), "/api/containers").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["snapshot"]["docker"]["status"], "available");
+    assert_eq!(body["snapshot"]["containers"][0]["state"], "running");
+    assert_eq!(body["snapshot"]["containers"][0]["health"], "healthy");
+    assert_eq!(
+        body["snapshot"]["containers"][0]["shared_service"],
+        "postgresql"
+    );
+    assert_eq!(
+        body["snapshot"]["containers"][0]["statistics"]["cpu_percent"]["value"],
+        125.0
+    );
+    let encoded = serde_json::to_string(&body).unwrap();
+    for forbidden in [
+        "environment_variables",
+        "mounts",
+        "logs",
+        "labels",
+        "secrets",
+    ] {
+        assert!(!encoded.contains(forbidden));
+    }
+    let (status, system) = get_json_from(router.clone(), "/api/system").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(system["freshness"], "unavailable");
+    let (status, projects) = get_json_from(router.clone(), "/api/projects").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(projects["freshness"], "unavailable");
+
+    server.stop().await;
+    refresh_containers_once(&client, &cache).await;
+    let (_, body) = get_json_from(router.clone(), "/api/containers").await;
+    assert!(!body["collector"]["connected"].as_bool().unwrap());
+    assert!(body["collector"]["last_error"].is_string());
+    assert_eq!(body["snapshot"]["containers"][0]["name"], "shared-postgres");
+
+    let old_cache = ContainerCache::new(Duration::from_secs(1));
+    old_cache
+        .record_success_at(
+            sample_populated_containers(),
+            SystemTime::now() - Duration::from_secs(10),
+        )
+        .await;
+    let stale_router = infrastructure_router(SystemCache::new(Duration::from_secs(30)), old_cache);
+    let (_, body) = get_json_from(stale_router, "/api/containers").await;
+    assert_eq!(body["freshness"], "stale");
+    assert!(
+        body["snapshot_age_seconds"]
+            .as_u64()
+            .is_some_and(|age| age >= 10)
+    );
+}
+
+#[tokio::test]
+async fn container_refresh_isolates_timeout_malformed_and_unsupported_failures() {
+    for (label, behavior) in [
+        (
+            "container-refresh-timeout",
+            FakeBehavior::Silent(Duration::from_millis(500)),
+        ),
+        ("container-refresh-malformed", FakeBehavior::Malformed),
+        (
+            "container-refresh-unsupported",
+            FakeBehavior::LegacyCollector(sample_snapshot()),
+        ),
+    ] {
+        let server = FakeServer::start(label, behavior).await;
+        let cache = ContainerCache::new(Duration::from_secs(30));
+        let client = CollectorClient::new(server.path(), Duration::from_millis(30));
+        refresh_containers_once(&client, &cache).await;
+        let status = cache.status().await;
+        assert!(!status.collector.connected);
+        assert!(status.collector.last_error.is_some());
+        assert_eq!(status.freshness, SnapshotFreshness::Unavailable);
+        server.stop().await;
+    }
 }
 
 #[tokio::test]

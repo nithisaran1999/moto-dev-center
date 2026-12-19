@@ -25,7 +25,7 @@ Shared snapshot, status, protocol request/response, provenance, and error models
 - **THEN** both use the shared types from `crates/core` and the round trip preserves all fields
 
 ### Requirement: Read-only basic host information collection
-The collector SHALL use only read-only local reads confined to fixed system paths, explicitly configured project roots, discovered workspace OpenSpec files, and the explicitly configured agent bridge directory. It MUST NOT execute the OpenSpec CLI, shell commands, or external programs, use the network, modify repositories or OpenSpec files, access Docker or host tmux sockets, query Workmux/tmux, or read Pi session transcripts, prompts, credentials, or model output.
+The collector SHALL use only read-only fixed system paths, configured mount/project roots, discovered OpenSpec metadata, the configured agent bridge, and explicitly enabled native-host allowlisted Docker GETs. It MUST NOT execute external programs, use general network access, mutate repositories/OpenSpec/Docker, access tmux, or read Pi private content. Docker MUST be disabled by default and forbidden with container provenance outside test-injected mocks.
 
 #### Scenario: Snapshot contains basic host information
 - **WHEN** the collector serves a snapshot request on a supported Linux environment
@@ -43,8 +43,12 @@ The collector SHALL use only read-only local reads confined to fixed system path
 - **WHEN** the collector serves an OpenSpec request
 - **THEN** it reads only bounded metadata from known OpenSpec paths inside discovered authorized workspaces, never arbitrary files, task descriptions, specification contents, or external command output
 
+#### Scenario: Docker reads stay confined
+- **WHEN** the collector serves a container request with native-host Docker monitoring enabled
+- **THEN** it uses only allowlisted read-only Docker API operations and never exposes sensitive metadata or performs container control
+
 ### Requirement: Host and container provenance
-Every host, project, agent, and OpenSpec snapshot SHALL include provenance identifying whether collection ran in `host` or `container` context. Container execution SHALL be detected from standard container markers so development and test data inside the DevContainer is clearly distinguishable from real host data.
+Every host, project, agent, OpenSpec, system, and container snapshot SHALL include provenance identifying whether collection ran in `host` or `container` context. Container execution SHALL be detected from standard container markers so development and test data inside the DevContainer is clearly distinguishable from real host data.
 
 #### Scenario: Container data is marked as container
 - **WHEN** the collector runs inside the DevContainer
@@ -78,7 +82,7 @@ The collector and API SHALL communicate using version 1 of a versioned JSON prot
 - **THEN** the collector responds with a structured unsupported-version error and does not return a snapshot
 
 ### Requirement: Protocol size limits
-The protocol SHALL define a maximum request size and maximum response size. The collector SHALL reject requests exceeding the maximum request size without unbounded reading, and clients SHALL reject responses exceeding the maximum response size. Oversized project, agent, or OpenSpec snapshots SHALL be deterministically trimmed and marked truncated so valid partial data fits the response limit.
+The protocol SHALL define a maximum request size and maximum response size. The collector SHALL reject requests exceeding the maximum request size without unbounded reading, and clients SHALL reject responses exceeding the maximum response size. Oversized project, agent, OpenSpec, system mount, or container snapshots SHALL be deterministically trimmed and marked truncated so valid partial data fits the response limit.
 
 #### Scenario: Oversized request is rejected
 - **WHEN** a client sends a request larger than the configured protocol maximum
@@ -91,6 +95,10 @@ The protocol SHALL define a maximum request size and maximum response size. The 
 #### Scenario: Oversized OpenSpec snapshot is trimmed
 - **WHEN** an OpenSpec snapshot exceeds the protocol response size limit
 - **THEN** the collector returns a valid snapshot with trailing changes removed and `truncated: true`
+
+#### Scenario: Oversized system or container snapshot is trimmed
+- **WHEN** configured mounts or containers make a system or container response exceed the protocol size limit
+- **THEN** the collector removes trailing entries deterministically, marks the snapshot truncated, and returns a valid bounded response
 
 ### Requirement: Protocol timeouts
 The collector SHALL enforce bounded I/O timeouts for each connection, and the API client SHALL enforce a bounded request timeout. A connection that fails to complete a request within its timeout SHALL be closed without blocking other requests.
@@ -129,11 +137,11 @@ The collector SHALL emit structured logs for startup configuration, socket bindi
 - **THEN** structured logs record the startup, request outcome, error, and shutdown events
 
 ### Requirement: Collector integration tests
-The collector crate SHALL include automated integration tests using real Unix domain sockets in temporary directories and temporary Git repository fixtures covering successful host, project, agent, and OpenSpec requests, compatibility, client disconnection, server or client timeout behavior, and invalid requests.
+The collector crate SHALL include automated integration tests using real Unix domain sockets in temporary directories, temporary Git repository fixtures, fixed system-source fixtures, and a mock Docker API Unix socket covering successful host, project, agent, OpenSpec, system, and container requests, compatibility, client disconnection, server or client timeout behavior, and invalid requests.
 
 #### Scenario: Collector integration tests cover failure modes
 - **WHEN** the collector integration test suite runs
-- **THEN** it verifies successful host, project, agent, and OpenSpec exchanges plus disconnection, timeout, malformed request, unsupported version, unknown method, and oversized request handling
+- **THEN** it verifies successful exchanges for every method plus disconnection, timeout, malformed request, unsupported version, unknown method, oversized request, partial metric availability, Docker-disabled/unavailable behavior, and sensitive-data exclusion without requiring a real Docker daemon
 
 ### Requirement: OpenSpec shared snapshot contracts
 The collector and API SHALL share OpenSpec snapshot, change metadata, task progress, lifecycle state, project/worktree association, and OpenSpec status response contracts from `crates/core` rather than duplicating them per crate. OpenSpec change records MUST contain only metadata and counts, never task or specification text.

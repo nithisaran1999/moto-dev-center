@@ -16,10 +16,11 @@ use tokio::task::JoinSet;
 use tokio::time::timeout;
 
 use crate::agents::AgentMonitoringConfig;
+use crate::config::{DockerConfig, SystemConfig};
 use crate::discovery::ProjectDiscoveryConfig;
 use crate::openspec::OpenSpecCollectionConfig;
 use crate::protocol::{
-    ReadLineError, encode_response, log_response, process_request_with_all_configs,
+    ReadLineError, encode_response, log_response, process_request_with_infrastructure,
     read_bounded_line,
 };
 
@@ -43,6 +44,10 @@ pub struct ServerConfig {
     pub agent_monitoring: AgentMonitoringConfig,
     /// OpenSpec collection configuration applied to OpenSpec requests.
     pub openspec_collection: OpenSpecCollectionConfig,
+    /// System resource collection configuration.
+    pub system_collection: SystemConfig,
+    /// Docker inventory collection configuration.
+    pub docker_collection: DockerConfig,
 }
 
 impl ServerConfig {
@@ -56,6 +61,8 @@ impl ServerConfig {
             project_discovery: ProjectDiscoveryConfig::default(),
             agent_monitoring: AgentMonitoringConfig::default(),
             openspec_collection: OpenSpecCollectionConfig::default(),
+            system_collection: SystemConfig::default(),
+            docker_collection: DockerConfig::default(),
         }
     }
 
@@ -84,6 +91,20 @@ impl ServerConfig {
     #[must_use]
     pub fn with_agent_monitoring(mut self, agent_monitoring: AgentMonitoringConfig) -> Self {
         self.agent_monitoring = agent_monitoring;
+        self
+    }
+
+    /// Configure Docker inventory collection.
+    #[must_use]
+    pub fn with_docker_collection(mut self, docker_collection: DockerConfig) -> Self {
+        self.docker_collection = docker_collection;
+        self
+    }
+
+    /// Configure system resource collection.
+    #[must_use]
+    pub fn with_system_collection(mut self, system_collection: SystemConfig) -> Self {
+        self.system_collection = system_collection;
         self
     }
 
@@ -163,6 +184,8 @@ pub struct CollectorServer {
     project_discovery: ProjectDiscoveryConfig,
     agent_monitoring: AgentMonitoringConfig,
     openspec_collection: OpenSpecCollectionConfig,
+    system_collection: SystemConfig,
+    docker_collection: DockerConfig,
 }
 
 impl CollectorServer {
@@ -259,6 +282,8 @@ impl CollectorServer {
             project_discovery: config.project_discovery.clone(),
             agent_monitoring: config.agent_monitoring.clone(),
             openspec_collection: config.openspec_collection.clone(),
+            system_collection: config.system_collection.clone(),
+            docker_collection: config.docker_collection.clone(),
         })
     }
 
@@ -281,6 +306,8 @@ impl CollectorServer {
             project_discovery,
             agent_monitoring,
             openspec_collection,
+            system_collection,
+            docker_collection,
         } = self;
         let mut tasks = JoinSet::new();
         let mut shutdown = std::pin::pin!(shutdown);
@@ -300,6 +327,8 @@ impl CollectorServer {
                                 project_discovery.clone(),
                                 agent_monitoring.clone(),
                                 openspec_collection.clone(),
+                                system_collection.clone(),
+                                docker_collection.clone(),
                             ));
                         }
                         Err(error) => {
@@ -349,6 +378,8 @@ async fn handle_connection(
     project_discovery: ProjectDiscoveryConfig,
     agent_monitoring: AgentMonitoringConfig,
     openspec_collection: OpenSpecCollectionConfig,
+    system_collection: SystemConfig,
+    docker_collection: DockerConfig,
 ) {
     match timeout(
         io_timeout,
@@ -357,6 +388,8 @@ async fn handle_connection(
             &project_discovery,
             &agent_monitoring,
             &openspec_collection,
+            &system_collection,
+            &docker_collection,
         ),
     )
     .await
@@ -396,6 +429,8 @@ async fn handle_connection_inner(
     project_discovery: &ProjectDiscoveryConfig,
     agent_monitoring: &AgentMonitoringConfig,
     openspec_collection: &OpenSpecCollectionConfig,
+    system_collection: &SystemConfig,
+    docker_collection: &DockerConfig,
 ) -> Result<(), ConnectionError> {
     let request_bytes = match read_bounded_line(stream, MAX_REQUEST_BYTES).await {
         Ok(bytes) => bytes,
@@ -417,12 +452,15 @@ async fn handle_connection_inner(
         Err(ReadLineError::Io(error)) => return Err(ConnectionError::Io(error)),
     };
 
-    let response = process_request_with_all_configs(
+    let response = process_request_with_infrastructure(
         &request_bytes,
         project_discovery,
         agent_monitoring,
         openspec_collection,
-    );
+        system_collection,
+        docker_collection,
+    )
+    .await;
     log_response(&response);
     write_response(stream, &response).await
 }

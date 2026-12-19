@@ -408,6 +408,395 @@ pub struct AgentsStatusResponse {
     pub snapshot: Option<AgentMonitoringSnapshot>,
 }
 
+/// Availability of an individual metric or related metric group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MetricStatus {
+    /// The value was collected successfully.
+    Available,
+    /// A supported metric could not be collected.
+    Unavailable,
+    /// The metric is not supported in this environment.
+    Unsupported,
+    /// The metric does not apply, such as swap usage without swap.
+    NotApplicable,
+}
+
+/// A metric value paired with its explicit availability.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct MetricValue<T> {
+    /// Collected value, absent unless available.
+    pub value: Option<T>,
+    /// Metric availability state.
+    pub status: MetricStatus,
+    /// Sanitized explanation for a non-available value.
+    pub reason: Option<String>,
+}
+
+/// Validates values before they can be serialized as available metrics.
+#[doc(hidden)]
+pub trait MetricValueValidation {
+    /// Whether this value is valid and finite where applicable.
+    fn is_valid_metric(&self) -> bool;
+}
+
+macro_rules! impl_valid_integer_metric {
+    ($($kind:ty),+ $(,)?) => {
+        $(
+            impl MetricValueValidation for $kind {
+                fn is_valid_metric(&self) -> bool {
+                    true
+                }
+            }
+        )+
+    };
+}
+
+impl_valid_integer_metric!(u8, u16, u32, u64, usize, i8, i16, i32, i64);
+
+impl MetricValueValidation for f64 {
+    fn is_valid_metric(&self) -> bool {
+        self.is_finite()
+    }
+}
+
+impl MetricValueValidation for f32 {
+    fn is_valid_metric(&self) -> bool {
+        self.is_finite()
+    }
+}
+
+impl<T> Serialize for MetricValue<T>
+where
+    T: Serialize + MetricValueValidation,
+{
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::{Error as _, SerializeStruct as _};
+
+        if self
+            .value
+            .as_ref()
+            .is_some_and(|value| !value.is_valid_metric())
+        {
+            return Err(S::Error::custom("metric value is not finite or valid"));
+        }
+        if self.status == MetricStatus::Available && self.value.is_none() {
+            return Err(S::Error::custom("available metric has no value"));
+        }
+        if self.status != MetricStatus::Available && self.value.is_some() {
+            return Err(S::Error::custom("unavailable metric has a value"));
+        }
+
+        let mut state = serializer.serialize_struct("MetricValue", 3)?;
+        state.serialize_field("value", &self.value)?;
+        state.serialize_field("status", &self.status)?;
+        state.serialize_field("reason", &self.reason)?;
+        state.end()
+    }
+}
+
+impl<T> MetricValue<T> {
+    /// Construct an available metric.
+    #[must_use]
+    pub fn available(value: T) -> Self {
+        Self {
+            value: Some(value),
+            status: MetricStatus::Available,
+            reason: None,
+        }
+    }
+
+    /// Construct a metric with no value and an explicit state.
+    #[must_use]
+    pub fn unavailable(status: MetricStatus, reason: impl Into<String>) -> Self {
+        Self {
+            value: None,
+            status,
+            reason: Some(reason.into()),
+        }
+    }
+}
+
+/// System load averages over the standard three intervals.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct LoadAverages {
+    /// One-minute load average.
+    pub one: f64,
+    /// Five-minute load average.
+    pub five: f64,
+    /// Fifteen-minute load average.
+    pub fifteen: f64,
+}
+
+impl MetricValueValidation for LoadAverages {
+    fn is_valid_metric(&self) -> bool {
+        self.one.is_finite() && self.five.is_finite() && self.fifteen.is_finite()
+    }
+}
+
+/// CPU identity, utilization, and load measurements.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CpuMetrics {
+    /// CPU model name when exposed by the kernel.
+    pub model: Option<String>,
+    /// Number of logical CPUs.
+    pub logical_cores: MetricValue<u32>,
+    /// Overall utilization measured across a counter delta.
+    pub usage_percent: MetricValue<f64>,
+    /// Load averages; these are not a utilization percentage.
+    pub load_averages: MetricValue<LoadAverages>,
+}
+
+/// Physical memory measurements in bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct MemoryUsage {
+    /// Total physical memory.
+    pub total_bytes: u64,
+    /// Memory available for new workloads without swapping.
+    pub available_bytes: u64,
+    /// Derived total minus available memory.
+    pub used_bytes: u64,
+    /// Derived used percentage of total memory.
+    pub used_percent: f64,
+}
+
+impl MetricValueValidation for MemoryUsage {
+    fn is_valid_metric(&self) -> bool {
+        self.used_percent.is_finite()
+    }
+}
+
+/// Swap measurements in bytes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SwapUsage {
+    /// Total configured swap.
+    pub total_bytes: u64,
+    /// Free swap.
+    pub free_bytes: u64,
+    /// Derived used swap.
+    pub used_bytes: u64,
+    /// Used percentage, or not applicable when no swap is configured.
+    pub used_percent: MetricValue<f64>,
+}
+
+impl MetricValueValidation for SwapUsage {
+    fn is_valid_metric(&self) -> bool {
+        self.used_percent
+            .value
+            .is_none_or(|value| value.is_finite())
+    }
+}
+
+/// Capacity measurements for one configured mount point.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct DiskUsage {
+    /// Total filesystem capacity.
+    pub total_bytes: u64,
+    /// Capacity available to unprivileged processes.
+    pub available_bytes: u64,
+    /// Derived used capacity.
+    pub used_bytes: u64,
+    /// Derived used percentage of total capacity.
+    pub used_percent: f64,
+}
+
+impl MetricValueValidation for DiskUsage {
+    fn is_valid_metric(&self) -> bool {
+        self.used_percent.is_finite()
+    }
+}
+
+/// Disk measurements and availability for a configured path.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MountMetrics {
+    /// Configured absolute mount path.
+    pub path: String,
+    /// Capacity values or an availability failure.
+    pub usage: MetricValue<DiskUsage>,
+}
+
+/// Read-only system resource snapshot.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SystemSnapshot {
+    /// Basic identity and provenance collected with this resource sample.
+    #[serde(flatten)]
+    pub host: HostSnapshot,
+    /// Resource sampling start in milliseconds since the Unix epoch.
+    pub sample_started_at_unix_ms: u64,
+    /// Resource sampling completion in milliseconds since the Unix epoch.
+    pub sample_completed_at_unix_ms: u64,
+    /// CPU identity and utilization.
+    pub cpu: CpuMetrics,
+    /// Physical memory usage.
+    pub memory: MetricValue<MemoryUsage>,
+    /// Swap usage.
+    pub swap: MetricValue<SwapUsage>,
+    /// Supported CPU temperature in degrees Celsius.
+    pub temperature_celsius: MetricValue<f64>,
+    /// Configured mount-point measurements.
+    pub mounts: Vec<MountMetrics>,
+    /// Whether collection or response trimming omitted mount entries.
+    pub truncated: bool,
+}
+
+/// Response body for `GET /api/system`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SystemStatusResponse {
+    /// Collector connectivity state.
+    pub collector: CollectorConnectivity,
+    /// Freshness of the cached system snapshot.
+    pub freshness: SnapshotFreshness,
+    /// Age of the cached snapshot in whole seconds.
+    pub snapshot_age_seconds: Option<u64>,
+    /// Cached system snapshot, when available.
+    pub snapshot: Option<SystemSnapshot>,
+}
+
+/// Availability of the Docker integration rather than collector connectivity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DockerStatus {
+    /// Monitoring was not enabled.
+    Disabled,
+    /// Docker inventory was collected successfully.
+    Available,
+    /// Monitoring is enabled but Docker cannot currently be queried.
+    Unavailable,
+    /// Docker monitoring is unsupported in this collection environment.
+    Unsupported,
+}
+
+/// Docker integration state and sanitized failure reason.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DockerAvailability {
+    /// Current integration state.
+    pub status: DockerStatus,
+    /// Sanitized detail for disabled, unsupported, or unavailable states.
+    pub reason: Option<String>,
+}
+
+/// Normalized Docker container lifecycle state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContainerState {
+    /// Created but not started.
+    Created,
+    /// Restarting.
+    Restarting,
+    /// Running.
+    Running,
+    /// Being removed.
+    Removing,
+    /// Paused.
+    Paused,
+    /// Exited.
+    Exited,
+    /// Dead.
+    Dead,
+    /// Unrecognized state.
+    Unknown,
+}
+
+/// Container health-check state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContainerHealth {
+    /// No health check is configured.
+    None,
+    /// Health check is starting.
+    Starting,
+    /// Container is healthy.
+    Healthy,
+    /// Container is unhealthy.
+    Unhealthy,
+    /// Health could not be determined.
+    Unknown,
+}
+
+/// Explicit shared-service classification from exact local configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SharedServiceKind {
+    /// PostgreSQL service.
+    #[serde(rename = "postgresql")]
+    PostgreSql,
+    /// Redis service.
+    Redis,
+    /// Another explicitly configured service.
+    Other,
+}
+
+/// Optional one-shot resource measurements for one container.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContainerStatistics {
+    /// Daemon statistics sample time in milliseconds since the Unix epoch.
+    pub sampled_at_unix_ms: Option<u64>,
+    /// Container-scoped CPU percentage; values above 100 use multiple cores.
+    pub cpu_percent: MetricValue<f64>,
+    /// Container memory used after cgroup cache adjustment.
+    pub memory_used_bytes: MetricValue<u64>,
+    /// Container memory limit.
+    pub memory_limit_bytes: MetricValue<u64>,
+    /// Container memory used as a percentage of its limit.
+    pub memory_usage_percent: MetricValue<f64>,
+}
+
+/// Allowlisted inventory and usage data for one Docker container.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContainerRecord {
+    /// Stable Docker container identifier.
+    pub id: String,
+    /// Normalized container name without a leading slash.
+    pub name: String,
+    /// Image reference supplied by Docker inventory.
+    pub image: String,
+    /// Normalized lifecycle state.
+    pub state: ContainerState,
+    /// Health-check state.
+    pub health: ContainerHealth,
+    /// Creation time in milliseconds since the Unix epoch.
+    pub created_at_unix_ms: Option<u64>,
+    /// Current running uptime, absent for stopped or unknown start times.
+    pub uptime_seconds: Option<u64>,
+    /// Whether standard DevContainer metadata was present.
+    pub devcontainer: bool,
+    /// Exact configured shared-service kind.
+    pub shared_service: Option<SharedServiceKind>,
+    /// Optional container-scoped statistics.
+    pub statistics: ContainerStatistics,
+}
+
+/// Read-only Docker inventory snapshot.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContainerSnapshot {
+    /// Collection time in milliseconds since the Unix epoch.
+    pub collected_at_unix_ms: u64,
+    /// Whether collection ran on the host or inside a container.
+    pub environment: CollectionEnvironment,
+    /// Docker integration availability.
+    pub docker: DockerAvailability,
+    /// Bounded and deterministically sorted containers.
+    pub containers: Vec<ContainerRecord>,
+    /// Whether collection or response trimming omitted containers or optional work.
+    pub truncated: bool,
+}
+
+/// Response body for `GET /api/containers`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContainersStatusResponse {
+    /// Collector connectivity state.
+    pub collector: CollectorConnectivity,
+    /// Freshness of the cached container snapshot.
+    pub freshness: SnapshotFreshness,
+    /// Age of the cached snapshot in whole seconds.
+    pub snapshot_age_seconds: Option<u64>,
+    /// Cached container snapshot, when available.
+    pub snapshot: Option<ContainerSnapshot>,
+}
+
 /// Supported protocol request methods.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -420,6 +809,10 @@ pub enum ProtocolMethod {
     GetAgents,
     /// Collect and return a fresh OpenSpec progress snapshot.
     GetOpenspec,
+    /// Collect and return a fresh system resource snapshot.
+    GetSystem,
+    /// Collect and return a fresh Docker container snapshot.
+    GetContainers,
 }
 
 /// Request sent from the API to the collector.
@@ -452,23 +845,29 @@ pub enum ProtocolErrorCode {
 }
 
 /// Outcome of a protocol request.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum ProtocolResult {
-    /// Successful response carrying a host, project, agent, or OpenSpec snapshot.
+    /// Successful response carrying one requested domain snapshot.
     Ok {
         /// Collected host snapshot, when requested.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        snapshot: Option<HostSnapshot>,
+        snapshot: Option<Box<HostSnapshot>>,
         /// Collected project discovery snapshot, when requested.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        projects: Option<ProjectDiscoverySnapshot>,
+        projects: Option<Box<ProjectDiscoverySnapshot>>,
         /// Collected agent monitoring snapshot, when requested.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        agents: Option<AgentMonitoringSnapshot>,
+        agents: Option<Box<AgentMonitoringSnapshot>>,
         /// Collected OpenSpec progress snapshot, when requested.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         openspec: Option<Box<OpenSpecSnapshot>>,
+        /// Collected system resource snapshot, when requested.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        system: Option<Box<SystemSnapshot>>,
+        /// Collected Docker container snapshot, when requested.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        containers: Option<Box<ContainerSnapshot>>,
     },
     /// Structured protocol error response.
     Error {
@@ -480,7 +879,7 @@ pub enum ProtocolResult {
 }
 
 /// Response sent from the collector to the API.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProtocolResponse {
     /// Protocol version used by the response.
     pub protocol_version: u32,
@@ -498,10 +897,12 @@ impl ProtocolResponse {
             protocol_version: PROTOCOL_VERSION,
             request_id: Some(request_id.into()),
             result: ProtocolResult::Ok {
-                snapshot: Some(snapshot),
+                snapshot: Some(Box::new(snapshot)),
                 projects: None,
                 agents: None,
                 openspec: None,
+                system: None,
+                containers: None,
             },
         }
     }
@@ -514,9 +915,11 @@ impl ProtocolResponse {
             request_id: Some(request_id.into()),
             result: ProtocolResult::Ok {
                 snapshot: None,
-                projects: Some(projects),
+                projects: Some(Box::new(projects)),
                 agents: None,
                 openspec: None,
+                system: None,
+                containers: None,
             },
         }
     }
@@ -530,8 +933,10 @@ impl ProtocolResponse {
             result: ProtocolResult::Ok {
                 snapshot: None,
                 projects: None,
-                agents: Some(agents),
+                agents: Some(Box::new(agents)),
                 openspec: None,
+                system: None,
+                containers: None,
             },
         }
     }
@@ -547,6 +952,42 @@ impl ProtocolResponse {
                 projects: None,
                 agents: None,
                 openspec: Some(Box::new(openspec)),
+                system: None,
+                containers: None,
+            },
+        }
+    }
+
+    /// Build a successful system resource snapshot response.
+    #[must_use]
+    pub fn ok_system(request_id: impl Into<String>, system: SystemSnapshot) -> Self {
+        Self {
+            protocol_version: PROTOCOL_VERSION,
+            request_id: Some(request_id.into()),
+            result: ProtocolResult::Ok {
+                snapshot: None,
+                projects: None,
+                agents: None,
+                openspec: None,
+                system: Some(Box::new(system)),
+                containers: None,
+            },
+        }
+    }
+
+    /// Build a successful Docker container snapshot response.
+    #[must_use]
+    pub fn ok_containers(request_id: impl Into<String>, containers: ContainerSnapshot) -> Self {
+        Self {
+            protocol_version: PROTOCOL_VERSION,
+            request_id: Some(request_id.into()),
+            result: ProtocolResult::Ok {
+                snapshot: None,
+                projects: None,
+                agents: None,
+                openspec: None,
+                system: None,
+                containers: Some(Box::new(containers)),
             },
         }
     }
@@ -850,7 +1291,8 @@ mod tests {
                 snapshot: Some(_),
                 projects: None,
                 agents: None,
-                openspec: None
+                openspec: None,
+                ..
             }
         ));
     }
@@ -1045,7 +1487,8 @@ mod tests {
                 snapshot: Some(_),
                 projects: None,
                 agents: None,
-                openspec: None
+                openspec: None,
+                ..
             }
         ));
     }
@@ -1180,6 +1623,238 @@ mod tests {
         assert!(value["snapshot_age_seconds"].is_null());
     }
 
+    fn sample_containers() -> ContainerSnapshot {
+        ContainerSnapshot {
+            collected_at_unix_ms: 1_700_000_000_100,
+            environment: CollectionEnvironment::Host,
+            docker: DockerAvailability {
+                status: DockerStatus::Available,
+                reason: None,
+            },
+            containers: vec![ContainerRecord {
+                id: "0123456789abcdef".to_owned(),
+                name: "shared-postgres".to_owned(),
+                image: "postgres:18".to_owned(),
+                state: ContainerState::Running,
+                health: ContainerHealth::Healthy,
+                created_at_unix_ms: Some(1_699_999_000_000),
+                uptime_seconds: Some(1_100),
+                devcontainer: true,
+                shared_service: Some(SharedServiceKind::PostgreSql),
+                statistics: ContainerStatistics {
+                    sampled_at_unix_ms: Some(1_700_000_000_090),
+                    cpu_percent: MetricValue::available(125.0),
+                    memory_used_bytes: MetricValue::available(512),
+                    memory_limit_bytes: MetricValue::available(1_024),
+                    memory_usage_percent: MetricValue::available(50.0),
+                },
+            }],
+            truncated: false,
+        }
+    }
+
+    #[test]
+    fn container_models_round_trip_with_only_allowlisted_fields() {
+        let snapshot = sample_containers();
+        let value = serde_json::to_value(&snapshot).expect("containers serialize");
+        assert_eq!(value["docker"]["status"], "available");
+        assert_eq!(value["containers"][0]["state"], "running");
+        assert_eq!(value["containers"][0]["health"], "healthy");
+        assert_eq!(value["containers"][0]["shared_service"], "postgresql");
+        assert_eq!(
+            value["containers"][0]["statistics"]["cpu_percent"]["value"],
+            125.0
+        );
+        let record = value["containers"][0]
+            .as_object()
+            .expect("container is an object");
+        let expected_fields: std::collections::BTreeSet<&str> = [
+            "id",
+            "name",
+            "image",
+            "state",
+            "health",
+            "created_at_unix_ms",
+            "uptime_seconds",
+            "devcontainer",
+            "shared_service",
+            "statistics",
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            record
+                .keys()
+                .map(String::as_str)
+                .collect::<std::collections::BTreeSet<_>>(),
+            expected_fields
+        );
+        let encoded = serde_json::to_string(&snapshot).expect("containers encode");
+        for forbidden in [
+            "environment_variables",
+            "SECRET",
+            "mounts",
+            "logs",
+            "labels",
+        ] {
+            assert!(!encoded.contains(forbidden));
+        }
+        let decoded: ContainerSnapshot =
+            serde_json::from_value(value).expect("containers deserialize");
+        assert_eq!(decoded, snapshot);
+
+        let status = ContainersStatusResponse {
+            collector: CollectorConnectivity {
+                connected: true,
+                last_attempt_unix_ms: Some(1_700_000_000_100),
+                last_success_unix_ms: Some(1_700_000_000_100),
+                last_error: None,
+            },
+            freshness: SnapshotFreshness::Fresh,
+            snapshot_age_seconds: Some(0),
+            snapshot: Some(snapshot),
+        };
+        let value = serde_json::to_value(&status).expect("container status serializes");
+        let decoded: ContainersStatusResponse =
+            serde_json::from_value(value).expect("container status deserializes");
+        assert_eq!(decoded, status);
+    }
+
+    fn sample_system() -> SystemSnapshot {
+        SystemSnapshot {
+            host: sample_snapshot(),
+            sample_started_at_unix_ms: 1_700_000_000_000,
+            sample_completed_at_unix_ms: 1_700_000_000_100,
+            cpu: CpuMetrics {
+                model: Some("Test CPU".to_owned()),
+                logical_cores: MetricValue::available(8),
+                usage_percent: MetricValue::available(25.5),
+                load_averages: MetricValue::available(LoadAverages {
+                    one: 1.0,
+                    five: 0.5,
+                    fifteen: 0.25,
+                }),
+            },
+            memory: MetricValue::available(MemoryUsage {
+                total_bytes: 1_000,
+                available_bytes: 250,
+                used_bytes: 750,
+                used_percent: 75.0,
+            }),
+            swap: MetricValue::available(SwapUsage {
+                total_bytes: 0,
+                free_bytes: 0,
+                used_bytes: 0,
+                used_percent: MetricValue::unavailable(
+                    MetricStatus::NotApplicable,
+                    "swap is not configured",
+                ),
+            }),
+            temperature_celsius: MetricValue::unavailable(
+                MetricStatus::Unsupported,
+                "no supported CPU temperature sensor",
+            ),
+            mounts: vec![MountMetrics {
+                path: "/".to_owned(),
+                usage: MetricValue::available(DiskUsage {
+                    total_bytes: 2_000,
+                    available_bytes: 500,
+                    used_bytes: 1_500,
+                    used_percent: 75.0,
+                }),
+            }],
+            truncated: false,
+        }
+    }
+
+    #[test]
+    fn system_models_round_trip_with_availability_and_flattened_identity() {
+        let snapshot = sample_system();
+        let value = serde_json::to_value(&snapshot).expect("system serializes");
+        assert_eq!(value["hostname"], "dev-container");
+        assert_eq!(value["environment"], "container");
+        assert_eq!(value["sample_completed_at_unix_ms"], 1_700_000_000_100_u64);
+        assert_eq!(value["cpu"]["usage_percent"]["value"], 25.5);
+        assert_eq!(
+            value["temperature_celsius"]["value"],
+            serde_json::Value::Null
+        );
+        assert_eq!(value["temperature_celsius"]["status"], "unsupported");
+        assert_eq!(
+            value["swap"]["value"]["used_percent"]["status"],
+            "not_applicable"
+        );
+        assert_eq!(value["mounts"][0]["usage"]["value"]["used_bytes"], 1_500);
+        let decoded: SystemSnapshot = serde_json::from_value(value).expect("system deserializes");
+        assert_eq!(decoded, snapshot);
+
+        let status = SystemStatusResponse {
+            collector: CollectorConnectivity {
+                connected: true,
+                last_attempt_unix_ms: Some(1_700_000_000_100),
+                last_success_unix_ms: Some(1_700_000_000_100),
+                last_error: None,
+            },
+            freshness: SnapshotFreshness::Fresh,
+            snapshot_age_seconds: Some(0),
+            snapshot: Some(snapshot),
+        };
+        let encoded = serde_json::to_value(&status).expect("system status serializes");
+        let decoded: SystemStatusResponse =
+            serde_json::from_value(encoded).expect("system status deserializes");
+        assert_eq!(decoded, status);
+        assert!(serde_json::to_string(&MetricValue::available(f64::NAN)).is_err());
+    }
+
+    #[test]
+    fn protocol_infrastructure_methods_are_additive_and_preserve_legacy_shapes() {
+        let legacy = ProtocolResponse::ok("legacy", sample_snapshot());
+        let legacy_value = serde_json::to_value(&legacy).expect("legacy response serializes");
+        assert!(legacy_value["result"].get("system").is_none());
+        assert!(legacy_value["result"].get("containers").is_none());
+        let decoded: ProtocolResponse =
+            serde_json::from_value(legacy_value).expect("legacy response decodes");
+        assert_eq!(decoded, legacy);
+
+        for (method, expected) in [
+            (ProtocolMethod::GetSystem, "get_system"),
+            (ProtocolMethod::GetContainers, "get_containers"),
+        ] {
+            let request = ProtocolRequest {
+                protocol_version: PROTOCOL_VERSION,
+                request_id: expected.to_owned(),
+                method,
+            };
+            let value = serde_json::to_value(&request).expect("request serializes");
+            assert_eq!(value["method"], expected);
+            let decoded: ProtocolRequest =
+                serde_json::from_value(value).expect("request deserializes");
+            assert_eq!(decoded, request);
+        }
+
+        let system = ProtocolResponse::ok_system("system-1", sample_system());
+        let value = serde_json::to_value(&system).expect("system response serializes");
+        assert_eq!(value["request_id"], "system-1");
+        assert!(value["result"].get("system").is_some());
+        for absent in ["snapshot", "projects", "agents", "openspec", "containers"] {
+            assert!(value["result"].get(absent).is_none());
+        }
+        let decoded: ProtocolResponse =
+            serde_json::from_value(value).expect("system response deserializes");
+        assert_eq!(decoded, system);
+
+        let containers = ProtocolResponse::ok_containers("containers-1", sample_containers());
+        let value = serde_json::to_value(&containers).expect("container response serializes");
+        assert_eq!(value["request_id"], "containers-1");
+        assert!(value["result"].get("containers").is_some());
+        for absent in ["snapshot", "projects", "agents", "openspec", "system"] {
+            assert!(value["result"].get(absent).is_none());
+        }
+        let decoded: ProtocolResponse =
+            serde_json::from_value(value).expect("container response deserializes");
+        assert_eq!(decoded, containers);
+    }
+
     #[test]
     fn protocol_openspec_request_and_response_round_trip_preserving_other_methods() {
         let request = ProtocolRequest {
@@ -1221,7 +1896,8 @@ mod tests {
                 snapshot: None,
                 projects: None,
                 agents: Some(_),
-                openspec: None
+                openspec: None,
+                ..
             }
         ));
 
@@ -1230,6 +1906,8 @@ mod tests {
             (ProtocolMethod::GetProjects, "get_projects"),
             (ProtocolMethod::GetAgents, "get_agents"),
             (ProtocolMethod::GetOpenspec, "get_openspec"),
+            (ProtocolMethod::GetSystem, "get_system"),
+            (ProtocolMethod::GetContainers, "get_containers"),
         ] {
             assert_eq!(
                 serde_json::to_value(method).expect("method serializes"),
