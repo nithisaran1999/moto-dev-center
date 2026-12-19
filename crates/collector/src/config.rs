@@ -1,6 +1,7 @@
 //! Environment-driven collector configuration.
 
 use std::env;
+use std::ffi::CString;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -11,6 +12,16 @@ use moto_dev_center_core::SharedServiceKind;
 pub const SOCKET_ENV: &str = "MOTO_COLLECTOR_SOCKET";
 /// Default Unix domain socket path shared by the collector and API.
 pub const DEFAULT_SOCKET_PATH: &str = "/tmp/moto-dev-center-collector.sock";
+/// Environment variable configuring an optional restricted production socket group.
+pub const SOCKET_GROUP_ENV: &str = "MOTO_COLLECTOR_SOCKET_GROUP";
+/// Environment variable configuring an optional restricted production socket mode.
+pub const SOCKET_MODE_ENV: &str = "MOTO_COLLECTOR_SOCKET_MODE";
+/// Default development socket mode.
+pub const DEFAULT_SOCKET_MODE: u32 = 0o600;
+/// Only accepted production restricted group socket mode.
+pub const PRODUCTION_SOCKET_MODE: u32 = 0o660;
+/// Only accepted production restricted runtime directory mode.
+pub const PRODUCTION_SOCKET_DIR_MODE: u32 = 0o750;
 /// Environment variable listing explicitly configured project discovery roots.
 pub const PROJECT_ROOTS_ENV: &str = "MOTO_PROJECT_ROOTS";
 /// Environment variable listing additional self-hosted GitLab hosts.
@@ -25,6 +36,8 @@ pub const DISCOVERY_MAX_PROJECTS_ENV: &str = "MOTO_PROJECT_DISCOVERY_MAX_PROJECT
 pub const DISCOVERY_TIMEOUT_MS_ENV: &str = "MOTO_PROJECT_DISCOVERY_TIMEOUT_MS";
 /// Environment variable configuring the restricted agent status bridge directory.
 pub const AGENT_STATUS_DIR_ENV: &str = "MOTO_AGENT_STATUS_DIR";
+/// Environment variable configuring an optional restricted production bridge group.
+pub const AGENT_STATUS_GROUP_ENV: &str = "MOTO_AGENT_STATUS_GROUP";
 /// Environment variable configuring the agent heartbeat stale threshold in seconds.
 pub const AGENT_STALE_AFTER_SECS_ENV: &str = "MOTO_AGENT_STALE_AFTER_SECS";
 /// Environment variable configuring agent record retention in seconds.
@@ -111,11 +124,69 @@ impl Default for DiscoveryLimits {
     }
 }
 
+/// Restricted Unix socket access configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SocketAccessConfig {
+    /// Restricted group GID for production mode; `None` keeps user-only development mode.
+    pub group_gid: Option<u32>,
+    /// Socket permission mode; `0600` by default, `0660` only with an explicit group.
+    pub mode: u32,
+}
+
+impl Default for SocketAccessConfig {
+    fn default() -> Self {
+        Self {
+            group_gid: None,
+            mode: DEFAULT_SOCKET_MODE,
+        }
+    }
+}
+
+impl SocketAccessConfig {
+    /// Build socket access settings from optional raw group and mode values.
+    pub fn from_values(group: Option<&str>, mode: Option<&str>) -> Result<Self, ConfigError> {
+        let group_value = group.map(str::trim).filter(|value| !value.is_empty());
+        let mode_value = mode.map(str::trim).filter(|value| !value.is_empty());
+
+        let Some(group_value) = group_value else {
+            if mode_value.is_some() {
+                return Err(ConfigError::new(format!(
+                    "{SOCKET_MODE_ENV} requires {SOCKET_GROUP_ENV} to be configured"
+                )));
+            }
+            return Ok(Self::default());
+        };
+
+        let group_gid = resolve_group_gid_for_env(group_value, SOCKET_GROUP_ENV)?;
+        let mode = match mode_value {
+            None => PRODUCTION_SOCKET_MODE,
+            Some(value) => parse_octal_mode(value)?,
+        };
+        if mode != PRODUCTION_SOCKET_MODE {
+            return Err(ConfigError::new(format!(
+                "{SOCKET_MODE_ENV} in production group mode must be 0660, got {mode:04o}"
+            )));
+        }
+        Ok(Self {
+            group_gid: Some(group_gid),
+            mode,
+        })
+    }
+
+    /// Return whether this configuration enables restricted production group access.
+    #[must_use]
+    pub fn is_production_group_mode(&self) -> bool {
+        self.group_gid.is_some()
+    }
+}
+
 /// Collector process configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     /// Unix domain socket path to listen on.
     pub socket_path: PathBuf,
+    /// Optional production restricted socket access settings.
+    pub socket_access: SocketAccessConfig,
     /// Explicitly configured project discovery roots.
     pub project_roots: Vec<PathBuf>,
     /// Additional self-hosted GitLab host identifiers, normalized lowercase.
@@ -124,6 +195,8 @@ pub struct Config {
     pub discovery_limits: DiscoveryLimits,
     /// Optional restricted agent status bridge directory.
     pub agent_status_dir: Option<PathBuf>,
+    /// Optional restricted production bridge group GID.
+    pub agent_status_group_gid: Option<u32>,
     /// Heartbeat age after which active agents become stale.
     pub agent_stale_after: Duration,
     /// Age after which agent records are omitted.
@@ -316,6 +389,8 @@ impl Config {
     /// Load configuration from the process environment.
     pub fn from_env() -> Result<Self, ConfigError> {
         let socket = env::var(SOCKET_ENV).ok();
+        let socket_group = env::var(SOCKET_GROUP_ENV).ok();
+        let socket_mode = env::var(SOCKET_MODE_ENV).ok();
         let roots = env::var(PROJECT_ROOTS_ENV).ok();
         let gitlab_hosts = env::var(GITLAB_HOSTS_ENV).ok();
         let max_depth = env::var(DISCOVERY_MAX_DEPTH_ENV).ok();
@@ -323,6 +398,7 @@ impl Config {
         let max_projects = env::var(DISCOVERY_MAX_PROJECTS_ENV).ok();
         let timeout_ms = env::var(DISCOVERY_TIMEOUT_MS_ENV).ok();
         let agent_status_dir = env::var(AGENT_STATUS_DIR_ENV).ok();
+        let agent_status_group = env::var(AGENT_STATUS_GROUP_ENV).ok();
         let agent_stale_after = env::var(AGENT_STALE_AFTER_SECS_ENV).ok();
         let agent_retention = env::var(AGENT_RETENTION_SECS_ENV).ok();
         let agent_max_records = env::var(AGENT_MAX_RECORDS_ENV).ok();
@@ -349,6 +425,16 @@ impl Config {
             openspec_max_file_bytes.as_deref(),
             openspec_timeout_ms.as_deref(),
         )?;
+        config.socket_access =
+            SocketAccessConfig::from_values(socket_group.as_deref(), socket_mode.as_deref())?;
+        config.agent_status_group_gid = match agent_status_group
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            None => None,
+            Some(value) => Some(resolve_group_gid_for_env(value, AGENT_STATUS_GROUP_ENV)?),
+        };
         config.system = SystemConfig::from_values(
             env::var(SYSTEM_MOUNTS_ENV).ok().as_deref(),
             env::var(SYSTEM_SAMPLE_INTERVAL_MS_ENV).ok().as_deref(),
@@ -532,10 +618,12 @@ impl Config {
 
         Ok(Self {
             socket_path,
+            socket_access: SocketAccessConfig::default(),
             project_roots,
             gitlab_hosts,
             discovery_limits: limits,
             agent_status_dir,
+            agent_status_group_gid: None,
             agent_stale_after,
             agent_retention,
             agent_max_records,
@@ -554,6 +642,71 @@ impl Config {
     pub fn socket_path(&self) -> &Path {
         &self.socket_path
     }
+}
+
+fn parse_octal_mode(value: &str) -> Result<u32, ConfigError> {
+    let trimmed = value.trim().strip_prefix("0o").unwrap_or(value.trim());
+    let parsed = u32::from_str_radix(trimmed, 8).map_err(|_| {
+        ConfigError::new(format!(
+            "{SOCKET_MODE_ENV} must be an octal permission mode, got {value:?}"
+        ))
+    })?;
+    if parsed > 0o777 {
+        return Err(ConfigError::new(format!(
+            "{SOCKET_MODE_ENV} must be between 0000 and 0777, got {value:?}"
+        )));
+    }
+    Ok(parsed)
+}
+
+fn resolve_group_gid_for_env(value: &str, env_name: &str) -> Result<u32, ConfigError> {
+    if value.contains('\0') {
+        return Err(ConfigError::new(format!(
+            "{env_name} must not contain NUL characters"
+        )));
+    }
+    if value.bytes().all(|byte| byte.is_ascii_digit()) {
+        let gid = value
+            .parse::<u32>()
+            .map_err(|_| ConfigError::new(format!("{env_name} contains invalid GID {value:?}")))?;
+        if gid == 0 {
+            return Err(ConfigError::new(format!(
+                "{env_name} must not use privileged group GID 0"
+            )));
+        }
+        return Ok(gid);
+    }
+    if !value
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+    {
+        return Err(ConfigError::new(format!(
+            "{env_name} contains invalid group name {value:?}"
+        )));
+    }
+    let c_name = CString::new(value)
+        .map_err(|_| ConfigError::new(format!("{env_name} is not a valid group name")))?;
+    // SAFETY: `getgrnam` reads a valid NUL-terminated string and returns a
+    // process-owned passwd entry pointer that we only read during this call.
+    let gid = unsafe {
+        let entry = libc::getgrnam(c_name.as_ptr());
+        if entry.is_null() {
+            None
+        } else {
+            Some((*entry).gr_gid)
+        }
+    };
+    let Some(gid) = gid else {
+        return Err(ConfigError::new(format!(
+            "{env_name} references unknown group {value:?}"
+        )));
+    };
+    if gid == 0 {
+        return Err(ConfigError::new(format!(
+            "{env_name} must not use privileged group GID 0"
+        )));
+    }
+    Ok(gid)
 }
 
 fn parse_shared_services(value: Option<&str>) -> Result<Vec<SharedServiceMapping>, ConfigError> {
@@ -788,13 +941,61 @@ mod tests {
     use super::*;
 
     #[test]
+    fn socket_access_defaults_to_user_only_and_validates_production_settings() {
+        let default = SocketAccessConfig::from_values(None, None).expect("defaults valid");
+        assert_eq!(default.group_gid, None);
+        assert_eq!(default.mode, 0o600);
+        assert!(!default.is_production_group_mode());
+
+        for (group, mode) in [
+            (Some(""), Some("0660")),
+            (Some("root"), None),
+            (Some("0"), None),
+            (Some("definitely-not-a-group-name"), None),
+            (Some("123"), Some("0600")),
+            (Some("123"), Some("0666")),
+            (Some("123"), Some("not-a-mode")),
+        ] {
+            let error = SocketAccessConfig::from_values(group, mode)
+                .expect_err("unsafe/invalid production socket setting is rejected");
+            assert!(
+                error.to_string().contains(SOCKET_GROUP_ENV)
+                    || error.to_string().contains(SOCKET_MODE_ENV)
+            );
+        }
+
+        let production = SocketAccessConfig::from_values(Some("2000"), Some("0660"))
+            .expect("numeric restricted group with 0660 is accepted");
+        assert_eq!(production.group_gid, Some(2000));
+        assert_eq!(production.mode, 0o660);
+        assert!(production.is_production_group_mode());
+
+        let default_mode =
+            SocketAccessConfig::from_values(Some("2000"), None).expect("0660 default with group");
+        assert_eq!(default_mode.mode, 0o660);
+    }
+
+    #[test]
+    fn agent_status_group_is_optional_and_validated() {
+        let parsed = resolve_group_gid_for_env("2000", AGENT_STATUS_GROUP_ENV).unwrap();
+        assert_eq!(parsed, 2000);
+        for invalid in ["0", "root", "unknown-group-xyz", "bad group"] {
+            let error = resolve_group_gid_for_env(invalid, AGENT_STATUS_GROUP_ENV)
+                .expect_err("invalid bridge group is rejected");
+            assert!(error.to_string().contains(AGENT_STATUS_GROUP_ENV));
+        }
+    }
+
+    #[test]
     fn uses_default_socket_when_unset() {
         let config = Config::from_values(None).expect("default is valid");
         assert_eq!(config.socket_path(), Path::new(DEFAULT_SOCKET_PATH));
+        assert_eq!(config.socket_access, SocketAccessConfig::default());
         assert!(config.project_roots.is_empty());
         assert!(config.gitlab_hosts.is_empty());
         assert_eq!(config.discovery_limits, DiscoveryLimits::default());
         assert_eq!(config.agent_status_dir, None);
+        assert_eq!(config.agent_status_group_gid, None);
         assert_eq!(
             config.agent_stale_after,
             Duration::from_secs(DEFAULT_AGENT_STALE_AFTER_SECS)

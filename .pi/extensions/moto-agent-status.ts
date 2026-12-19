@@ -25,6 +25,7 @@ export interface BridgeDirectoryOptions {
 	repoRoot: string;
 	sharedDir?: string;
 	uid?: number;
+	groupId?: number;
 }
 
 export interface BridgeControllerOptions {
@@ -33,6 +34,7 @@ export interface BridgeControllerOptions {
 	workspacePath: string;
 	now?: () => number;
 	heartbeatIntervalMs?: number;
+	groupId?: number;
 	writeRecord?: (statusDir: string, record: AgentStatusRecord) => void;
 }
 
@@ -89,6 +91,21 @@ function canonicalMaybeMissing(raw: string): string {
  * the extension is disabled or the directory is missing, unavailable, or
  * violates the restricted-location/permission boundary.
  */
+export function resolveBridgeGroupGid(raw: string | undefined): number | undefined | null {
+	if (raw === undefined || raw.trim() === '') {
+		return undefined;
+	}
+	const trimmed = raw.trim();
+	if (!/^[0-9]+$/.test(trimmed)) {
+		return null;
+	}
+	const gid = Number(trimmed);
+	if (!Number.isSafeInteger(gid) || gid <= 0 || gid > 0xffffffff) {
+		return null;
+	}
+	return gid;
+}
+
 export function resolveBridgeDirectory(
 	rawDir: string | undefined,
 	options: BridgeDirectoryOptions
@@ -97,6 +114,13 @@ export function resolveBridgeDirectory(
 		return null;
 	}
 	if (!path.isAbsolute(rawDir) || rawDir.includes('\0')) {
+		return null;
+	}
+	try {
+		if (fs.lstatSync(rawDir).isSymbolicLink()) {
+			return null;
+		}
+	} catch {
 		return null;
 	}
 	const resolved = canonicalExistingPath(rawDir);
@@ -112,11 +136,23 @@ export function resolveBridgeDirectory(
 	if (!stat.isDirectory()) {
 		return null;
 	}
-	// The bridge is a restricted runtime directory: owner-only access.
-	if ((stat.mode & 0o077) !== 0) {
-		return null;
+	if (options.groupId !== undefined) {
+		if (!Number.isSafeInteger(options.groupId) || options.groupId <= 0) {
+			return null;
+		}
+		if ((stat.mode & 0o7777) !== 0o750) {
+			return null;
+		}
+		if (stat.gid !== options.groupId) {
+			return null;
+		}
+	} else {
+		// Default development bridge is owner-only (exact 0700).
+		if ((stat.mode & 0o7777) !== 0o700) {
+			return null;
+		}
 	}
-	if (typeof options.uid === 'number' && typeof process.getuid === 'function') {
+	if (typeof options.uid === 'number') {
 		if (stat.uid !== options.uid) {
 			return null;
 		}
@@ -153,7 +189,16 @@ export function buildRecord(options: {
 	};
 }
 
-export function writeStatusRecord(statusDir: string, record: AgentStatusRecord): void {
+export interface WriteRecordOptions {
+	groupId?: number;
+}
+
+export function writeStatusRecord(
+	statusDir: string,
+	record: AgentStatusRecord,
+	options: WriteRecordOptions = {}
+): void {
+	const fileMode = options.groupId === undefined ? 0o600 : 0o640;
 	const finalPath = path.join(statusDir, statusFileName(record.session_id, record.agent_type));
 	const tempPath = path.join(
 		statusDir,
@@ -164,13 +209,32 @@ export function writeStatusRecord(statusDir: string, record: AgentStatusRecord):
 		fd = fs.openSync(
 			tempPath,
 			fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL,
-			0o600
+			fileMode
 		);
+		if (options.groupId !== undefined) {
+			const uid = typeof process.getuid === 'function' ? process.getuid() : -1;
+			fs.fchownSync(fd, uid, options.groupId);
+		}
+		fs.fchmodSync(fd, fileMode);
+		const tempStat = fs.fstatSync(fd);
+		if ((tempStat.mode & 0o777) !== fileMode) {
+			throw new Error('temporary status record mode mismatch');
+		}
+		if (options.groupId !== undefined && tempStat.gid !== options.groupId) {
+			throw new Error('temporary status record group mismatch');
+		}
 		fs.writeFileSync(fd, `${JSON.stringify(record)}\n`, 'utf8');
 		fs.fsyncSync(fd);
 		fs.closeSync(fd);
 		fd = undefined;
 		fs.renameSync(tempPath, finalPath);
+		if (options.groupId !== undefined) {
+			const finalStat = fs.statSync(finalPath);
+			if ((finalStat.mode & 0o777) !== fileMode || finalStat.gid !== options.groupId) {
+				fs.unlinkSync(finalPath);
+				throw new Error('final status record permissions mismatch');
+			}
+		}
 	} catch (error) {
 		if (fd !== undefined) {
 			try {
@@ -227,6 +291,7 @@ export class BridgeController {
 	private readonly now: () => number;
 	private readonly heartbeatIntervalMs: number;
 	private readonly writeRecord: (statusDir: string, record: AgentStatusRecord) => void;
+	private readonly groupId: number | undefined;
 	private state: AgentState = 'unknown';
 	private statusUpdatedAtUnixMs = 0;
 	private heartbeatUnixMs = 0;
@@ -240,7 +305,10 @@ export class BridgeController {
 		this.workspacePath = options.workspacePath;
 		this.now = options.now ?? Date.now;
 		this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS;
-		this.writeRecord = options.writeRecord ?? writeStatusRecord;
+		this.groupId = options.groupId;
+		this.writeRecord =
+			options.writeRecord ??
+			((statusDir, record) => writeStatusRecord(statusDir, record, { groupId: this.groupId }));
 	}
 
 	get isActive(): boolean {
@@ -415,8 +483,14 @@ export default function motoAgentStatusExtension(pi: PiExtensionApiLike): void {
 		if (workspacePath === null) {
 			return;
 		}
+		const groupId = resolveBridgeGroupGid(process.env.MOTO_AGENT_STATUS_GROUP);
+		if (groupId === null) {
+			return;
+		}
 		const statusDir = resolveBridgeDirectory(process.env.MOTO_AGENT_STATUS_DIR, {
-			repoRoot: extensionRoot
+			repoRoot: extensionRoot,
+			uid: typeof process.getuid === 'function' ? process.getuid() : undefined,
+			groupId
 		});
 		if (statusDir === null) {
 			return;
@@ -424,7 +498,8 @@ export default function motoAgentStatusExtension(pi: PiExtensionApiLike): void {
 		controller = new BridgeController({
 			statusDir,
 			sessionId,
-			workspacePath
+			workspacePath,
+			groupId
 		});
 		controller.start('idle');
 	});

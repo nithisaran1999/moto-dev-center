@@ -1,0 +1,204 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+REPO_ROOT="$(cd -- "$SCRIPT_DIR/../.." && pwd -P)"
+
+DEPLOY_ROOT="${MOTO_DEPLOY_ROOT:-/opt/moto-dev-center}"
+API_BIN="${MOTO_API_BIN:-$REPO_ROOT/target/release/moto-dev-center-api}"
+COLLECTOR_BIN="${MOTO_COLLECTOR_BIN:-$REPO_ROOT/target/release/moto-collector}"
+STATIC_DIR="${MOTO_STATIC_DIR:-$REPO_ROOT/web/build}"
+VERSION=""
+GIT_COMMIT=""
+ACTIVATE=0
+FORCE=0
+
+usage() {
+  cat <<'USAGE'
+usage: package-release.sh [options]
+  --output-root DIR     deployment root (default /opt/moto-dev-center)
+  --api-bin FILE        moto-dev-center-api binary
+  --collector-bin FILE  moto-collector binary
+  --static-dir DIR      built SPA directory (contains index.html)
+  --version VERSION     release version (default workspace Cargo.toml version)
+  --git-commit COMMIT   git commit metadata (default current short SHA or nogit)
+  --activate            atomically point current at the packaged release
+  --force               replace an existing same-named release directory
+USAGE
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --output-root) DEPLOY_ROOT="$2"; shift 2 ;;
+    --api-bin) API_BIN="$2"; shift 2 ;;
+    --collector-bin) COLLECTOR_BIN="$2"; shift 2 ;;
+    --static-dir) STATIC_DIR="$2"; shift 2 ;;
+    --version) VERSION="$2"; shift 2 ;;
+    --git-commit) GIT_COMMIT="$2"; shift 2 ;;
+    --activate) ACTIVATE=1; shift ;;
+    --force) FORCE=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "unknown option: $1" >&2; usage >&2; exit 2 ;;
+  esac
+done
+
+fail() { echo "ERROR: $*" >&2; exit 1; }
+
+path_has_symlink_component() {
+  local path="$1" current="" part
+  local parts=()
+  local IFS='/'
+  read -r -a parts <<<"${path#/}"
+  for part in "${parts[@]}"; do
+    [[ -z "$part" ]] && continue
+    current="${current}/${part}"
+    [[ -L "$current" ]] && return 0
+  done
+  return 1
+}
+
+[[ "$DEPLOY_ROOT" == /* ]] || fail "output root must be absolute: $DEPLOY_ROOT"
+case "$DEPLOY_ROOT" in
+  "/"|"/home"|"/root"|"/usr"|"/etc"|"/var"|"/opt") fail "refusing unsafe output root: $DEPLOY_ROOT" ;;
+esac
+[[ "$DEPLOY_ROOT" != */../* && "$DEPLOY_ROOT" != */.. ]] || fail "output root must not contain .."
+if path_has_symlink_component "$DEPLOY_ROOT"; then
+  fail "output root must not contain symlink components: $DEPLOY_ROOT"
+fi
+[[ -f "$API_BIN" ]] || fail "missing API binary: $API_BIN"
+[[ -L "$API_BIN" ]] && fail "API binary must not be a symlink: $API_BIN"
+[[ -f "$COLLECTOR_BIN" ]] || fail "missing collector binary: $COLLECTOR_BIN"
+[[ -L "$COLLECTOR_BIN" ]] && fail "collector binary must not be a symlink: $COLLECTOR_BIN"
+[[ -d "$STATIC_DIR" && -f "$STATIC_DIR/index.html" ]] || fail "static directory must contain index.html: $STATIC_DIR"
+if [[ -n "$(find "$STATIC_DIR" -type l -print -quit)" ]]; then
+  fail "static directory must not contain symlinks: $STATIC_DIR"
+fi
+if [[ -e "$DEPLOY_ROOT/current" && ! -L "$DEPLOY_ROOT/current" ]]; then
+  fail "current release path exists but is not a symlink: $DEPLOY_ROOT/current"
+fi
+if [[ -L "$DEPLOY_ROOT/current" ]]; then
+  current_target="$(readlink -- "$DEPLOY_ROOT/current")"
+  if [[ "$current_target" != releases/* || "$current_target" == *..* ]]; then
+    fail "current release symlink points outside releases/: $DEPLOY_ROOT/current"
+  fi
+fi
+
+if [[ -z "$VERSION" ]]; then
+  VERSION="$(awk -F'"' '/^version[[:space:]]*=/ {print $2; exit}' "$REPO_ROOT/Cargo.toml")"
+  VERSION="${VERSION:-0.1.0}"
+fi
+if [[ -z "$GIT_COMMIT" ]]; then
+  if GIT_COMMIT="$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null)"; then
+    :
+  else
+    GIT_COMMIT="nogit"
+  fi
+fi
+SAFE_VERSION="$(printf '%s' "$VERSION" | tr -cs 'A-Za-z0-9._-' '-')"
+SAFE_COMMIT="$(printf '%s' "$GIT_COMMIT" | tr -cs 'A-Za-z0-9._-' '-')"
+RELEASE_NAME="${SAFE_VERSION}-${SAFE_COMMIT}"
+RELEASES_DIR="$DEPLOY_ROOT/releases"
+RELEASE_DIR="$RELEASES_DIR/$RELEASE_NAME"
+
+# Verify compatibility before staging/activating.
+"$SCRIPT_DIR/check-binary-compat.sh" "$API_BIN"
+"$SCRIPT_DIR/check-binary-compat.sh" "$COLLECTOR_BIN"
+
+if [[ -e "$RELEASE_DIR" ]]; then
+  if [[ "$FORCE" -ne 1 ]]; then
+    echo "release already exists (retained for rollback): $RELEASE_DIR" >&2
+    exit 1
+  fi
+fi
+
+if [[ -L "$RELEASES_DIR" ]]; then
+  fail "releases directory must not be a symlink: $RELEASES_DIR"
+fi
+mkdir -p "$RELEASES_DIR"
+STAGING="$(mktemp -d "$RELEASES_DIR/.staging.XXXXXX")"
+chmod 0755 "$STAGING"
+cleanup() {
+  if [[ -n "${STAGING:-}" && -d "$STAGING" && "$STAGING" == "$RELEASES_DIR/.staging."* ]]; then
+    rm -rf -- "$STAGING"
+  fi
+}
+trap cleanup EXIT
+
+install -d -m 0755 "$STAGING/bin" "$STAGING/share/web"
+install -m 0755 "$API_BIN" "$STAGING/bin/moto-dev-center-api"
+install -m 0755 "$COLLECTOR_BIN" "$STAGING/bin/moto-collector"
+"$SCRIPT_DIR/check-binary-compat.sh" "$STAGING/bin/moto-dev-center-api"
+"$SCRIPT_DIR/check-binary-compat.sh" "$STAGING/bin/moto-collector"
+cp -a "$STATIC_DIR/." "$STAGING/share/web/"
+find "$STAGING/share/web" -type d -exec chmod 0755 {} +
+find "$STAGING/share/web" -type f -exec chmod 0644 {} +
+
+# Capture license/readme metadata if available, without copying secrets.
+if [[ -f "$REPO_ROOT/README.md" ]]; then
+  install -m 0644 "$REPO_ROOT/README.md" "$STAGING/README.md"
+fi
+
+json_escape() {
+  printf '%s' "$1" | tr '\n' ' ' | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'
+}
+TARGET="$(json_escape "$(uname -m)")"
+RUSTC_VERSION="$(rustc --version 2>/dev/null | sed -n '1p' || true)"
+RUSTC_VERSION="$(json_escape "${RUSTC_VERSION:-unavailable}")"
+GLIBC_VERSION="$(ldd --version 2>/dev/null | sed -n '1p' || true)"
+GLIBC_VERSION="$(json_escape "${GLIBC_VERSION:-unavailable}")"
+CREATED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+cat > "$STAGING/release.json" <<JSON
+{
+  "name": "moto-dev-center",
+  "version": "${SAFE_VERSION}",
+  "git_commit": "${SAFE_COMMIT}",
+  "release": "${RELEASE_NAME}",
+  "target": "${TARGET}",
+  "rustc": "${RUSTC_VERSION}",
+  "glibc": "${GLIBC_VERSION}",
+  "created_at": "${CREATED_AT}",
+  "compatibility_verified": true,
+  "root_owned": $([[ "$(id -u)" -eq 0 ]] && echo true || echo false)
+}
+JSON
+chmod 0644 "$STAGING/release.json" "$STAGING/README.md" 2>/dev/null || true
+
+(
+  cd "$STAGING"
+  {
+    find bin share -type f -print0
+    printf 'release.json\0'
+    if [[ -f README.md ]]; then printf 'README.md\0'; fi
+  } | sort -z | xargs -0 sha256sum > SHA256SUMS
+)
+chmod 0644 "$STAGING/SHA256SUMS"
+if [[ -n "$(find "$STAGING" -type l -print -quit)" ]]; then
+  fail "staged release must not contain symlinks"
+fi
+
+chmod 0755 "$STAGING"
+if [[ "$(id -u)" -eq 0 ]]; then
+  chown -R 0:0 "$STAGING"
+  chown 0:0 "$DEPLOY_ROOT" "$RELEASES_DIR"
+fi
+
+if [[ -e "$RELEASE_DIR" ]]; then
+  OLD_DIR="${RELEASE_DIR}.replaced.$$"
+  mv "$RELEASE_DIR" "$OLD_DIR"
+  mv "$STAGING" "$RELEASE_DIR"
+  rm -rf -- "$OLD_DIR"
+else
+  mv "$STAGING" "$RELEASE_DIR"
+fi
+STAGING=""
+
+if [[ "$ACTIVATE" -eq 1 ]]; then
+  tmp_link="$DEPLOY_ROOT/.current.tmp.$$"
+  ln -s "releases/$RELEASE_NAME" "$tmp_link"
+  if [[ "$(id -u)" -eq 0 ]]; then
+    chown -h 0:0 "$tmp_link"
+  fi
+  mv -Tf "$tmp_link" "$DEPLOY_ROOT/current"
+fi
+
+printf 'packaged release %s at %s\n' "$RELEASE_NAME" "$RELEASE_DIR"

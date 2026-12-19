@@ -2,7 +2,7 @@
 
 Private, self-hosted Developer Control Plane for managing projects, Git worktrees, Workmux, tmux, Pi agents, OpenSpec changes, Docker containers, and server resources.
 
-This repository provides a Rust/Axum API, a read-only host collector over a Unix domain socket, a SvelteKit static SPA dashboard shell, a repeatable Just-based development workflow, and a persistent DevContainer wired for host-side Workmux and Git worktrees. The collector gathers host identity and resource metrics, read-only Git project and OpenSpec metadata, restricted Pi agent lifecycle metadata, and explicitly enabled native-host Docker inventory. Workmux control and other unimplemented integrations remain future work.
+This repository provides a Rust/Axum API, a read-only host collector over a Unix domain socket, a SvelteKit static SPA dashboard shell, a repeatable Just-based development workflow, and a persistent DevContainer wired for host-side Workmux and Git worktrees. The collector gathers host identity and resource metrics, read-only Git project and OpenSpec metadata, restricted Pi agent lifecycle metadata, and explicitly enabled native-host Docker inventory. Production packaging, hardened systemd units, secure socket access, private Tailscale Serve documentation, and verified deployment scripts live under `deploy/` and are documented in [Production deployment](docs/production-deployment.md); Workmux control and other unimplemented integrations remain future work.
 
 ## Tech stack
 
@@ -105,6 +105,7 @@ The web dev server proxies `/api` to `http://127.0.0.1:3000`, so the browser can
 | `just collector` | Run the read-only `moto-collector` process (inside the DevContainer this reports container test data) |
 | `just test-collector` | Run collector protocol tests and API collector integration tests |
 | `just test-bridge` | Run project-scoped Pi agent status bridge tests |
+| `just deploy-check` | Syntax-check deployment scripts and run non-privileged deployment fixture tests |
 | `just dev-web` | Run only the SvelteKit web server (`web/`) |
 | `just smoke-dev` | Start the development stack, verify API health and frontend reachability, and stop all started processes |
 | `just fmt` | Format Rust and frontend code |
@@ -268,7 +269,7 @@ curl http://127.0.0.1:3000/api/collector/status
 
 Protocol and safety summary:
 
-- Unix domain socket default `/tmp/moto-dev-center-collector.sock` (override with `MOTO_COLLECTOR_SOCKET` for both processes); socket permissions are user-only (`0600`). This is a **development/single-user limitation**: the API and collector currently run as the same user, and `0600` prevents a separately deployed API service user from connecting. Do not weaken it to world access; the required restricted group-based access for separate service users is deferred to a future secure deployment change (see below).
+- Unix domain socket default `/tmp/moto-dev-center-collector.sock` (override with `MOTO_COLLECTOR_SOCKET` for both processes); development socket permissions are user-only (`0600`). Production deployment can explicitly configure a restricted group and socket mode (`0660`) with a `/run/moto-dev-center` directory (`0750`) for separate API/collector service users; the development default remains `0600` and world-accessible sockets are never allowed. See `docs/production-deployment.md` and the socket configuration variables below.
 - Protocol version 1: one newline-delimited JSON request/response per connection, `get_snapshot` plus additive `get_projects`, `get_agents`, `get_openspec`, `get_system`, and `get_containers`, request limit 4096 bytes, response limit 65536 bytes, per-connection collector I/O timeout (2s default), and API request timeout (`MOTO_COLLECTOR_REQUEST_TIMEOUT_MS`, default 1000ms). Oversized domain responses are trimmed deterministically with `truncated: true`. `get_snapshot` responses remain compatible; an older collector returns `unsupported_method` for newer methods, which the API isolates to that refresh domain.
 - Status freshness: `unavailable` when no snapshot has been cached, `fresh` when the snapshot age since the last successful refresh is within `MOTO_COLLECTOR_STALE_AFTER_SECS` (default 30s), and `stale` when older. Failed refreshes retain the last snapshot, mark `collector.connected = false`, and record `collector.last_error`.
 - The collector does not execute shell/external commands, use general network access, modify repositories/OpenSpec/Docker, run Git helpers, access host tmux, or read private Pi content. Docker access is limited to explicitly enabled native-host, fixed read-only API GETs; the API and DevContainer never receive a Docker socket mount. Agent and OpenSpec collection remain bounded metadata-only reads, and no database or additional service is introduced.
@@ -280,7 +281,7 @@ System snapshots preserve hostname, OS, uptime, collection time, host/container 
 
 RAM comes from `/proc/meminfo`: used memory is `MemTotal - MemAvailable`; swap used is `SwapTotal - SwapFree`. Disk usage uses direct `statvfs` calls for deduplicated absolute paths from `MOTO_SYSTEM_MOUNTS` (default `/`, blank disables mounts), reporting total, available, used, and percentage independently per mount. Recognized CPU thermal zones are read below `/sys/class/thermal`; unsupported sensors and failed metrics carry `unsupported`, `unavailable`, or `not_applicable` with null values rather than fake zeros. Zero swap explicitly reports no swap configured. Container-provenance metrics describe the container's view and are never labeled as actual host resources.
 
-Manual live verification inside the DevContainer with the real collector, API, and frontend (no mock metrics) confirmed the Server and Containers pages load real API-backed data: `/api/system` reported fresh container-provenance CPU/load, RAM/swap, and root-mount usage, while CPU temperature reported `unsupported` because no supported sensor was exposed; `/api/containers` reported a fresh Docker `disabled` state with empty inventory, and no Docker socket was present or mounted. The manually started services were stopped afterwards. Native-host Docker inventory and CPU-temperature verification remain pending deployment to a native host collector.
+Manual live verification inside the DevContainer with the real collector, API, and frontend (no mock metrics) confirmed the Server and Containers pages load real API-backed data: `/api/system` reported fresh container-provenance CPU/load, RAM/swap, and root-mount usage, while CPU temperature reported `unsupported` because no supported sensor was exposed; `/api/containers` reported a fresh Docker `disabled` state with empty inventory, and no Docker socket was present or mounted. The manually started services were stopped afterwards. Native host metrics/dashboard including host provenance and CPU-temperature/availability were subsequently verified on the native host with project/Pi/Docker disabled; native-host Docker inventory remains disabled and is deferred to a separate approved future change.
 
 ### Docker inventory (read-only, opt-in native host)
 
@@ -302,7 +303,7 @@ The Projects dashboard page consumes `GET /api/projects` and renders real API da
 
 ### Agent monitoring (read-only)
 
-Agent monitoring is disabled by default and reads only validated metadata files written by the opt-in project-scoped Pi extension described above. It is enabled only when `MOTO_AGENT_STATUS_DIR` is explicitly configured as an absolute path to an existing owner-only (`0700`) restricted directory that is not a symlink. Missing, unreadable, symlinked, or group/world-accessible directories are reported as the Pi bridge integration state `unavailable`; unset/blank configuration reports `disabled`; readable directories report `active`. The Workmux native integration is always reported as `unsupported` in this containerized architecture.
+Agent monitoring is disabled by default and reads only validated metadata files written by the opt-in project-scoped Pi extension described above. It is enabled only when `MOTO_AGENT_STATUS_DIR` is explicitly configured as an absolute path to an existing restricted directory that is not a symlink. By default the directory must be owner-only (`0700`); production can explicitly configure `MOTO_AGENT_STATUS_GROUP` (numeric GID) to require a `0750` directory and direct `0640` records in that restricted group. Missing, unreadable, symlinked, or nonconforming directories are reported as the Pi bridge integration state `unavailable`; unset/blank configuration reports `disabled`; readable directories report `active`. The Workmux native integration is always reported as `unsupported` in this containerized architecture.
 
 The collector reads only direct regular files in the configured directory (no recursion or symlink following), rejects malformed, oversized, or unknown-field records, validates schema version 1 and absolute workspace paths, and deduplicates records by agent type and session id using the newest valid heartbeat. `stale` is derived for `working`/`idle`/`waiting` records whose heartbeat is older than `MOTO_AGENT_STALE_AFTER_SECS` while preserving `reported_state`; terminal `completed`/`error` states are preserved until `MOTO_AGENT_RETENTION_SECS`; `unknown` records remain `unknown`. Records older than retention are omitted. Collection is bounded by record count, file size, and time (`MOTO_AGENT_MAX_RECORDS` default 200, `MOTO_AGENT_MAX_FILE_BYTES` default 4096, `MOTO_AGENT_TIMEOUT_MS` default 250ms), and bounds set `truncated: true`.
 
@@ -324,18 +325,21 @@ Identical archived changes present in multiple worktrees of the same project are
 
 Every snapshot includes `environment` provenance: `host` or `container`. The collector marks execution as `container` when standard container markers are present (`/.dockerenv`, `/run/.containerenv`, or container-related cgroup entries), otherwise `host`; the API status response preserves this field. **Data collected inside the DevContainer is container test data and is never presented as actual host data.**
 
-The production collector is intended to run natively on the Arch host. That remains an explicit manual host prerequisite: repository automation does not install host packages, modify host infrastructure, mount the host collector socket, or configure host services. An API running inside the DevContainer cannot reach a host-native collector socket unless host infrastructure explicitly shares that path later. Host prerequisites remain manual; see the recovery and host prerequisite sections above.
+The production collector runs natively on the Arch host as a verified system-monitoring-only deployment; deployment assets/procedures live under `deploy/` and are documented in [docs/production-deployment.md](docs/production-deployment.md). Repository automation/quality gates never install packages, change host permissions, mount the host collector socket, enable services, configure Tailscale, or deploy. An API running inside the DevContainer cannot reach a host-native collector socket unless host infrastructure explicitly shares that path later.
 
-### Separate service users (future secure deployment)
+### Secure production deployment
 
-A production deployment with **separate API and collector service users** is not implemented by this change. Because the collector currently creates its socket with `0600` permissions, a separate API service user cannot connect to it. A future secure deployment change must replace that single-user assumption with restricted group-based access rather than relaxing the socket to world-accessible permissions:
+Verified native production status: release `0.1.0-a4e1c45` installed successfully and passed native Arch host validation on Arch Linux with systemd 262 and glibc 2.44; root-owned release assets and separate service users; runtime directory `0750` and collector socket `0660`; API bound to `127.0.0.1:3000`; unauthorized local socket/directory access denied; native host metrics/dashboard verified with project/Pi/Docker disabled; Tailscale Serve HTTPS configured tailnet-only; graceful shutdown/restart verified; collector disconnection/stale at 31 seconds and automatic recovery to connected/fresh; API and collector enabled and started after reboot with API health and Tailscale Serve restored without starting the DevContainer. No independent external-network access test was performed or is claimed. Production deployment uses:
 
-- Run the collector and API as distinct unprivileged service users and create a dedicated restricted group (for example `moto-dev-center-collector`) containing only the collector service user and the API service user.
-- Place the socket in a non-world-accessible runtime directory (for example `/run/moto-dev-center`, mode `0750`, owned by the collector service user and restricted group) instead of shared `/tmp`.
-- Make the socket owner the collector service user and group the restricted group with mode `0660`, giving only owner and group read/write access required to connect and exchange protocol messages. Never use world-readable/writable socket permissions.
-- Apply restrictive umask and group ownership atomically or via a protected directory/service-manager setup so the socket is never briefly exposed, and manage group membership only through explicit host deployment configuration—not repository automation.
+- Distinct unprivileged systemd services `moto-dev-center-api.service` and `moto-dev-center-collector.service` with dedicated users, valid systemd 262 configuration (start limits in `[Unit]`, runtime dir ownership from `User=`/`Group=`), automatic boot startup, bounded restarts, graceful shutdown, journald logs, and read-only filesystem/network hardening.
+- Production runtime directory `/run/moto-dev-center` (`0750`), socket mode `0660`, restricted collector group (collector + API only); development default remains `/tmp` + `0600`.
+- Versioned root-owned releases under `/opt/moto-dev-center/releases` with atomic `current` switching, compatibility checks, transactional fresh-host installation/rollback, and retained-release rollback.
+- The API serves the static SPA and `/api` from one origin on loopback only; Tailscale Serve provides restricted tailnet HTTPS with Funnel/public exposure prohibited.
+- **System-monitoring-only current scope:** project roots and Pi bridge remain blank/disabled, Docker remains disabled, collector uses `ProtectHome=yes`, and `/home` permissions/ACLs are never modified. Direct repository/workspace metadata access, per-repository ACL provisioning, and production Git/Worktree/OpenSpec/Pi metadata publishing are deferred to future `add-workspace-metadata-bridge` (all Git repos under `/home/moto/projects`, linked worktrees, GitHub/GitLab, unified personal/company dashboard with no separate environments/access categories, no per-repo ACLs, collector isolated from source/credentials/transcripts, read-only freshness).
+- Docker remains disabled; neither production service receives Docker socket/group access. Optional isolated Docker monitoring is deferred to a separate approved future change.
+- Native host journald lifecycle logs, partial metric handling, and dashboard inaccessibility with Tailscale disconnected were verified; no independent external-network access test was performed or is claimed. All in-scope verification is complete; deferred tasks are documented separately in the archived change's `deferred.md`.
 
-See `docs/architecture.md` for the full requirements. Keep the current `0600` behavior unchanged until that future deployment change is designed and approved.
+See [docs/production-deployment.md](docs/production-deployment.md) for verified results, prerequisites, commands, deferred future changes, and remaining verification steps.
 
 ## Configuration
 
@@ -345,7 +349,11 @@ Backend environment variables:
 | --- | --- | --- |
 | `MOTO_DEV_CENTER_HOST` | `127.0.0.1` | Host interface or hostname to bind |
 | `MOTO_DEV_CENTER_PORT` | `3000` | TCP port to bind (validated as `u16`) |
+| `MOTO_DEV_CENTER_REQUIRE_LOOPBACK` | `false` (production `true`) | Reject non-loopback bind hosts at startup when `true` |
+| `MOTO_DEV_CENTER_STATIC_DIR` | unset (API only) | Optional absolute static SPA directory served with `index.html` fallback; unknown `/api` routes return JSON 404, not SPA fallback |
 | `MOTO_COLLECTOR_SOCKET` | `/tmp/moto-dev-center-collector.sock` | Collector Unix domain socket path (API and collector) |
+| `MOTO_COLLECTOR_SOCKET_GROUP` | unset (development `0600`) | Optional restricted production socket group (name or non-zero GID); requires socket mode `0660` and `0750` parent directory |
+| `MOTO_COLLECTOR_SOCKET_MODE` | `0660` with group; else `0600` | Production restricted group socket mode; only `0660` accepted with a configured group, invalid/unsafe modes fail startup |
 | `MOTO_COLLECTOR_REFRESH_INTERVAL_SECS` | `5` | API snapshot refresh interval in seconds (must be positive) |
 | `MOTO_COLLECTOR_STALE_AFTER_SECS` | `30` | API snapshot stale threshold in seconds (must be positive) |
 | `MOTO_COLLECTOR_REQUEST_TIMEOUT_MS` | `1000` | API collector request timeout in milliseconds (must be positive) |
@@ -355,7 +363,8 @@ Backend environment variables:
 | `MOTO_PROJECT_DISCOVERY_MAX_ENTRIES` | `2000` | Collector maximum visited filesystem entries per discovery run (positive integer) |
 | `MOTO_PROJECT_DISCOVERY_MAX_PROJECTS` | `100` | Collector maximum reported projects (positive integer) |
 | `MOTO_PROJECT_DISCOVERY_TIMEOUT_MS` | `750` | Collector total discovery time budget in milliseconds (positive integer, below default API timeout) |
-| `MOTO_AGENT_STATUS_DIR` | unset (agent monitoring disabled) | Collector and Pi extension restricted bridge directory (absolute path, existing owner-only `0700` directory, never `/srv/pi` or the repository) |
+| `MOTO_AGENT_STATUS_DIR` | unset (agent monitoring disabled) | Collector and Pi extension restricted bridge directory (absolute path, existing owner-only `0700` directory by default, never `/srv/pi` or the repository) |
+| `MOTO_AGENT_STATUS_GROUP` | unset (owner-only default) | Optional production bridge restricted group (numeric GID for Pi extension; collector also validates group mode `0750` dir / `0640` records) |
 | `MOTO_AGENT_STALE_AFTER_SECS` | `30` | Collector heartbeat age after which active agents become stale (positive integer) |
 | `MOTO_AGENT_RETENTION_SECS` | `3600` | Collector age after which agent records are omitted (positive integer) |
 | `MOTO_AGENT_MAX_RECORDS` | `200` | Collector maximum processed agent metadata files per request (positive integer) |
@@ -423,7 +432,7 @@ Run `just workspace-verify` inside the container first; it reports actionable er
 
 ## Static SPA hosting
 
-`just build` writes the frontend static site to `web/build/`. Serve it from a static file server configured to fall back to `index.html` for client-side routes, and route `/api` to the backend on the same origin. If the API is hosted on a different origin, set `PUBLIC_API_BASE_URL` before running `just build` so it is inlined into the static assets. No Node.js runtime is required to serve production assets.
+`just build` writes the frontend static site to `web/build/`. In production the API can serve it directly from `MOTO_DEV_CENTER_STATIC_DIR` on the same origin with `index.html` fallback for client-side routes while preserving `/api` routes and JSON 404 for unknown API paths (see `web/build/` and `docs/production-deployment.md`). Alternatively serve the SPA from another static server and route `/api` to the backend on the same origin; if the API is hosted on a different origin, set `PUBLIC_API_BASE_URL` before running `just build` so it is inlined into the static assets. No Node.js runtime is required to serve production assets.
 
 ## Dashboard notes
 
@@ -461,7 +470,7 @@ This project deliberately does **not**:
 - modify global Workmux configuration automatically
 - execute destructive Git commands
 - extend the collector with arbitrary shell execution, OpenSpec CLI invocation, external Git/helper command invocation, general network access, repository/OpenSpec/Docker mutation, host tmux access, Workmux/tmux monitoring, or Pi transcript/prompt/credential/model-output reads
-- allow Docker access outside the documented native-host opt-in GET boundary, expose Docker environment/secrets/logs/mounts, implement container controls, or add authentication/production deployment automation
+- allow Docker access outside the documented native-host opt-in GET boundary, expose Docker environment/secrets/logs/mounts, implement container controls, or add authentication/automatic production deployment (the `deploy/` scripts are explicit manual operator actions); production units never grant Docker socket or group access
 - introduce Redis or PostgreSQL
 - modify infrastructure outside the repository
 
@@ -470,4 +479,5 @@ Do not commit secrets, credentials, tokens, private configuration, or agent sess
 ## Documentation
 
 - [Architecture](docs/architecture.md)
+- [Production deployment](docs/production-deployment.md)
 - [Agent guidance](AGENTS.md)

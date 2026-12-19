@@ -8,6 +8,7 @@ import motoAgentStatusExtension, {
 	mapLifecycleEvent,
 	recordHasOnlyAllowedFields,
 	resolveBridgeDirectory,
+	resolveBridgeGroupGid,
 	statusFileName,
 	type AgentStatusRecord
 } from '../.pi/extensions/moto-agent-status.ts';
@@ -293,5 +294,134 @@ describe('Pi extension integration', () => {
 				process.env.MOTO_AGENT_STATUS_DIR = previous;
 			}
 		}
+	});
+});
+
+describe('production group-restricted bridge mode', () => {
+	function currentGid(): number {
+		return typeof process.getegid === 'function' ? process.getegid() : process.getgid();
+	}
+
+	function currentUid(): number {
+		return typeof process.geteuid === 'function' ? process.geteuid() : process.getuid();
+	}
+
+	test('validates configured group directory and writes atomic 0640 records', () => {
+		const repoRoot = makeTempDir('repo');
+		const statusDir = makeTempDir('group-status', 0o750);
+		const gid = currentGid();
+		const uid = currentUid();
+
+		const resolved = resolveBridgeDirectory(statusDir, {
+			repoRoot,
+			uid,
+			groupId: gid
+		});
+		expect(resolved).toBe(fs.realpathSync(statusDir));
+
+		const controller = new BridgeController({
+			statusDir,
+			sessionId: 'group-session',
+			workspacePath: '/tmp/workspace',
+			now: () => 1_700_000_000_000,
+			heartbeatIntervalMs: 0,
+			groupId: gid
+		});
+		controller.start('idle');
+		const files = fs.readdirSync(statusDir);
+		expect(files).toHaveLength(1);
+		const finalPath = path.join(statusDir, files[0]);
+		let stat = fs.statSync(finalPath);
+		expect(stat.mode & 0o777).toBe(0o640);
+		expect(stat.gid).toBe(gid);
+
+		// Replacing the record must preserve scoped group/mode permissions.
+		controller.setState('working');
+		const replaced = fs.readdirSync(statusDir);
+		expect(replaced).toEqual(files);
+		stat = fs.statSync(finalPath);
+		expect(stat.mode & 0o777).toBe(0o640);
+		expect(stat.gid).toBe(gid);
+		const raw = JSON.parse(fs.readFileSync(finalPath, 'utf8')) as AgentStatusRecord;
+		expect(raw.state).toBe('working');
+		expect(recordHasOnlyAllowedFields(raw)).toBe(true);
+	});
+
+	test('refuses wrong group, wrong mode, world permissions, and symlinks', () => {
+		const repoRoot = makeTempDir('repo');
+		const statusDir = makeTempDir('group-invalid', 0o750);
+		const gid = currentGid();
+		expect(
+			resolveBridgeDirectory(statusDir, {
+				repoRoot,
+				uid: currentUid(),
+				groupId: gid + 1
+			})
+		).toBeNull();
+
+		fs.chmodSync(statusDir, 0o755);
+		expect(
+			resolveBridgeDirectory(statusDir, {
+				repoRoot,
+				uid: currentUid(),
+				groupId: gid
+			})
+		).toBeNull();
+
+		fs.chmodSync(statusDir, 0o700);
+		expect(
+			resolveBridgeDirectory(statusDir, {
+				repoRoot,
+				uid: currentUid(),
+				groupId: gid
+			})
+		).toBeNull();
+
+		fs.chmodSync(statusDir, 0o2750);
+		expect(
+			resolveBridgeDirectory(statusDir, {
+				repoRoot,
+				uid: currentUid(),
+				groupId: gid
+			})
+		).toBeNull();
+
+		const linkParent = makeTempDir('group-link-parent');
+		const link = path.join(linkParent, 'link');
+		fs.symlinkSync(statusDir, link);
+		expect(
+			resolveBridgeDirectory(link, {
+				repoRoot,
+				uid: currentUid(),
+				groupId: gid
+			})
+		).toBeNull();
+	});
+
+	test('group env parsing and default owner-only regression', () => {
+		expect(resolveBridgeGroupGid(undefined)).toBeUndefined();
+		expect(resolveBridgeGroupGid('   ')).toBeUndefined();
+		expect(resolveBridgeGroupGid('0')).toBeNull();
+		expect(resolveBridgeGroupGid('not-a-gid')).toBeNull();
+		expect(resolveBridgeGroupGid(String(currentGid()))).toBe(currentGid());
+
+		const repoRoot = makeTempDir('repo');
+		const groupDir = makeTempDir('default-reject', 0o750);
+		expect(resolveBridgeDirectory(groupDir, { repoRoot })).toBeNull();
+		const specialDir = makeTempDir('default-special', 0o700);
+		fs.chmodSync(specialDir, 0o1700);
+		expect(resolveBridgeDirectory(specialDir, { repoRoot })).toBeNull();
+		const ownerDir = makeTempDir('default-owner', 0o700);
+		expect(resolveBridgeDirectory(ownerDir, { repoRoot })).toBe(fs.realpathSync(ownerDir));
+		const controller = new BridgeController({
+			statusDir: ownerDir,
+			sessionId: 'default-session',
+			workspacePath: '/tmp/workspace',
+			now: () => 1_000,
+			heartbeatIntervalMs: 0
+		});
+		controller.start('idle');
+		const [file] = fs.readdirSync(ownerDir);
+		expect(fs.statSync(path.join(ownerDir, file)).mode & 0o777).toBe(0o600);
 	});
 });

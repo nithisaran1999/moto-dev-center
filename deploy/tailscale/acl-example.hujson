@@ -1,0 +1,19 @@
+// Example restricted tailnet policy fragment for Moto Dev Center.
+// Merge into the tailnet policy file; do not commit Tailscale auth keys,
+// certificates, or private credentials. Tailscale Serve must proxy HTTPS to
+// http://127.0.0.1:3000 and Funnel must remain disabled.
+{
+  "tagOwners": {
+    "tag:moto-dev-center": ["autogroup:admin"]
+  },
+  "groups": {
+    "group:moto-dev-center-viewers": ["autogroup:admin"]
+  },
+  "acls": [
+    {
+      "action": "accept",
+      "src": ["group:moto-dev-center-viewers"],
+      "dst": ["tag:moto-dev-center:443"]
+    }
+  ]
+}

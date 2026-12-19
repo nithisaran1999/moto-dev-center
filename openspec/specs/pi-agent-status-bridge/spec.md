@@ -22,14 +22,14 @@ The repository SHALL provide a project-local Pi extension in `.pi/extensions/` t
 - **THEN** no files under `/srv/pi`, global Workmux configuration, or global Pi configuration are created or modified
 
 ### Requirement: Restricted bridge directory boundary
-The extension SHALL write only into the explicitly configured dedicated runtime directory, MUST NOT create the directory when it is missing, MUST refuse paths resolving inside `/srv/pi` or the tracked repository, and MUST write records atomically with user-only file permissions. A host-to-container bridge directory MUST be a manually provisioned restricted location rather than a shared world-accessible directory.
+The extension SHALL write only into the explicitly configured dedicated runtime directory, MUST NOT create the directory when it is missing, MUST refuse paths resolving inside `/srv/pi` or the tracked repository, and MUST write records atomically with restricted permissions. A host-to-container bridge directory MUST be a manually provisioned restricted location rather than a shared world-accessible directory.
 
 #### Scenario: Missing or forbidden bridge directory is refused
 - **WHEN** the configured status directory is missing, not a directory, or resolves inside `/srv/pi` or the repository
 - **THEN** the extension makes no status writes and does not create directories
 
 #### Scenario: Restricted metadata writes
-- **WHEN** the extension writes or replaces a status record
+- **WHEN** the extension writes or replaces a status record in the default mode
 - **THEN** it uses an atomic temporary-file replace with `0600` permissions and a filename derived from a safe hash rather than raw session input
 
 ### Requirement: Minimal lifecycle metadata only
@@ -102,3 +102,18 @@ Documentation SHALL record the verified Workmux 0.1.286 and Pi 1.10.0 compatibil
 #### Scenario: Opt-in host prerequisite is documented
 - **WHEN** a developer enables agent monitoring
 - **THEN** the documentation describes manually creating and restricting the dedicated runtime directory, configuring `MOTO_AGENT_STATUS_DIR` for Pi and the collector, and binding it into the container without automatic host or global configuration changes
+
+### Requirement: Group-restricted production bridge mode
+The extension SHALL support an explicit opt-in production group bridge mode for a separate collector service user. In that mode it SHALL require a manually provisioned directory owned by the current user with the configured restricted group and `0750` mode, write records atomically as `0640` files in that group, and refuse mismatched-group or world-accessible targets. Without explicit group configuration, owner-only behavior SHALL remain.
+
+#### Scenario: Valid production group bridge writes restricted records
+- **WHEN** the bridge directory is owned by the current user with the configured restricted group and `0750` mode
+- **THEN** the extension writes atomic record replacements with mode `0640` and that group without creating or changing the directory
+
+#### Scenario: Unsafe production bridge is refused
+- **WHEN** the configured directory has wrong ownership, a different group, world permissions, or a symlink
+- **THEN** the extension writes no status records and does not modify permissions or directories
+
+#### Scenario: Default behavior stays owner-only
+- **WHEN** no production bridge group is configured
+- **THEN** the extension continues to require and write only owner-only `0700` directory and `0600` records and refuses group-accessible targets

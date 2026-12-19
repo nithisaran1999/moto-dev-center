@@ -118,6 +118,11 @@ clean:
     cargo clean
     rm -rf web/build web/.svelte-kit
 
+# Validate deployment scripts and fixtures without modifying host state
+deploy-check:
+    bash -n deploy/scripts/check-binary-compat.sh deploy/scripts/package-release.sh deploy/scripts/access-manage.sh deploy/scripts/deploy-production.sh
+    bun test tests/deployment.test.ts
+
 # Verify workspace paths, mounts, permissions, Git metadata, and SSH forwarding
 workspace-verify:
     @./scripts/workspace-verify.sh

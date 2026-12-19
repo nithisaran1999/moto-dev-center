@@ -586,3 +586,74 @@ fn record_count_and_time_bounds_truncate_safely() {
     assert!(snapshot.agents.is_empty());
     assert!(snapshot.truncated);
 }
+
+#[test]
+fn production_group_bridge_validates_directory_and_record_permissions() {
+    let root = TempDir::new("group-bridge");
+    let status_dir = root.child("status");
+    fs::create_dir_all(&status_dir).expect("create status dir");
+    fs::set_permissions(&status_dir, fs::Permissions::from_mode(0o750)).ok();
+    let current_gid = unsafe { libc::getegid() };
+
+    let record = |state: &str, session: &str| {
+        json!({
+            "schema_version": 1,
+            "agent_type": "pi",
+            "session_id": session,
+            "workspace_path": "/tmp/workspace",
+            "state": state,
+            "status_updated_at_unix_ms": 1_700_000_000_000_u64,
+            "heartbeat_unix_ms": 1_700_000_000_000_u64,
+        })
+        .to_string()
+    };
+    let valid = status_dir.join("valid.json");
+    fs::write(&valid, record("idle", "valid-session")).expect("write valid");
+    fs::set_permissions(&valid, fs::Permissions::from_mode(0o640)).expect("valid mode");
+    let wrong_mode = status_dir.join("wrong-mode.json");
+    fs::write(&wrong_mode, record("working", "wrong-mode-session")).expect("write wrong mode");
+    fs::set_permissions(&wrong_mode, fs::Permissions::from_mode(0o644)).expect("wrong mode");
+    let link = status_dir.join("symlink.json");
+    symlink(&valid, &link).expect("create symlink");
+
+    let config = config_for(&status_dir).with_status_group_gid(Some(current_gid));
+    let projects = project_config(Vec::new());
+    let snapshot = collect_agents_at(&config, &projects, 1_700_000_000_000)
+        .expect("group bridge collection succeeds");
+    assert_eq!(
+        snapshot.integrations[0].status,
+        AgentIntegrationStatus::Active
+    );
+    assert_eq!(snapshot.agents.len(), 1);
+    assert_eq!(snapshot.agents[0].session_id, "valid-session");
+
+    let default_config = config_for(&status_dir);
+    let default_snapshot = collect_agents_at(&default_config, &projects, 1_700_000_000_000)
+        .expect("default collection succeeds");
+    assert_eq!(
+        default_snapshot.integrations[0].status,
+        AgentIntegrationStatus::Unavailable
+    );
+
+    fs::set_permissions(&status_dir, fs::Permissions::from_mode(0o755)).expect("world mode");
+    let world_snapshot = collect_agents_at(&config, &projects, 1_700_000_000_000)
+        .expect("world collection succeeds");
+    assert_eq!(
+        world_snapshot.integrations[0].status,
+        AgentIntegrationStatus::Unavailable
+    );
+
+    fs::set_permissions(&status_dir, fs::Permissions::from_mode(0o750)).expect("restore mode");
+    let wrong_gid = if current_gid == 65_534 {
+        65_533
+    } else {
+        65_534
+    };
+    let mismatch = config_for(&status_dir).with_status_group_gid(Some(wrong_gid));
+    let mismatch_snapshot = collect_agents_at(&mismatch, &projects, 1_700_000_000_000)
+        .expect("group mismatch collection succeeds");
+    assert_eq!(
+        mismatch_snapshot.integrations[0].status,
+        AgentIntegrationStatus::Unavailable
+    );
+}

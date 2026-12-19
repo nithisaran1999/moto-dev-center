@@ -12,14 +12,19 @@ pub mod openspec;
 pub mod projects;
 pub mod system;
 
+use std::path::PathBuf;
+
 use axum::extract::State;
-use axum::routing::get;
+use axum::http::StatusCode;
+use axum::response::IntoResponse;
+use axum::routing::{any, get};
 use axum::{Json, Router};
 use moto_dev_center_core::{
     AgentsStatusResponse, CollectorStatusResponse, ContainersStatusResponse, HealthResponse,
     OpenSpecStatusResponse, ProjectsStatusResponse, SystemStatusResponse, VersionResponse,
 };
 use tokio::net::TcpListener;
+use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::{DefaultMakeSpan, DefaultOnResponse, TraceLayer};
 use tracing::Level;
 
@@ -130,11 +135,26 @@ pub fn app_with_infrastructure_caches(
     system: SystemCache,
     containers: ContainerCache,
 ) -> Router {
+    app_with_infrastructure_caches_and_static_assets(
+        collector, projects, agents, openspec, system, containers, None,
+    )
+}
+
+/// Build the API router with all six caches and an optional static SPA directory.
+pub fn app_with_infrastructure_caches_and_static_assets(
+    collector: CollectorCache,
+    projects: ProjectCache,
+    agents: AgentCache,
+    openspec: OpenSpecCache,
+    system: SystemCache,
+    containers: ContainerCache,
+    static_dir: Option<PathBuf>,
+) -> Router {
     let trace_layer = TraceLayer::new_for_http()
         .make_span_with(DefaultMakeSpan::new().level(Level::INFO))
         .on_response(DefaultOnResponse::new().level(Level::INFO));
 
-    Router::new()
+    let routes = Router::new()
         .route("/api/health", get(health))
         .route("/api/version", get(version))
         .route("/api/collector/status", get(collector_status))
@@ -143,15 +163,31 @@ pub fn app_with_infrastructure_caches(
         .route("/api/openspec", get(openspec_status))
         .route("/api/system", get(system_status))
         .route("/api/containers", get(containers_status))
-        .layer(trace_layer)
-        .with_state(AppState {
-            collector,
-            projects,
-            agents,
-            openspec,
-            system,
-            containers,
-        })
+        .route("/api", any(api_not_found))
+        .route("/api/{*rest}", any(api_not_found));
+
+    let router = if let Some(dir) = static_dir {
+        let index = dir.join("index.html");
+        routes.fallback_service(ServeDir::new(dir).fallback(ServeFile::new(index)))
+    } else {
+        routes
+    };
+
+    router.layer(trace_layer).with_state(AppState {
+        collector,
+        projects,
+        agents,
+        openspec,
+        system,
+        containers,
+    })
+}
+
+async fn api_not_found() -> impl IntoResponse {
+    (
+        StatusCode::NOT_FOUND,
+        Json(serde_json::json!({"error": "not_found", "message": "API route not found"})),
+    )
 }
 
 async fn health() -> Json<HealthResponse> {
@@ -217,6 +253,12 @@ pub async fn shutdown_signal() {
 
 /// Run the API server until a shutdown signal is received.
 pub async fn run(config: Config) -> Result<(), String> {
+    config
+        .validate_bind_policy()
+        .map_err(|error| error.to_string())?;
+    let static_dir = config
+        .validated_static_dir()
+        .map_err(|error| error.to_string())?;
     let bind_addr = config.bind_addr();
     let listener = TcpListener::bind(&bind_addr)
         .await
@@ -237,6 +279,9 @@ pub async fn run(config: Config) -> Result<(), String> {
         collector_config.request_timeout,
     );
 
+    let static_dir_display = static_dir
+        .as_deref()
+        .map_or_else(|| "disabled".to_owned(), |path| path.display().to_string());
     tracing::info!(
         address = %local_addr,
         host = %config.host,
@@ -244,6 +289,7 @@ pub async fn run(config: Config) -> Result<(), String> {
         service = moto_dev_center_core::SERVICE_NAME,
         version = moto_dev_center_core::SERVICE_VERSION,
         collector_socket = %collector_config.socket_path.display(),
+        static_dir = %static_dir_display,
         collector_refresh_interval_secs = collector_config.refresh_interval.as_secs(),
         collector_request_timeout_ms = collector_config.request_timeout.as_millis() as u64,
         collector_stale_after_secs = collector_config.stale_after.as_secs(),
@@ -283,13 +329,14 @@ pub async fn run(config: Config) -> Result<(), String> {
 
     let serve_result = axum::serve(
         listener,
-        app_with_infrastructure_caches(
+        app_with_infrastructure_caches_and_static_assets(
             cache,
             project_cache,
             agent_cache,
             openspec_cache,
             system_cache,
             container_cache,
+            static_dir,
         ),
     )
     .with_graceful_shutdown(shutdown_signal())
