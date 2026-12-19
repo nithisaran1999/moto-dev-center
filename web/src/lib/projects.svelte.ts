@@ -1,4 +1,5 @@
 import { PUBLIC_API_BASE_URL } from '$app/env/public';
+import { parseWorkspaceMetadata, type WorkspaceMetadataStatus } from './workspace-metadata';
 
 export type CollectionEnvironment = 'host' | 'container';
 export type RemoteProvider = 'github' | 'gitlab' | 'other' | 'unknown';
@@ -56,6 +57,7 @@ export interface ProjectsStatusResponse {
 	freshness: SnapshotFreshness;
 	snapshot_age_seconds: number | null;
 	snapshot: ProjectDiscoverySnapshot | null;
+	workspace_metadata?: WorkspaceMetadataStatus | null;
 }
 
 const REQUEST_TIMEOUT_MS = 5000;
@@ -126,7 +128,12 @@ class ProjectsStore {
 				throw new Error('Invalid projects response');
 			}
 
-			this.status = body;
+			this.status = {
+				...body,
+				workspace_metadata: parseWorkspaceMetadata(
+					(body as unknown as Record<string, unknown>).workspace_metadata
+				)
+			};
 			this.error = null;
 		} catch (error) {
 			this.error =

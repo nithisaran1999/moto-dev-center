@@ -7,6 +7,7 @@ REPO_ROOT="$(cd -- "$SCRIPT_DIR/../.." && pwd -P)"
 DEPLOY_ROOT="${MOTO_DEPLOY_ROOT:-/opt/moto-dev-center}"
 API_BIN="${MOTO_API_BIN:-$REPO_ROOT/target/release/moto-dev-center-api}"
 COLLECTOR_BIN="${MOTO_COLLECTOR_BIN:-$REPO_ROOT/target/release/moto-collector}"
+PUBLISHER_BIN="${MOTO_PUBLISHER_BIN:-$REPO_ROOT/target/release/moto-workspace-publisher}"
 STATIC_DIR="${MOTO_STATIC_DIR:-$REPO_ROOT/web/build}"
 VERSION=""
 GIT_COMMIT=""
@@ -19,6 +20,7 @@ usage: package-release.sh [options]
   --output-root DIR     deployment root (default /opt/moto-dev-center)
   --api-bin FILE        moto-dev-center-api binary
   --collector-bin FILE  moto-collector binary
+  --publisher-bin FILE  moto-workspace-publisher binary
   --static-dir DIR      built SPA directory (contains index.html)
   --version VERSION     release version (default workspace Cargo.toml version)
   --git-commit COMMIT   git commit metadata (default current short SHA or nogit)
@@ -32,6 +34,7 @@ while [[ $# -gt 0 ]]; do
     --output-root) DEPLOY_ROOT="$2"; shift 2 ;;
     --api-bin) API_BIN="$2"; shift 2 ;;
     --collector-bin) COLLECTOR_BIN="$2"; shift 2 ;;
+    --publisher-bin) PUBLISHER_BIN="$2"; shift 2 ;;
     --static-dir) STATIC_DIR="$2"; shift 2 ;;
     --version) VERSION="$2"; shift 2 ;;
     --git-commit) GIT_COMMIT="$2"; shift 2 ;;
@@ -69,6 +72,8 @@ fi
 [[ -L "$API_BIN" ]] && fail "API binary must not be a symlink: $API_BIN"
 [[ -f "$COLLECTOR_BIN" ]] || fail "missing collector binary: $COLLECTOR_BIN"
 [[ -L "$COLLECTOR_BIN" ]] && fail "collector binary must not be a symlink: $COLLECTOR_BIN"
+[[ -f "$PUBLISHER_BIN" ]] || fail "missing publisher binary: $PUBLISHER_BIN"
+[[ -L "$PUBLISHER_BIN" ]] && fail "publisher binary must not be a symlink: $PUBLISHER_BIN"
 [[ -d "$STATIC_DIR" && -f "$STATIC_DIR/index.html" ]] || fail "static directory must contain index.html: $STATIC_DIR"
 if [[ -n "$(find "$STATIC_DIR" -type l -print -quit)" ]]; then
   fail "static directory must not contain symlinks: $STATIC_DIR"
@@ -103,6 +108,7 @@ RELEASE_DIR="$RELEASES_DIR/$RELEASE_NAME"
 # Verify compatibility before staging/activating.
 "$SCRIPT_DIR/check-binary-compat.sh" "$API_BIN"
 "$SCRIPT_DIR/check-binary-compat.sh" "$COLLECTOR_BIN"
+"$SCRIPT_DIR/check-binary-compat.sh" "$PUBLISHER_BIN"
 
 if [[ -e "$RELEASE_DIR" ]]; then
   if [[ "$FORCE" -ne 1 ]]; then
@@ -127,8 +133,10 @@ trap cleanup EXIT
 install -d -m 0755 "$STAGING/bin" "$STAGING/share/web"
 install -m 0755 "$API_BIN" "$STAGING/bin/moto-dev-center-api"
 install -m 0755 "$COLLECTOR_BIN" "$STAGING/bin/moto-collector"
+install -m 0755 "$PUBLISHER_BIN" "$STAGING/bin/moto-workspace-publisher"
 "$SCRIPT_DIR/check-binary-compat.sh" "$STAGING/bin/moto-dev-center-api"
 "$SCRIPT_DIR/check-binary-compat.sh" "$STAGING/bin/moto-collector"
+"$SCRIPT_DIR/check-binary-compat.sh" "$STAGING/bin/moto-workspace-publisher"
 cp -a "$STATIC_DIR/." "$STAGING/share/web/"
 find "$STAGING/share/web" -type d -exec chmod 0755 {} +
 find "$STAGING/share/web" -type f -exec chmod 0644 {} +
@@ -158,6 +166,8 @@ cat > "$STAGING/release.json" <<JSON
   "glibc": "${GLIBC_VERSION}",
   "created_at": "${CREATED_AT}",
   "compatibility_verified": true,
+  "components": ["api", "collector", "workspace_publisher"],
+  "has_workspace_publisher": true,
   "root_owned": $([[ "$(id -u)" -eq 0 ]] && echo true || echo false)
 }
 JSON

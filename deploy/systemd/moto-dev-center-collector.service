@@ -1,7 +1,7 @@
 [Unit]
 Description=Moto Dev Center read-only host collector
 Documentation=file://@DEPLOY_ROOT@/current/README.md
-After=network.target
+After=network.target moto-dev-center-workspace-publisher.service
 Before=moto-dev-center-api.service
 Wants=network.target
 StartLimitIntervalSec=60s
@@ -11,7 +11,7 @@ StartLimitBurst=5
 Type=simple
 User=@COLLECTOR_USER@
 Group=@SOCKET_GROUP@
-SupplementaryGroups=@AGENT_GROUP@
+SupplementaryGroups=@WORKSPACE_METADATA_GROUP@
 ExecStart=@DEPLOY_ROOT@/current/bin/moto-collector
 EnvironmentFile=@ETC_DIR@/collector.env
 Restart=on-failure
@@ -31,7 +31,7 @@ PrivateTmp=yes
 PrivateDevices=yes
 ProtectSystem=strict
 ProtectHome=yes
-ReadOnlyPaths=@DEPLOY_ROOT@
+ReadOnlyPaths=@DEPLOY_ROOT@ /run/moto-dev-center-workspace
 InaccessiblePaths=-@USER_HOME@/.ssh -@USER_HOME@/.pi -@USER_HOME@/.gnupg -/srv/pi
 ProtectKernelTunables=yes
 ProtectKernelModules=yes

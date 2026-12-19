@@ -15,6 +15,11 @@
 		CardTitle
 	} from '#lib/components/ui/card';
 	import { projects, type ProjectWorktree, type RemoteProvider } from '#lib/projects.svelte';
+	import {
+		workspaceStateLabel,
+		workspaceStateMessage,
+		workspaceUiState
+	} from '#lib/workspace-metadata';
 
 	const snapshot = $derived(projects.status?.snapshot ?? null);
 	const freshness = $derived(projects.status?.freshness ?? 'unavailable');
@@ -23,6 +28,18 @@
 		projects.loading && projects.status === null && projects.error === null
 	);
 	const projectList = $derived(snapshot?.projects ?? []);
+	const workspace = $derived(projects.status?.workspace_metadata ?? null);
+	const workspaceState = $derived(
+		workspace
+			? workspaceUiState(
+					workspace,
+					snapshot !== null,
+					projectList.length,
+					snapshot?.truncated ?? false
+				)
+			: null
+	);
+	const workspaceMessage = $derived(workspaceStateMessage(workspaceState, workspace));
 
 	onMount(() => {
 		projects.start();
@@ -77,6 +94,15 @@
 					{snapshot.environment === 'container' ? 'Container data' : 'Host data'}
 				</Badge>
 			{/if}
+			{#if workspace && workspaceStateLabel(workspaceState)}
+				<Badge
+					variant={workspaceState === 'disabled' || workspaceState === 'unavailable'
+						? 'destructive'
+						: 'outline'}
+				>
+					{workspaceStateLabel(workspaceState)}
+				</Badge>
+			{/if}
 			{#if projects.status}
 				<Badge
 					variant={freshness === 'stale' ? 'destructive' : 'secondary'}
@@ -96,6 +122,17 @@
 			</Button>
 		</div>
 	</div>
+
+	{#if workspaceMessage && workspaceState !== 'partial'}
+		<Card
+			class={workspaceState === 'disabled' ? 'border-muted-foreground/40' : 'border-amber-500/40'}
+		>
+			<CardContent class="py-4 text-sm">
+				<p class="font-medium">{workspaceStateLabel(workspaceState)}</p>
+				<p class="mt-1 text-muted-foreground">{workspaceMessage}</p>
+			</CardContent>
+		</Card>
+	{/if}
 
 	{#if projects.error}
 		<Card class="border-destructive/40">
@@ -124,10 +161,16 @@
 					Projects unavailable
 				</CardTitle>
 				<CardDescription>
-					No project discovery snapshot is available from the collector yet. Ensure the collector is
-					running and project roots are configured with <code class="font-mono text-xs">
-						MOTO_PROJECT_ROOTS
-					</code>.
+					{#if workspaceState === 'disabled'}
+						Workspace metadata bridge is not configured. Enable the workspace publisher and bridge
+						to discover projects under the configured project roots.
+					{:else if workspaceState === 'unavailable'}
+						The workspace publisher snapshot is unavailable or unsafe. No projects are being shown;
+						this is not an empty project list.
+					{:else}
+						No project discovery snapshot is available from the collector yet. Ensure the collector
+						or workspace publisher is running and configured roots are available.
+					{/if}
 				</CardDescription>
 			</CardHeader>
 			<CardContent class="space-y-3 text-sm">
@@ -164,8 +207,8 @@
 					No projects discovered
 				</CardTitle>
 				<CardDescription>
-					No Git repositories were found under the configured project roots. Configure
-					<code class="font-mono text-xs">MOTO_PROJECT_ROOTS</code> in the collector to discover projects.
+					No Git repositories were found under the configured project roots. This is an active empty
+					result from the workspace publisher or collector configuration.
 				</CardDescription>
 			</CardHeader>
 		</Card>

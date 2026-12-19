@@ -1,0 +1,54 @@
+[Unit]
+Description=Moto Dev Center workspace metadata publisher
+Documentation=file://@DEPLOY_ROOT@/current/README.md
+After=local-fs.target
+Before=moto-dev-center-collector.service
+StartLimitIntervalSec=60s
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=@PUBLISHER_USER@
+Group=@WORKSPACE_METADATA_GROUP@
+ExecStart=@DEPLOY_ROOT@/current/bin/moto-workspace-publisher
+EnvironmentFile=@ETC_DIR@/publisher.env
+Environment=MOTO_WORKSPACE_REQUIRE_ISOLATION=1
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=10s
+RuntimeDirectory=moto-dev-center-workspace
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
+UMask=0027
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=moto-dev-center-workspace-publisher
+
+# Sandboxing: read-only repositories/status metadata, write only bridge runtime dir.
+# systemd supplementary group lists extend user groups; startup enforcement clears all
+# supplementary groups, drops CAP_SETGID/CAP_SETPCAP from bounding/ambient and
+# all capability sets, verifies no-new-privileges, and fails closed beforehand.
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadOnlyPaths=/home/@PUBLISHER_USER@/projects
+InaccessiblePaths=-/home/@PUBLISHER_USER@/.ssh -/home/@PUBLISHER_USER@/.pi -/home/@PUBLISHER_USER@/.gnupg -/srv/pi -/run/user -/run/moto-dev-center
+RestrictAddressFamilies=AF_UNIX
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=CAP_SETGID CAP_SETPCAP
+AmbientCapabilities=CAP_SETGID CAP_SETPCAP
+
+[Install]
+WantedBy=multi-user.target

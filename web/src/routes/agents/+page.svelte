@@ -22,6 +22,12 @@
 		type AgentRecord,
 		type AgentState
 	} from '#lib/agents.svelte';
+	import {
+		workspaceDomainState,
+		workspaceStateLabel,
+		workspaceStateMessage,
+		workspaceUiState
+	} from '#lib/workspace-metadata';
 
 	const snapshot = $derived(agents.status?.snapshot ?? null);
 	const freshness = $derived(agents.status?.freshness ?? 'unavailable');
@@ -31,6 +37,19 @@
 	);
 	const agentList = $derived(snapshot?.agents ?? []);
 	const piBridge = $derived(integrationFor('pi_project_status_bridge'));
+	const workspace = $derived(agents.status?.workspace_metadata ?? null);
+	const workspaceState = $derived(
+		workspace
+			? workspaceUiState(
+					workspace,
+					snapshot !== null,
+					agentList.length,
+					snapshot?.truncated ?? false
+				)
+			: null
+	);
+	const workspaceMessage = $derived(workspaceStateMessage(workspaceState, workspace));
+	const agentsWorkspaceDomain = $derived(workspaceDomainState(workspace, 'agents'));
 
 	onMount(() => {
 		agents.start();
@@ -161,6 +180,15 @@
 					{snapshot.environment === 'container' ? 'Container data' : 'Host data'}
 				</Badge>
 			{/if}
+			{#if workspace && workspaceStateLabel(workspaceState)}
+				<Badge
+					variant={workspaceState === 'disabled' || workspaceState === 'unavailable'
+						? 'destructive'
+						: 'outline'}
+				>
+					{workspaceStateLabel(workspaceState)}
+				</Badge>
+			{/if}
 			{#if agents.status}
 				<Badge
 					variant={freshness === 'stale' ? 'destructive' : 'secondary'}
@@ -180,6 +208,20 @@
 			</Button>
 		</div>
 	</div>
+
+	{#if workspaceMessage && workspaceState !== 'partial'}
+		<Card
+			class={workspaceState === 'disabled' ? 'border-muted-foreground/40' : 'border-amber-500/40'}
+		>
+			<CardContent class="py-4 text-sm">
+				<p class="font-medium">{workspaceStateLabel(workspaceState)}</p>
+				<p class="mt-1 text-muted-foreground">{workspaceMessage}</p>
+				{#if agentsWorkspaceDomain?.error}
+					<p class="mt-1 text-xs text-muted-foreground">{agentsWorkspaceDomain.error}</p>
+				{/if}
+			</CardContent>
+		</Card>
+	{/if}
 
 	{#if agents.error}
 		<Card class="border-destructive/40">
@@ -208,10 +250,16 @@
 					Agent monitoring unavailable
 				</CardTitle>
 				<CardDescription>
-					No agent monitoring snapshot is available from the collector yet. Ensure the collector is
-					running and the opt-in Pi status bridge is configured with
-					<code class="font-mono text-xs">MOTO_AGENT_STATUS_DIR</code> pointing to a restricted runtime
-					directory.
+					{#if workspaceState === 'disabled'}
+						Workspace metadata bridge is not configured; agent visibility is unavailable and not
+						equivalent to zero agents running.
+					{:else if workspaceState === 'unavailable'}
+						The workspace publisher metadata is unavailable. No inference is made that zero agents
+						are running.
+					{:else}
+						Pi agent visibility is opt-in and limited to projects using the status bridge extension.
+						Projects that have not opted in are not claimed to have zero agents.
+					{/if}
 				</CardDescription>
 			</CardHeader>
 			<CardContent class="space-y-3 text-sm">

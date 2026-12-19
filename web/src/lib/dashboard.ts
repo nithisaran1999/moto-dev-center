@@ -24,11 +24,24 @@ import type {
 	OpenSpecWorkspaceKind
 } from './openspec.svelte';
 import type { ProjectsStatusResponse } from './projects.svelte';
+import {
+	workspaceDomainState,
+	workspaceUiState,
+	type WorkspaceMetadataStatus,
+	type WorkspaceUiState
+} from './workspace-metadata';
 
 export type HealthState = 'checking' | 'connected' | 'unavailable';
 
 export type AvailabilityKind =
-	'available' | 'empty' | 'partial' | 'unavailable' | 'disabled' | 'unsupported' | 'not_applicable';
+	| 'available'
+	| 'empty'
+	| 'partial'
+	| 'stale'
+	| 'unavailable'
+	| 'disabled'
+	| 'unsupported'
+	| 'not_applicable';
 
 export interface SourceState<T> {
 	status: T | null;
@@ -69,6 +82,7 @@ interface StatusLike<S extends SnapshotLike> {
 	freshness: SnapshotFreshness;
 	snapshot_age_seconds: number | null;
 	snapshot: S | null;
+	workspace_metadata?: WorkspaceMetadataStatus | null;
 }
 
 export type SourceKey = 'system' | 'containers' | 'projects' | 'agents' | 'openspec';
@@ -87,6 +101,9 @@ export interface SourceStatus {
 	provenance: CollectionEnvironment | null;
 	truncated: boolean;
 	hasSnapshot: boolean;
+	workspaceState: WorkspaceUiState | null;
+	workspaceError: string | null;
+	workspaceAgeSeconds: number | null;
 }
 
 export interface ProjectSummary {
@@ -366,6 +383,22 @@ function sourceStatus<S extends SnapshotLike, T extends StatusLike<S>>(
 ): SourceStatus {
 	const status = source.status;
 	const snapshot = status?.snapshot ?? null;
+	const workspace = status?.workspace_metadata ?? null;
+	const workspaceState = workspace
+		? workspaceUiState(
+				workspace,
+				snapshot !== null,
+				snapshot ? 1 : 0,
+				snapshot?.truncated ?? false,
+				key === 'projects'
+					? 'projects'
+					: key === 'agents'
+						? 'agents'
+						: key === 'openspec'
+							? 'openspec'
+							: undefined
+			)
+		: null;
 	return {
 		key,
 		label: SOURCE_LABELS[key],
@@ -379,23 +412,48 @@ function sourceStatus<S extends SnapshotLike, T extends StatusLike<S>>(
 		collectorError: status ? status.collector.last_error : null,
 		provenance: snapshot ? snapshot.environment : null,
 		truncated: snapshot ? snapshot.truncated : false,
-		hasSnapshot: snapshot !== null
+		hasSnapshot: snapshot !== null,
+		workspaceState,
+		workspaceError: workspace?.error ?? null,
+		workspaceAgeSeconds: workspace?.snapshot_age_seconds ?? null
 	};
 }
 
 function buildProjectSummary(source: SourceState<ProjectsStatusResponse>): ProjectSummary {
 	const status = source.status;
 	const snapshot = status?.snapshot ?? null;
+	const workspace = status?.workspace_metadata ?? null;
+	const workspaceState = workspace
+		? workspaceUiState(
+				workspace,
+				snapshot !== null,
+				snapshot ? 1 : 0,
+				snapshot?.truncated ?? false,
+				'projects'
+			)
+		: null;
 	if (snapshot === null) {
+		const availability: AvailabilityKind =
+			workspaceState === 'disabled'
+				? 'disabled'
+				: workspaceState === 'unavailable'
+					? 'unavailable'
+					: 'unavailable';
 		return {
-			availability: 'unavailable',
+			availability,
 			loading: source.loading,
 			projects: null,
 			linkedWorktrees: null,
 			dirtyWorktrees: null,
 			dirtyProjects: null,
 			truncated: false,
-			detail: source.error ?? status?.collector.last_error ?? 'Projects unavailable.',
+			detail:
+				workspaceState === 'disabled'
+					? 'Workspace metadata bridge disabled.'
+					: (workspace?.error ??
+						source.error ??
+						status?.collector.last_error ??
+						'Projects unavailable.'),
 			provenance: null
 		};
 	}
@@ -416,15 +474,19 @@ function buildProjectSummary(source: SourceState<ProjectsStatusResponse>): Proje
 		}
 	}
 	const truncated = snapshot.truncated;
+	const domainState = workspaceDomainState(workspace, 'projects');
+	const summaryTruncated =
+		truncated || domainState?.status === 'partial' || domainState?.truncated || false;
+	const stale = workspaceState === 'stale';
 	return {
-		availability: truncated ? 'partial' : 'available',
+		availability: stale ? 'stale' : summaryTruncated ? 'partial' : 'available',
 		loading: source.loading,
 		projects,
 		linkedWorktrees,
 		dirtyWorktrees,
 		dirtyProjects,
-		truncated,
-		detail: `${projects} ${projects === 1 ? 'project' : 'projects'}, ${dirtyProjects} dirty · ${linkedWorktrees} linked ${linkedWorktrees === 1 ? 'worktree' : 'worktrees'}, ${dirtyWorktrees} dirty${truncated ? ' (partial)' : ''}`,
+		truncated: summaryTruncated,
+		detail: `${stale ? `Stale publisher snapshot (${workspace?.snapshot_age_seconds ?? 'unknown'}s old). ` : ''}${projects} ${projects === 1 ? 'project' : 'projects'}, ${dirtyProjects} dirty · ${linkedWorktrees} linked ${linkedWorktrees === 1 ? 'worktree' : 'worktrees'}, ${dirtyWorktrees} dirty${summaryTruncated ? ' (partial)' : ''}`,
 		provenance: snapshot.environment
 	};
 }
@@ -456,17 +518,33 @@ function agentMonitoringFromSnapshot(
 function buildAgentSummary(source: SourceState<AgentsStatusResponse>): AgentSummary {
 	const status = source.status;
 	const snapshot = status?.snapshot ?? null;
+	const workspace = status?.workspace_metadata ?? null;
+	const workspaceState = workspace
+		? workspaceUiState(
+				workspace,
+				snapshot !== null,
+				snapshot ? 1 : 0,
+				snapshot?.truncated ?? false,
+				'agents'
+			)
+		: null;
 	if (snapshot === null) {
 		return {
-			availability: 'unavailable',
+			availability: workspaceState === 'disabled' ? 'disabled' : 'unavailable',
 			loading: source.loading,
 			working: null,
 			idle: null,
 			stale: null,
 			total: null,
-			monitoring: 'missing',
+			monitoring: workspaceState === 'disabled' ? 'disabled' : 'missing',
 			truncated: false,
-			detail: source.error ?? status?.collector.last_error ?? 'Agents unavailable.',
+			detail:
+				workspaceState === 'disabled'
+					? 'Workspace metadata bridge disabled; Pi agent visibility is unavailable.'
+					: (workspace?.error ??
+						source.error ??
+						status?.collector.last_error ??
+						'Agents unavailable.'),
 			provenance: null
 		};
 	}
@@ -514,14 +592,18 @@ function buildAgentSummary(source: SourceState<AgentsStatusResponse>): AgentSumm
 		else if (agent.state === 'stale') stale += 1;
 	}
 	const total = snapshot.agents.length;
+	const domainState = workspaceDomainState(workspace, 'agents');
+	const partial =
+		snapshot.truncated || domainState?.status === 'partial' || domainState?.truncated || false;
+	const stalePublisher = workspaceState === 'stale';
 	return {
 		...base,
-		availability: snapshot.truncated ? 'partial' : 'available',
+		availability: stalePublisher ? 'stale' : partial ? 'partial' : 'available',
 		working,
 		idle,
 		stale,
 		total,
-		detail: `${working} working of ${total} total, ${idle} idle, ${stale} stale${snapshot.truncated ? ' (partial)' : ''}`
+		detail: `${stalePublisher ? `Stale publisher snapshot (${workspace?.snapshot_age_seconds ?? 'unknown'}s old). ` : ''}${working} working of ${total} total, ${idle} idle, ${stale} stale${partial ? ' (partial)' : ''}`
 	};
 }
 
@@ -533,16 +615,32 @@ function activeOpenSpecChanges(source: SourceState<OpenSpecStatusResponse>) {
 function buildOpenSpecSummary(source: SourceState<OpenSpecStatusResponse>): OpenSpecSummary {
 	const status = source.status;
 	const snapshot = status?.snapshot ?? null;
+	const workspace = status?.workspace_metadata ?? null;
+	const workspaceState = workspace
+		? workspaceUiState(
+				workspace,
+				snapshot !== null,
+				snapshot ? 1 : 0,
+				snapshot?.truncated ?? false,
+				'openspec'
+			)
+		: null;
 	if (snapshot === null) {
 		return {
-			availability: 'unavailable',
+			availability: workspaceState === 'disabled' ? 'disabled' : 'unavailable',
 			loading: source.loading,
 			activeChanges: null,
 			completedTasks: null,
 			totalTasks: null,
 			progressPercent: null,
 			truncated: false,
-			detail: source.error ?? status?.collector.last_error ?? 'OpenSpec unavailable.',
+			detail:
+				workspaceState === 'disabled'
+					? 'Workspace metadata bridge disabled.'
+					: (workspace?.error ??
+						source.error ??
+						status?.collector.last_error ??
+						'OpenSpec unavailable.'),
 			provenance: null
 		};
 	}
@@ -556,18 +654,22 @@ function buildOpenSpecSummary(source: SourceState<OpenSpecStatusResponse>): Open
 	}
 	const progressPercent = totalTasks > 0 ? Math.round((completedTasks / totalTasks) * 100) : 0;
 	const truncated = snapshot.truncated;
+	const domainState = workspaceDomainState(workspace, 'openspec');
+	const summaryTruncated =
+		truncated || domainState?.status === 'partial' || domainState?.truncated || false;
+	const stalePublisher = workspaceState === 'stale';
 	const detail =
 		totalTasks > 0
-			? `${active.length} active ${active.length === 1 ? 'change' : 'changes'} · ${completedTasks} / ${totalTasks} tasks (${progressPercent}%)${truncated ? ' (partial)' : ''}`
-			: `${active.length} active ${active.length === 1 ? 'change' : 'changes'} · no tasks${truncated ? ' (partial)' : ''}`;
+			? `${stalePublisher ? `Stale publisher snapshot (${workspace?.snapshot_age_seconds ?? 'unknown'}s old). ` : ''}${active.length} active ${active.length === 1 ? 'change' : 'changes'} · ${completedTasks} / ${totalTasks} tasks (${progressPercent}%)${summaryTruncated ? ' (partial)' : ''}`
+			: `${stalePublisher ? `Stale publisher snapshot (${workspace?.snapshot_age_seconds ?? 'unknown'}s old). ` : ''}${active.length} active ${active.length === 1 ? 'change' : 'changes'} · no tasks${summaryTruncated ? ' (partial)' : ''}`;
 	return {
-		availability: truncated ? 'partial' : 'available',
+		availability: stalePublisher ? 'stale' : summaryTruncated ? 'partial' : 'available',
 		loading: source.loading,
 		activeChanges: active.length,
 		completedTasks,
 		totalTasks,
 		progressPercent,
-		truncated,
+		truncated: summaryTruncated,
 		detail,
 		provenance: snapshot.environment
 	};
@@ -1230,6 +1332,48 @@ function buildAttention(input: DashboardInput, sources: SourceStatus[]): Attenti
 			}
 		}
 
+		if (
+			source.workspaceState &&
+			source.workspaceState !== 'available' &&
+			source.workspaceState !== 'empty' &&
+			source.workspaceState !== 'legacy'
+		) {
+			if (source.workspaceState === 'disabled') {
+				items.push({
+					kind: 'unavailable',
+					severity: 'warning',
+					title: `${source.label} workspace publisher disabled`,
+					detail:
+						'Workspace metadata bridge is not configured; published metadata is not being collected.',
+					href: source.href
+				});
+			} else if (source.workspaceState === 'unavailable') {
+				items.push({
+					kind: 'unavailable',
+					severity: 'warning',
+					title: `${source.label} workspace publisher unavailable`,
+					detail: source.workspaceError ?? 'The publisher snapshot is unavailable.',
+					href: source.href
+				});
+			} else if (source.workspaceState === 'stale') {
+				items.push({
+					kind: 'stale',
+					severity: 'warning',
+					title: `${source.label} publisher snapshot stale`,
+					detail: `Publisher snapshot age is ${source.workspaceAgeSeconds ?? 'unknown'} seconds beyond the stale threshold.`,
+					href: source.href
+				});
+			} else if (source.workspaceState === 'partial' && !source.truncated) {
+				items.push({
+					kind: 'truncated',
+					severity: 'warning',
+					title: `${source.label} published metadata partial`,
+					detail: source.workspaceError ?? 'Published results are partial.',
+					href: source.href
+				});
+			}
+		}
+
 		if (source.error) {
 			items.push({
 				kind: 'source_error',
@@ -1267,7 +1411,11 @@ function buildAttention(input: DashboardInput, sources: SourceStatus[]): Attenti
 				source.error === null &&
 				source.collectorError === null &&
 				source.hasSnapshot &&
-				!source.truncated
+				!source.truncated &&
+				(source.workspaceState === null ||
+					source.workspaceState === 'available' ||
+					source.workspaceState === 'empty' ||
+					source.workspaceState === 'legacy')
 		) &&
 		items.length === 0;
 

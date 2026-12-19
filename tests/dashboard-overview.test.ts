@@ -1048,3 +1048,128 @@ describe("navigation and Overview presentation", () => {
     expect(layoutSource).toContain("max-w-7xl");
   });
 });
+
+describe("workspace publisher status aggregation", () => {
+  const baseWorkspace = {
+    source: "bridge",
+    freshness: "fresh",
+    published_at_unix_ms: 1000,
+    snapshot_age_seconds: 1,
+    sequence: 1,
+    publisher_version: "0.1.0",
+    partial: false,
+    truncated: false,
+    error: null,
+    domains: [
+      { domain: "projects", status: "available", truncated: false, error: null },
+      { domain: "openspec", status: "available", truncated: false, error: null },
+      { domain: "agents", status: "available", truncated: false, error: null }
+    ]
+  };
+
+  function withWorkspace(statusValue, workspace_metadata) {
+    return { ...statusValue, workspace_metadata };
+  }
+
+  test("disabled and unavailable publisher states are not shown as zero project values", () => {
+    const disabled = buildDashboardView(
+      baseInput({
+        projects: source(
+          withWorkspace(status(null), { ...baseWorkspace, source: "disabled" })
+        ),
+        agents: source(
+          withWorkspace(status(null), { ...baseWorkspace, source: "disabled" })
+        ),
+        openspec: source(
+          withWorkspace(status(null), { ...baseWorkspace, source: "disabled" })
+        )
+      })
+    );
+    expect(disabled.summary.projects.projects).toBeNull();
+    expect(disabled.summary.projects.availability).toBe("disabled");
+    expect(disabled.summary.projects.detail).toContain("disabled");
+    expect(disabled.summary.agents.availability).toBe("disabled");
+    expect(disabled.summary.openspec.availability).toBe("disabled");
+    expect(
+      disabled.attention.items.some((item) =>
+        String(item.title).includes("workspace publisher disabled")
+      )
+    ).toBeTrue();
+    expect(disabled.attention.complete).toBeFalse();
+
+    const unavailable = buildDashboardView(
+      baseInput({
+        projects: source(
+          withWorkspace(status(null), {
+            ...baseWorkspace,
+            freshness: "unavailable",
+            error: "publisher missing"
+          })
+        )
+      })
+    );
+    expect(unavailable.summary.projects.projects).toBeNull();
+    expect(unavailable.summary.projects.detail).toContain("publisher missing");
+    expect(unavailable.summary.projects.availability).toBe("unavailable");
+    expect(
+      unavailable.attention.items.some((item) =>
+        String(item.detail).includes("publisher missing")
+      )
+    ).toBeTrue();
+  });
+
+  test("stale publisher status stays stale and partial domain stays partial", () => {
+    const stale = buildDashboardView(
+      baseInput({
+        projects: source(
+          withWorkspace(status(projectsSnapshot([project("demo")])), {
+            ...baseWorkspace,
+            freshness: "stale",
+            snapshot_age_seconds: 90
+          })
+        )
+      })
+    );
+    expect(stale.summary.projects.availability).toBe("stale");
+    expect(stale.summary.projects.detail).toContain("Stale publisher snapshot");
+    expect(
+      stale.attention.items.some((item) => String(item.title).includes("publisher snapshot stale"))
+    ).toBeTrue();
+    expect(stale.attention.complete).toBeFalse();
+
+    const partial = buildDashboardView(
+      baseInput({
+        projects: source(
+          withWorkspace(status(projectsSnapshot([project("demo")])), {
+            ...baseWorkspace,
+            partial: true,
+            truncated: true,
+            domains: [
+              { domain: "projects", status: "partial", truncated: true, error: null },
+              { domain: "openspec", status: "available", truncated: false, error: null },
+              { domain: "agents", status: "available", truncated: false, error: null }
+            ]
+          })
+        )
+      })
+    );
+    expect(partial.summary.projects.availability).toBe("partial");
+    expect(partial.summary.projects.detail).toContain("partial");
+  });
+
+  test("fresh available empty projects remain genuine empty and provenance remains host", () => {
+    const view = buildDashboardView(
+      baseInput({
+        projects: source(
+          withWorkspace(status(projectsSnapshot([], { environment: "host" })), baseWorkspace)
+        )
+      })
+    );
+    expect(view.summary.projects.projects).toBe(0);
+    expect(view.summary.projects.availability).toBe("available");
+    expect(view.summary.projects.provenance).toBe("host");
+    const card = view.summary.cards.find((candidate) => candidate.key === "projects");
+    expect(card?.value).toBe("0");
+    expect(view.attention.complete).toBeTrue();
+  });
+});

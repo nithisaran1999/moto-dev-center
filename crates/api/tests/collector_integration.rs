@@ -266,6 +266,7 @@ async fn handle_fake_connection(mut stream: UnixStream, behavior: FakeBehavior) 
                     openspec: None,
                     system: None,
                     containers: None,
+                    workspace_metadata: None,
                 },
             };
             write_protocol_response(&mut stream, &response).await;

@@ -6,6 +6,7 @@
 use serde::{Deserialize, Serialize};
 
 pub mod collector;
+pub mod workspace;
 
 pub use collector::{
     AgentIntegration, AgentIntegrationKind, AgentIntegrationStatus, AgentMonitoringSnapshot,
@@ -20,6 +21,14 @@ pub use collector::{
     ProjectsStatusResponse, ProtocolErrorCode, ProtocolMethod, ProtocolRequest, ProtocolResponse,
     ProtocolResult, RemoteInfo, RemoteProvider, SharedServiceKind, SnapshotFreshness, SwapUsage,
     SystemSnapshot, SystemStatusResponse, WorkingTreeStatus,
+};
+pub use workspace::{
+    DEFAULT_WORKSPACE_METADATA_MAX_FILE_BYTES, DEFAULT_WORKSPACE_METADATA_STALE_AFTER_SECS,
+    DEFAULT_WORKSPACE_PUBLISH_INTERVAL_SECS, MAX_WORKSPACE_METADATA_MAX_FILE_BYTES,
+    MAX_WORKSPACE_PUBLISH_INTERVAL_SECS, MIN_WORKSPACE_PUBLISH_INTERVAL_SECS,
+    WORKSPACE_METADATA_SCHEMA_VERSION, WorkspaceDomainName, WorkspaceDomainSnapshot,
+    WorkspaceDomainState, WorkspaceDomainStatus, WorkspaceMetadataDomains, WorkspaceMetadataFile,
+    WorkspaceMetadataSource, WorkspaceMetadataStatus, sanitize_reason,
 };
 
 /// Canonical service name reported by the API.

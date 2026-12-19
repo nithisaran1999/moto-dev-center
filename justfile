@@ -70,6 +70,14 @@ dev-api:
 collector:
     cargo run -p moto-dev-center-collector --bin moto-collector
 
+# Run the unprivileged workspace metadata publisher (configure roots/bridge env first)
+publisher:
+    cargo run -p moto-dev-center-publisher --bin moto-workspace-publisher
+
+# Run shared workspace, publisher, and collector bridge tests
+test-workspace:
+    cargo test -p moto-dev-center-workspace -p moto-dev-center-publisher -p moto-dev-center-collector
+
 # Run collector, system, mock-Docker, API, and frontend integration tests
 test-collector:
     cargo test -p moto-dev-center-collector
@@ -120,7 +128,7 @@ clean:
 
 # Validate deployment scripts and fixtures without modifying host state
 deploy-check:
-    bash -n deploy/scripts/check-binary-compat.sh deploy/scripts/package-release.sh deploy/scripts/access-manage.sh deploy/scripts/deploy-production.sh
+    bash -n deploy/scripts/check-binary-compat.sh deploy/scripts/package-release.sh deploy/scripts/access-manage.sh deploy/scripts/deploy-production.sh deploy/scripts/verify-publisher-isolation.sh
     bun test tests/deployment.test.ts
 
 # Verify workspace paths, mounts, permissions, Git metadata, and SSH forwarding

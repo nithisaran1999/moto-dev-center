@@ -6,17 +6,6 @@ Defines the system-monitoring-only isolation boundary of the production collecto
 
 ## Requirements
 
-### Requirement: System-monitoring-only production profile
-The production deployment SHALL default to system-monitoring-only operation: project roots unconfigured, Pi agent bridge unconfigured, Docker monitoring disabled, collector sandboxed with `ProtectHome=yes`, and no changes to `/home` permissions or ACLs. Native host system metrics and provenance/freshness reporting SHALL remain available.
-
-#### Scenario: Fresh production installation stays system-only
-- **WHEN** the production release is installed and started on the native host
-- **THEN** project discovery and Pi agent monitoring report disabled, Docker reports disabled, system metrics report native host provenance, and `/home` permissions/ACLs remain unchanged
-
-#### Scenario: System-only behavior survives upgrade and restart
-- **WHEN** the system-only deployment is restarted or upgraded without explicit workspace bridge configuration
-- **THEN** no project roots, agent bridge, Docker access, or home ACL grants are added automatically
-
 ### Requirement: No direct repository access in secure deployment
 The production collector SHALL NOT receive direct access to source repositories, `.git` metadata, OpenSpec working files, agent transcripts, or per-repository ACL provisioning as part of this change. Deployment helpers SHALL NOT be documented or enabled as an approved production path for direct workspace metadata collection.
 
@@ -28,17 +17,6 @@ The production collector SHALL NOT receive direct access to source repositories,
 - **WHEN** operators follow the secure deployment procedures for this change
 - **THEN** no POSIX ACL or bind mount is added for project repositories or agent workspace directories
 
-### Requirement: Workspace metadata integration deferred
-Direct workspace metadata collection SHALL be deferred to a separate `add-workspace-metadata-bridge` change. This change SHALL record the future requirements without implementing or enabling them.
-
-#### Scenario: Deferred change owns workspace integration
-- **WHEN** future workspace discovery is planned or implemented
-- **THEN** it is scoped to `add-workspace-metadata-bridge`, including discovery under `/home/moto/projects`, linked worktrees, GitHub/GitLab support, unified personal/company projects with no separate environments or access categories, Git/Worktree/OpenSpec/Pi metadata publishing, no per-repository ACL provisioning, collector isolation from source/credentials/transcripts, and read-only freshness reporting
-
-#### Scenario: Current deployment does not claim deferred capability
-- **WHEN** the current secure deployment verification or documentation is reviewed
-- **THEN** it does not claim live project, worktree, OpenSpec, or Pi agent discovery and records those capabilities as deferred
-
 ### Requirement: Read-only system monitoring and freshness preserved
 The system-monitoring-only production collector SHALL remain read-only and SHALL continue reporting native host metrics with collection timestamps, independent metric availability, and API freshness/disconnection/staleness behavior without fabricating data when the collector is unavailable.
 
@@ -49,3 +27,44 @@ The system-monitoring-only production collector SHALL remain read-only and SHALL
 #### Scenario: Host provenance is preserved
 - **WHEN** system metrics are collected natively on the Arch host
 - **THEN** snapshots and API status report host provenance and never present container data as host data
+
+### Requirement: Isolated production collector profile
+Production SHALL run the collector with `ProtectHome=yes`, no direct project-root configuration, no raw Pi status/configuration access, and Docker monitoring disabled. Workspace metadata SHALL come only from the validated publisher bridge outside the user's home, while native host system monitoring and provenance reporting remain available.
+
+#### Scenario: Production collector has no direct workspace access
+- **WHEN** the production collector service runs with the workspace bridge configured
+- **THEN** it cannot read `/home/moto/projects`, repository Git metadata, OpenSpec source files, Pi configuration, Pi sessions, or Pi raw status files directly
+
+#### Scenario: Workspace bridge configuration preserves home isolation
+- **WHEN** an operator configures the production workspace bridge
+- **THEN** no `/home` permission change, bind mount, or per-repository ACL is added and `ProtectHome=yes` remains in the collector unit
+
+#### Scenario: Docker remains disabled
+- **WHEN** the production collector starts with workspace bridge enabled
+- **THEN** Docker monitoring remains disabled with no Docker socket or group access
+
+### Requirement: Production collector reads only validated publisher snapshots
+In production bridge mode the collector SHALL source projects, OpenSpec progress, and agent metadata exclusively from a validated publisher snapshot in the configured bridge directory. It MUST NOT scan configured project roots, read raw Pi metadata directories, or follow snapshot paths into repositories or home directories.
+
+#### Scenario: Collector serves published workspace metadata
+- **WHEN** a client requests projects, OpenSpec, or agents from the production collector and a valid fresh snapshot exists
+- **THEN** the collector returns metadata from that snapshot with preserved host provenance and does not touch repository or home paths
+
+#### Scenario: Raw collector source settings remain unconfigured
+- **WHEN** production deployment configuration is installed or upgraded
+- **THEN** `MOTO_PROJECT_ROOTS` and `MOTO_AGENT_STATUS_DIR` remain blank for the collector while the publisher owns configured project roots and optional Pi metadata input
+
+#### Scenario: Publisher bridge unavailable does not fall back to direct access
+- **WHEN** the production bridge snapshot is missing, stale, malformed, or rejected
+- **THEN** the collector reports the publisher state truthfully and never falls back to scanning repositories, home directories, or raw Pi status files
+
+### Requirement: System monitoring remains independent
+Native host system metrics, collector status, and container-disabled reporting SHALL remain independent of workspace publisher availability and SHALL preserve native host provenance and existing freshness/disconnection semantics.
+
+#### Scenario: Publisher outage does not break host metrics
+- **WHEN** the workspace publisher is stopped or the bridge snapshot is invalid while the collector is running
+- **THEN** host system metrics and collector status continue serving with host provenance and existing truthfulness behavior
+
+#### Scenario: Collector disconnect behavior remains truthful
+- **WHEN** the production collector stops or becomes unreachable
+- **THEN** the API remains available and retains cached system/workspace snapshots with existing disconnected/stale semantics rather than fabricating zero data

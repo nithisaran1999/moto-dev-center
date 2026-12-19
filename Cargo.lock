@@ -1510,6 +1510,7 @@ dependencies = [
  "hyper-util",
  "libc",
  "moto-dev-center-core",
+ "moto-dev-center-workspace",
  "serde",
  "serde_json",
  "time",
@@ -1525,6 +1526,32 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "moto-dev-center-publisher"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "moto-dev-center-core",
+ "moto-dev-center-workspace",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "moto-dev-center-workspace"
+version = "0.1.0"
+dependencies = [
+ "gix",
+ "libc",
+ "moto-dev-center-core",
+ "serde",
+ "serde_json",
+ "tracing",
 ]
 
 [[package]]

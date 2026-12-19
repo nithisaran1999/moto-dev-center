@@ -105,6 +105,8 @@
 				return 'Empty';
 			case 'partial':
 				return 'Partial';
+			case 'stale':
+				return 'Stale';
 			case 'disabled':
 				return 'Disabled';
 			case 'unsupported':
@@ -123,6 +125,7 @@
 			case 'available':
 				return 'secondary';
 			case 'partial':
+			case 'stale':
 			case 'disabled':
 			case 'unsupported':
 			case 'not_applicable':

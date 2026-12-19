@@ -174,6 +174,9 @@ pub struct ProjectsStatusResponse {
     pub snapshot_age_seconds: Option<u64>,
     /// Cached project discovery snapshot, when available.
     pub snapshot: Option<ProjectDiscoverySnapshot>,
+    /// Additive workspace publisher/bridge status, when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_metadata: Option<crate::workspace::WorkspaceMetadataStatus>,
 }
 
 /// Lifecycle state of a discovered OpenSpec change.
@@ -273,6 +276,9 @@ pub struct OpenSpecStatusResponse {
     pub snapshot_age_seconds: Option<u64>,
     /// Cached OpenSpec snapshot, when available.
     pub snapshot: Option<OpenSpecSnapshot>,
+    /// Additive workspace publisher/bridge status, when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_metadata: Option<crate::workspace::WorkspaceMetadataStatus>,
 }
 
 /// Agent monitoring integration kind.
@@ -406,6 +412,9 @@ pub struct AgentsStatusResponse {
     pub snapshot_age_seconds: Option<u64>,
     /// Cached agent monitoring snapshot, when available.
     pub snapshot: Option<AgentMonitoringSnapshot>,
+    /// Additive workspace publisher/bridge status, when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_metadata: Option<crate::workspace::WorkspaceMetadataStatus>,
 }
 
 /// Availability of an individual metric or related metric group.
@@ -868,6 +877,9 @@ pub enum ProtocolResult {
         /// Collected Docker container snapshot, when requested.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         containers: Option<Box<ContainerSnapshot>>,
+        /// Additive workspace publisher/bridge status when applicable.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace_metadata: Option<crate::workspace::WorkspaceMetadataStatus>,
     },
     /// Structured protocol error response.
     Error {
@@ -903,6 +915,7 @@ impl ProtocolResponse {
                 openspec: None,
                 system: None,
                 containers: None,
+                workspace_metadata: None,
             },
         }
     }
@@ -920,6 +933,73 @@ impl ProtocolResponse {
                 openspec: None,
                 system: None,
                 containers: None,
+                workspace_metadata: None,
+            },
+        }
+    }
+
+    /// Build a successful project snapshot response with optional publisher status.
+    #[must_use]
+    pub fn ok_projects_with_metadata(
+        request_id: impl Into<String>,
+        projects: Option<ProjectDiscoverySnapshot>,
+        workspace_metadata: Option<crate::workspace::WorkspaceMetadataStatus>,
+    ) -> Self {
+        Self {
+            protocol_version: PROTOCOL_VERSION,
+            request_id: Some(request_id.into()),
+            result: ProtocolResult::Ok {
+                snapshot: None,
+                projects: projects.map(Box::new),
+                agents: None,
+                openspec: None,
+                system: None,
+                containers: None,
+                workspace_metadata,
+            },
+        }
+    }
+
+    /// Build a successful agent snapshot response with optional publisher status.
+    #[must_use]
+    pub fn ok_agents_with_metadata(
+        request_id: impl Into<String>,
+        agents: Option<AgentMonitoringSnapshot>,
+        workspace_metadata: Option<crate::workspace::WorkspaceMetadataStatus>,
+    ) -> Self {
+        Self {
+            protocol_version: PROTOCOL_VERSION,
+            request_id: Some(request_id.into()),
+            result: ProtocolResult::Ok {
+                snapshot: None,
+                projects: None,
+                agents: agents.map(Box::new),
+                openspec: None,
+                system: None,
+                containers: None,
+                workspace_metadata,
+            },
+        }
+    }
+
+    /// Build a successful OpenSpec snapshot response with optional publisher status.
+    #[must_use]
+    pub fn ok_openspec_with_metadata(
+        request_id: impl Into<String>,
+        openspec: Option<OpenSpecSnapshot>,
+        workspace_metadata: Option<crate::workspace::WorkspaceMetadataStatus>,
+    ) -> Self {
+        Self {
+            protocol_version: PROTOCOL_VERSION,
+            request_id: Some(request_id.into()),
+            result: ProtocolResult::Ok {
+                snapshot: None,
+                projects: None,
+                agents: None,
+                openspec: openspec.map(Box::new),
+                system: None,
+                containers: None,
+                workspace_metadata,
             },
         }
     }
@@ -937,6 +1017,7 @@ impl ProtocolResponse {
                 openspec: None,
                 system: None,
                 containers: None,
+                workspace_metadata: None,
             },
         }
     }
@@ -954,6 +1035,7 @@ impl ProtocolResponse {
                 openspec: Some(Box::new(openspec)),
                 system: None,
                 containers: None,
+                workspace_metadata: None,
             },
         }
     }
@@ -971,6 +1053,7 @@ impl ProtocolResponse {
                 openspec: None,
                 system: Some(Box::new(system)),
                 containers: None,
+                workspace_metadata: None,
             },
         }
     }
@@ -988,6 +1071,7 @@ impl ProtocolResponse {
                 openspec: None,
                 system: None,
                 containers: Some(Box::new(containers)),
+                workspace_metadata: None,
             },
         }
     }
@@ -1242,6 +1326,7 @@ mod tests {
             freshness: SnapshotFreshness::Stale,
             snapshot_age_seconds: Some(31),
             snapshot: Some(sample_projects()),
+            workspace_metadata: None,
         };
         let value = serde_json::to_value(&status).expect("status serializes");
         assert_eq!(value["collector"]["connected"], false);
@@ -1261,6 +1346,7 @@ mod tests {
             freshness: SnapshotFreshness::Unavailable,
             snapshot_age_seconds: None,
             snapshot: None,
+            workspace_metadata: None,
         };
         let value = serde_json::to_value(&empty).expect("empty status serializes");
         assert!(value["snapshot"].is_null());
@@ -1437,6 +1523,7 @@ mod tests {
             freshness: SnapshotFreshness::Stale,
             snapshot_age_seconds: Some(31),
             snapshot: Some(sample_agents()),
+            workspace_metadata: None,
         };
         let value = serde_json::to_value(&status).expect("agents status serializes");
         assert_eq!(value["collector"]["connected"], false);
@@ -1599,6 +1686,7 @@ mod tests {
             freshness: SnapshotFreshness::Stale,
             snapshot_age_seconds: Some(31),
             snapshot: Some(snapshot),
+            workspace_metadata: None,
         };
         let value = serde_json::to_value(&status).expect("openspec status serializes");
         assert_eq!(value["freshness"], "stale");
@@ -1617,6 +1705,7 @@ mod tests {
             freshness: SnapshotFreshness::Unavailable,
             snapshot_age_seconds: None,
             snapshot: None,
+            workspace_metadata: None,
         };
         let value = serde_json::to_value(&empty).expect("empty openspec status serializes");
         assert!(value["snapshot"].is_null());

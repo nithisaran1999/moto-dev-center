@@ -1,17 +1,22 @@
 //! Collector protocol v1 request parsing, response encoding, and bounded reads.
 
 use std::fmt;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use moto_dev_center_core::{
     AgentMonitoringSnapshot, ContainerSnapshot, MAX_RESPONSE_BYTES, OpenSpecSnapshot,
     PROTOCOL_VERSION, ProjectDiscoverySnapshot, ProtocolErrorCode, ProtocolResponse,
-    ProtocolResult, SystemSnapshot,
+    ProtocolResult, SnapshotFreshness, SystemSnapshot, WorkspaceDomainName, WorkspaceDomainState,
+    WorkspaceDomainStatus, WorkspaceMetadataSource, WorkspaceMetadataStatus,
+};
+use moto_dev_center_workspace::bridge::{
+    BridgeAccess, build_workspace_status, read_validated_snapshot,
 };
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::agents::{AgentMonitoringConfig, collect_agents};
-use crate::config::{DockerConfig, SystemConfig};
+use crate::config::{DockerConfig, SystemConfig, WorkspaceMetadataConfig};
 use crate::discovery::{ProjectDiscoveryConfig, collect_projects};
 use crate::docker::collect_containers;
 use crate::host::collect_snapshot;
@@ -144,10 +149,36 @@ pub async fn process_request_with_infrastructure(
     system: &SystemConfig,
     docker: &DockerConfig,
 ) -> ProtocolResponse {
+    process_request_with_infrastructure_and_workspace(
+        bytes,
+        discovery,
+        agent_monitoring,
+        openspec_collection,
+        system,
+        docker,
+        &WorkspaceMetadataConfig::default(),
+    )
+    .await
+}
+
+/// Process all request methods including optional workspace metadata bridge mode.
+#[allow(clippy::too_many_arguments)]
+pub async fn process_request_with_infrastructure_and_workspace(
+    bytes: &[u8],
+    discovery: &ProjectDiscoveryConfig,
+    agent_monitoring: &AgentMonitoringConfig,
+    openspec_collection: &OpenSpecCollectionConfig,
+    system: &SystemConfig,
+    docker: &DockerConfig,
+    workspace_metadata: &WorkspaceMetadataConfig,
+) -> ProtocolResponse {
     let request = match parse_request(bytes) {
         Ok(request) => request,
         Err(response) => return response,
     };
+    if let Some(response) = process_bridge_request(&request, workspace_metadata) {
+        return response;
+    }
     if let Some(response) = process_legacy_request(
         request.clone(),
         discovery,
@@ -172,6 +203,285 @@ pub async fn process_request_with_infrastructure(
     }
 }
 
+fn process_bridge_request(
+    request: &RawProtocolRequest,
+    config: &WorkspaceMetadataConfig,
+) -> Option<ProtocolResponse> {
+    let directory = config.directory.as_deref()?;
+    let domain = match request.method.as_str() {
+        "get_projects" => WorkspaceDomainName::Projects,
+        "get_openspec" => WorkspaceDomainName::Openspec,
+        "get_agents" => WorkspaceDomainName::Agents,
+        _ => return None,
+    };
+    let access = BridgeAccess {
+        group_gid: config.group_gid,
+        owner_uid: config.owner_uid,
+        max_file_bytes: config.max_file_bytes,
+    };
+    let now_unix_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0);
+    match read_validated_snapshot(directory, &access) {
+        Err(error) => {
+            let reason = error.to_string();
+            let status = WorkspaceMetadataStatus {
+                source: WorkspaceMetadataSource::Bridge,
+                freshness: SnapshotFreshness::Unavailable,
+                published_at_unix_ms: None,
+                snapshot_age_seconds: None,
+                sequence: None,
+                publisher_version: None,
+                partial: false,
+                truncated: false,
+                error: Some(reason.clone()),
+                domains: vec![WorkspaceDomainState {
+                    domain,
+                    status: WorkspaceDomainStatus::Unavailable,
+                    truncated: false,
+                    error: Some(reason),
+                }],
+            };
+            Some(bridge_unavailable_response(
+                request.request_id.clone(),
+                domain,
+                status,
+            ))
+        }
+        Ok(file) => {
+            let status = build_workspace_status(&file, now_unix_ms, config.stale_after);
+            match domain {
+                WorkspaceDomainName::Projects => {
+                    let snapshot =
+                        if file.domains.projects.status == WorkspaceDomainStatus::Unavailable {
+                            None
+                        } else {
+                            file.domains.projects.snapshot
+                        };
+                    Some(bridge_projects_response(
+                        request.request_id.clone(),
+                        snapshot,
+                        status,
+                    ))
+                }
+                WorkspaceDomainName::Openspec => {
+                    let snapshot =
+                        if file.domains.openspec.status == WorkspaceDomainStatus::Unavailable {
+                            None
+                        } else {
+                            file.domains.openspec.snapshot
+                        };
+                    Some(bridge_openspec_response(
+                        request.request_id.clone(),
+                        snapshot,
+                        status,
+                    ))
+                }
+                WorkspaceDomainName::Agents => {
+                    let snapshot =
+                        if file.domains.agents.status == WorkspaceDomainStatus::Unavailable {
+                            None
+                        } else {
+                            file.domains.agents.snapshot
+                        };
+                    Some(bridge_agents_response(
+                        request.request_id.clone(),
+                        snapshot,
+                        status,
+                    ))
+                }
+            }
+        }
+    }
+}
+
+fn direct_workspace_status(
+    domain: WorkspaceDomainName,
+    configured: bool,
+    partial: bool,
+    error: Option<String>,
+) -> WorkspaceMetadataStatus {
+    let domain_status = if !configured {
+        WorkspaceDomainStatus::Unavailable
+    } else if partial {
+        WorkspaceDomainStatus::Partial
+    } else {
+        WorkspaceDomainStatus::Available
+    };
+    let error = error
+        .or_else(|| (!configured).then(|| "workspace metadata source not configured".to_owned()));
+    WorkspaceMetadataStatus {
+        source: if configured {
+            WorkspaceMetadataSource::DirectDevelopment
+        } else {
+            WorkspaceMetadataSource::Disabled
+        },
+        freshness: if configured {
+            SnapshotFreshness::Fresh
+        } else {
+            SnapshotFreshness::Unavailable
+        },
+        published_at_unix_ms: None,
+        snapshot_age_seconds: configured.then_some(0),
+        sequence: None,
+        publisher_version: None,
+        partial,
+        truncated: partial,
+        error: error.clone(),
+        domains: vec![WorkspaceDomainState {
+            domain,
+            status: domain_status,
+            truncated: partial,
+            error,
+        }],
+    }
+}
+
+fn bridge_unavailable_response(
+    request_id: String,
+    domain: WorkspaceDomainName,
+    status: WorkspaceMetadataStatus,
+) -> ProtocolResponse {
+    match domain {
+        WorkspaceDomainName::Projects => {
+            ProtocolResponse::ok_projects_with_metadata(request_id, None, Some(status))
+        }
+        WorkspaceDomainName::Openspec => {
+            ProtocolResponse::ok_openspec_with_metadata(request_id, None, Some(status))
+        }
+        WorkspaceDomainName::Agents => {
+            ProtocolResponse::ok_agents_with_metadata(request_id, None, Some(status))
+        }
+    }
+}
+
+fn response_fits(response: &ProtocolResponse) -> bool {
+    serde_json::to_vec(response).is_ok_and(|bytes| bytes.len() <= MAX_RESPONSE_BYTES)
+}
+
+fn mark_status_truncated(status: &mut WorkspaceMetadataStatus, domain: WorkspaceDomainName) {
+    status.truncated = true;
+    status.partial = true;
+    if let Some(domain_state) = status
+        .domains
+        .iter_mut()
+        .find(|state| state.domain == domain)
+    {
+        domain_state.truncated = true;
+        if domain_state.status == WorkspaceDomainStatus::Available {
+            domain_state.status = WorkspaceDomainStatus::Partial;
+        }
+    }
+}
+
+fn bridge_projects_response(
+    request_id: String,
+    mut snapshot: Option<ProjectDiscoverySnapshot>,
+    mut status: WorkspaceMetadataStatus,
+) -> ProtocolResponse {
+    loop {
+        let response = ProtocolResponse::ok_projects_with_metadata(
+            request_id.clone(),
+            snapshot.clone(),
+            Some(status.clone()),
+        );
+        if response_fits(&response) {
+            return response;
+        }
+        let Some(projects) = snapshot.as_mut() else {
+            return response;
+        };
+        let removed_worktree = projects
+            .projects
+            .last_mut()
+            .and_then(|project| project.worktrees.pop())
+            .is_some();
+        if removed_worktree {
+            projects.truncated = true;
+            mark_status_truncated(&mut status, WorkspaceDomainName::Projects);
+            continue;
+        }
+        if projects.projects.pop().is_some() {
+            projects.truncated = true;
+            mark_status_truncated(&mut status, WorkspaceDomainName::Projects);
+            continue;
+        }
+        projects.truncated = true;
+        mark_status_truncated(&mut status, WorkspaceDomainName::Projects);
+        return ProtocolResponse::ok_projects_with_metadata(
+            request_id,
+            Some(projects.clone()),
+            Some(status),
+        );
+    }
+}
+
+fn bridge_openspec_response(
+    request_id: String,
+    mut snapshot: Option<OpenSpecSnapshot>,
+    mut status: WorkspaceMetadataStatus,
+) -> ProtocolResponse {
+    loop {
+        let response = ProtocolResponse::ok_openspec_with_metadata(
+            request_id.clone(),
+            snapshot.clone(),
+            Some(status.clone()),
+        );
+        if response_fits(&response) {
+            return response;
+        }
+        let Some(openspec) = snapshot.as_mut() else {
+            return response;
+        };
+        if openspec.changes.pop().is_some() {
+            openspec.truncated = true;
+            mark_status_truncated(&mut status, WorkspaceDomainName::Openspec);
+            continue;
+        }
+        openspec.truncated = true;
+        mark_status_truncated(&mut status, WorkspaceDomainName::Openspec);
+        return ProtocolResponse::ok_openspec_with_metadata(
+            request_id,
+            Some(openspec.clone()),
+            Some(status),
+        );
+    }
+}
+
+fn bridge_agents_response(
+    request_id: String,
+    mut snapshot: Option<AgentMonitoringSnapshot>,
+    mut status: WorkspaceMetadataStatus,
+) -> ProtocolResponse {
+    loop {
+        let response = ProtocolResponse::ok_agents_with_metadata(
+            request_id.clone(),
+            snapshot.clone(),
+            Some(status.clone()),
+        );
+        if response_fits(&response) {
+            return response;
+        }
+        let Some(agents) = snapshot.as_mut() else {
+            return response;
+        };
+        if agents.agents.pop().is_some() {
+            agents.truncated = true;
+            mark_status_truncated(&mut status, WorkspaceDomainName::Agents);
+            continue;
+        }
+        agents.truncated = true;
+        mark_status_truncated(&mut status, WorkspaceDomainName::Agents);
+        return ProtocolResponse::ok_agents_with_metadata(
+            request_id,
+            Some(agents.clone()),
+            Some(status),
+        );
+    }
+}
+
+#[allow(clippy::result_large_err)]
 fn parse_request(bytes: &[u8]) -> Result<RawProtocolRequest, ProtocolResponse> {
     let request: RawProtocolRequest = serde_json::from_slice(bytes).map_err(|_| {
         ProtocolResponse::error(
@@ -224,7 +534,17 @@ fn process_legacy_request(
             ),
         }),
         "get_projects" => Some(match collect_projects(discovery) {
-            Ok(projects) => fit_projects_response(request.request_id, projects),
+            Ok(projects) => {
+                let configured = !discovery.roots.is_empty();
+                let truncated = projects.truncated;
+                let status = direct_workspace_status(
+                    WorkspaceDomainName::Projects,
+                    configured,
+                    truncated,
+                    None,
+                );
+                bridge_projects_response(request.request_id, Some(projects), status)
+            }
             Err(error) => ProtocolResponse::error(
                 Some(request.request_id),
                 ProtocolErrorCode::CollectionFailed,
@@ -232,7 +552,30 @@ fn process_legacy_request(
             ),
         }),
         "get_agents" => Some(match collect_agents(agent_monitoring, discovery) {
-            Ok(agents) => fit_agents_response(request.request_id, agents),
+            Ok(agents) => {
+                let configured = agent_monitoring.status_dir.is_some();
+                let pi_partial = agents
+                    .integrations
+                    .iter()
+                    .find(|integration| {
+                        integration.kind
+                            == moto_dev_center_core::AgentIntegrationKind::PiProjectStatusBridge
+                    })
+                    .is_some_and(|integration| {
+                        integration.status != moto_dev_center_core::AgentIntegrationStatus::Active
+                    });
+                let truncated = agents.truncated;
+                let status = direct_workspace_status(
+                    WorkspaceDomainName::Agents,
+                    configured,
+                    truncated || pi_partial,
+                    pi_partial.then(|| {
+                        "Pi status bridge disabled or unavailable; only opted-in projects report agents"
+                            .to_owned()
+                    }),
+                );
+                bridge_agents_response(request.request_id, Some(agents), status)
+            }
             Err(error) => ProtocolResponse::error(
                 Some(request.request_id),
                 ProtocolErrorCode::CollectionFailed,
@@ -240,7 +583,17 @@ fn process_legacy_request(
             ),
         }),
         "get_openspec" => Some(match collect_openspec(openspec_collection, discovery) {
-            Ok(openspec) => fit_openspec_response(request.request_id, openspec),
+            Ok(openspec) => {
+                let configured = !discovery.roots.is_empty();
+                let truncated = openspec.truncated;
+                let status = direct_workspace_status(
+                    WorkspaceDomainName::Openspec,
+                    configured,
+                    truncated,
+                    None,
+                );
+                bridge_openspec_response(request.request_id, Some(openspec), status)
+            }
             Err(error) => ProtocolResponse::error(
                 Some(request.request_id),
                 ProtocolErrorCode::CollectionFailed,
@@ -264,66 +617,6 @@ fn fit_system_response(request_id: String, mut system: SystemSnapshot) -> Protoc
         }
         system.truncated = true;
         return ProtocolResponse::ok_system(request_id, system);
-    }
-}
-
-fn fit_projects_response(
-    request_id: String,
-    mut projects: ProjectDiscoverySnapshot,
-) -> ProtocolResponse {
-    loop {
-        let response = ProtocolResponse::ok_projects(request_id.clone(), projects.clone());
-        match serde_json::to_vec(&response) {
-            Ok(bytes) if bytes.len() <= MAX_RESPONSE_BYTES => return response,
-            _ => {}
-        }
-        if let Some(project) = projects.projects.last_mut() {
-            if project.worktrees.pop().is_some() {
-                projects.truncated = true;
-                continue;
-            }
-        }
-        if projects.projects.pop().is_some() {
-            projects.truncated = true;
-            continue;
-        }
-        projects.truncated = true;
-        return ProtocolResponse::ok_projects(request_id, projects);
-    }
-}
-
-fn fit_agents_response(
-    request_id: String,
-    mut agents: AgentMonitoringSnapshot,
-) -> ProtocolResponse {
-    loop {
-        let response = ProtocolResponse::ok_agents(request_id.clone(), agents.clone());
-        match serde_json::to_vec(&response) {
-            Ok(bytes) if bytes.len() <= MAX_RESPONSE_BYTES => return response,
-            _ => {}
-        }
-        if agents.agents.pop().is_some() {
-            agents.truncated = true;
-            continue;
-        }
-        agents.truncated = true;
-        return ProtocolResponse::ok_agents(request_id, agents);
-    }
-}
-
-fn fit_openspec_response(request_id: String, mut openspec: OpenSpecSnapshot) -> ProtocolResponse {
-    loop {
-        let response = ProtocolResponse::ok_openspec(request_id.clone(), openspec.clone());
-        match serde_json::to_vec(&response) {
-            Ok(bytes) if bytes.len() <= MAX_RESPONSE_BYTES => return response,
-            _ => {}
-        }
-        if openspec.changes.pop().is_some() {
-            openspec.truncated = true;
-            continue;
-        }
-        openspec.truncated = true;
-        return ProtocolResponse::ok_openspec(request_id, openspec);
     }
 }
 
@@ -470,6 +763,37 @@ pub fn log_response(response: &ProtocolResponse) {
             );
         }
     }
+}
+
+#[cfg(test)]
+fn fit_projects_response(
+    request_id: String,
+    projects: ProjectDiscoverySnapshot,
+) -> ProtocolResponse {
+    let status = direct_workspace_status(
+        WorkspaceDomainName::Projects,
+        true,
+        projects.truncated,
+        None,
+    );
+    bridge_projects_response(request_id, Some(projects), status)
+}
+
+#[cfg(test)]
+fn fit_agents_response(request_id: String, agents: AgentMonitoringSnapshot) -> ProtocolResponse {
+    let status = direct_workspace_status(WorkspaceDomainName::Agents, true, agents.truncated, None);
+    bridge_agents_response(request_id, Some(agents), status)
+}
+
+#[cfg(test)]
+fn fit_openspec_response(request_id: String, openspec: OpenSpecSnapshot) -> ProtocolResponse {
+    let status = direct_workspace_status(
+        WorkspaceDomainName::Openspec,
+        true,
+        openspec.truncated,
+        None,
+    );
+    bridge_openspec_response(request_id, Some(openspec), status)
 }
 
 #[cfg(test)]

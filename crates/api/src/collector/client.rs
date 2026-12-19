@@ -10,7 +10,7 @@ use moto_dev_center_core::{
     AgentMonitoringSnapshot, ContainerSnapshot, HostSnapshot, MAX_REQUEST_BYTES,
     MAX_RESPONSE_BYTES, OpenSpecSnapshot, PROTOCOL_VERSION, ProjectDiscoverySnapshot,
     ProtocolErrorCode, ProtocolMethod, ProtocolRequest, ProtocolResponse, ProtocolResult,
-    SystemSnapshot,
+    SystemSnapshot, WorkspaceMetadataStatus,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
@@ -65,6 +65,15 @@ impl fmt::Display for CollectorClientError {
 }
 
 impl std::error::Error for CollectorClientError {}
+
+/// Workspace domain fetch result including additive publisher/bridge status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceDomainResponse<T> {
+    /// Domain snapshot when available.
+    pub snapshot: Option<T>,
+    /// Additive workspace publisher/bridge status.
+    pub workspace_metadata: Option<WorkspaceMetadataStatus>,
+}
 
 /// Client that requests host snapshots from the collector over a Unix socket.
 #[derive(Clone)]
@@ -139,6 +148,48 @@ impl CollectorClient {
         }
     }
 
+    /// Fetch projects with additive workspace publisher status.
+    pub async fn fetch_projects_with_status(
+        &self,
+    ) -> Result<WorkspaceDomainResponse<ProjectDiscoverySnapshot>, CollectorClientError> {
+        match tokio::time::timeout(
+            self.request_timeout,
+            self.fetch_projects_with_status_inner(),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => Err(CollectorClientError::Timeout),
+        }
+    }
+
+    /// Fetch agents with additive workspace publisher status.
+    pub async fn fetch_agents_with_status(
+        &self,
+    ) -> Result<WorkspaceDomainResponse<AgentMonitoringSnapshot>, CollectorClientError> {
+        match tokio::time::timeout(self.request_timeout, self.fetch_agents_with_status_inner())
+            .await
+        {
+            Ok(result) => result,
+            Err(_) => Err(CollectorClientError::Timeout),
+        }
+    }
+
+    /// Fetch OpenSpec with additive workspace publisher status.
+    pub async fn fetch_openspec_with_status(
+        &self,
+    ) -> Result<WorkspaceDomainResponse<OpenSpecSnapshot>, CollectorClientError> {
+        match tokio::time::timeout(
+            self.request_timeout,
+            self.fetch_openspec_with_status_inner(),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => Err(CollectorClientError::Timeout),
+        }
+    }
+
     async fn fetch_snapshot_inner(&self) -> Result<HostSnapshot, CollectorClientError> {
         let response = self.request(ProtocolMethod::GetSnapshot).await?;
         match response.result {
@@ -156,15 +207,36 @@ impl CollectorClient {
     }
 
     async fn fetch_projects_inner(&self) -> Result<ProjectDiscoverySnapshot, CollectorClientError> {
+        self.fetch_projects_with_status_inner()
+            .await?
+            .snapshot
+            .ok_or_else(|| {
+                CollectorClientError::InvalidResponse(
+                    "protocol response did not include a project snapshot".to_owned(),
+                )
+            })
+    }
+
+    async fn fetch_projects_with_status_inner(
+        &self,
+    ) -> Result<WorkspaceDomainResponse<ProjectDiscoverySnapshot>, CollectorClientError> {
         let response = self.request(ProtocolMethod::GetProjects).await?;
         match response.result {
             ProtocolResult::Ok {
-                projects: Some(projects),
+                projects,
+                workspace_metadata,
                 ..
-            } => Ok(*projects),
-            ProtocolResult::Ok { .. } => Err(CollectorClientError::InvalidResponse(
-                "protocol response did not include a project snapshot".to_owned(),
-            )),
+            } => {
+                if projects.is_none() && workspace_metadata.is_none() {
+                    return Err(CollectorClientError::InvalidResponse(
+                        "protocol response did not include a project snapshot".to_owned(),
+                    ));
+                }
+                Ok(WorkspaceDomainResponse {
+                    snapshot: projects.map(|value| *value),
+                    workspace_metadata,
+                })
+            }
             ProtocolResult::Error { code, message } => {
                 Err(CollectorClientError::Protocol { code, message })
             }
@@ -172,15 +244,36 @@ impl CollectorClient {
     }
 
     async fn fetch_agents_inner(&self) -> Result<AgentMonitoringSnapshot, CollectorClientError> {
+        self.fetch_agents_with_status_inner()
+            .await?
+            .snapshot
+            .ok_or_else(|| {
+                CollectorClientError::InvalidResponse(
+                    "protocol response did not include an agent snapshot".to_owned(),
+                )
+            })
+    }
+
+    async fn fetch_agents_with_status_inner(
+        &self,
+    ) -> Result<WorkspaceDomainResponse<AgentMonitoringSnapshot>, CollectorClientError> {
         let response = self.request(ProtocolMethod::GetAgents).await?;
         match response.result {
             ProtocolResult::Ok {
-                agents: Some(agents),
+                agents,
+                workspace_metadata,
                 ..
-            } => Ok(*agents),
-            ProtocolResult::Ok { .. } => Err(CollectorClientError::InvalidResponse(
-                "protocol response did not include an agent snapshot".to_owned(),
-            )),
+            } => {
+                if agents.is_none() && workspace_metadata.is_none() {
+                    return Err(CollectorClientError::InvalidResponse(
+                        "protocol response did not include an agent snapshot".to_owned(),
+                    ));
+                }
+                Ok(WorkspaceDomainResponse {
+                    snapshot: agents.map(|value| *value),
+                    workspace_metadata,
+                })
+            }
             ProtocolResult::Error { code, message } => {
                 Err(CollectorClientError::Protocol { code, message })
             }
@@ -220,15 +313,36 @@ impl CollectorClient {
     }
 
     async fn fetch_openspec_inner(&self) -> Result<OpenSpecSnapshot, CollectorClientError> {
+        self.fetch_openspec_with_status_inner()
+            .await?
+            .snapshot
+            .ok_or_else(|| {
+                CollectorClientError::InvalidResponse(
+                    "protocol response did not include an OpenSpec snapshot".to_owned(),
+                )
+            })
+    }
+
+    async fn fetch_openspec_with_status_inner(
+        &self,
+    ) -> Result<WorkspaceDomainResponse<OpenSpecSnapshot>, CollectorClientError> {
         let response = self.request(ProtocolMethod::GetOpenspec).await?;
         match response.result {
             ProtocolResult::Ok {
-                openspec: Some(openspec),
+                openspec,
+                workspace_metadata,
                 ..
-            } => Ok(*openspec),
-            ProtocolResult::Ok { .. } => Err(CollectorClientError::InvalidResponse(
-                "protocol response did not include an OpenSpec snapshot".to_owned(),
-            )),
+            } => {
+                if openspec.is_none() && workspace_metadata.is_none() {
+                    return Err(CollectorClientError::InvalidResponse(
+                        "protocol response did not include an OpenSpec snapshot".to_owned(),
+                    ));
+                }
+                Ok(WorkspaceDomainResponse {
+                    snapshot: openspec.map(|value| *value),
+                    workspace_metadata,
+                })
+            }
             ProtocolResult::Error { code, message } => {
                 Err(CollectorClientError::Protocol { code, message })
             }

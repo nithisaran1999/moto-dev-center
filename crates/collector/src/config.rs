@@ -64,31 +64,18 @@ pub const DOCKER_ENABLED_ENV: &str = "MOTO_DOCKER_ENABLED";
 pub const DOCKER_SHARED_SERVICES_ENV: &str = "MOTO_DOCKER_SHARED_SERVICES";
 /// Environment variable overriding the total Docker collection deadline.
 pub const DOCKER_TIMEOUT_MS_ENV: &str = "MOTO_DOCKER_TIMEOUT_MS";
+/// Environment variable configuring the restricted workspace metadata bridge directory.
+pub const WORKSPACE_METADATA_DIR_ENV: &str = "MOTO_WORKSPACE_METADATA_DIR";
+/// Environment variable configuring the optional workspace bridge group GID/name.
+pub const WORKSPACE_METADATA_GROUP_ENV: &str = "MOTO_WORKSPACE_METADATA_GROUP";
+/// Environment variable configuring the expected publisher owner UID in group mode.
+pub const WORKSPACE_METADATA_OWNER_UID_ENV: &str = "MOTO_WORKSPACE_METADATA_OWNER_UID";
+/// Environment variable configuring publisher snapshot stale threshold in seconds.
+pub const WORKSPACE_METADATA_STALE_AFTER_SECS_ENV: &str =
+    "MOTO_WORKSPACE_METADATA_STALE_AFTER_SECS";
+/// Environment variable overriding maximum publisher snapshot bytes.
+pub const WORKSPACE_METADATA_MAX_FILE_BYTES_ENV: &str = "MOTO_WORKSPACE_METADATA_MAX_FILE_BYTES";
 
-/// Default maximum directory traversal depth below each configured root.
-pub const DEFAULT_DISCOVERY_MAX_DEPTH: usize = 4;
-/// Default maximum number of visited filesystem entries per discovery run.
-pub const DEFAULT_DISCOVERY_MAX_ENTRIES: usize = 2000;
-/// Default maximum number of reported projects.
-pub const DEFAULT_DISCOVERY_MAX_PROJECTS: usize = 100;
-/// Default discovery time budget, kept below the default API request timeout.
-pub const DEFAULT_DISCOVERY_TIMEOUT_MS: u64 = 750;
-/// Default heartbeat age after which active agents become stale.
-pub const DEFAULT_AGENT_STALE_AFTER_SECS: u64 = 30;
-/// Default age after which agent records are omitted.
-pub const DEFAULT_AGENT_RETENTION_SECS: u64 = 3600;
-/// Default maximum number of agent metadata files processed per request.
-pub const DEFAULT_AGENT_MAX_RECORDS: usize = 200;
-/// Default maximum agent metadata file size in bytes.
-pub const DEFAULT_AGENT_MAX_FILE_BYTES: usize = 4096;
-/// Default agent collection time budget in milliseconds.
-pub const DEFAULT_AGENT_TIMEOUT_MS: u64 = 250;
-/// Default maximum number of OpenSpec changes processed per snapshot.
-pub const DEFAULT_OPENSPEC_MAX_CHANGES: usize = 200;
-/// Default maximum OpenSpec task file bytes read per change.
-pub const DEFAULT_OPENSPEC_MAX_FILE_BYTES: usize = 32_768;
-/// Default OpenSpec collection time budget in milliseconds.
-pub const DEFAULT_OPENSPEC_TIMEOUT_MS: u64 = 750;
 /// Default CPU counter sampling interval in milliseconds.
 pub const DEFAULT_SYSTEM_SAMPLE_INTERVAL_MS: u64 = 100;
 /// Maximum CPU counter sampling interval, kept below the API request timeout.
@@ -100,29 +87,13 @@ pub const MAX_DOCKER_TIMEOUT_MS: u64 = 1500;
 /// Fixed production Docker API socket; no environment override is supported.
 pub const DOCKER_SOCKET_PATH: &str = "/var/run/docker.sock";
 
-/// Bounded discovery limits.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DiscoveryLimits {
-    /// Maximum directory depth below each configured root.
-    pub max_depth: usize,
-    /// Maximum number of filesystem entries visited.
-    pub max_entries: usize,
-    /// Maximum number of projects reported.
-    pub max_projects: usize,
-    /// Total discovery time budget.
-    pub timeout: Duration,
-}
-
-impl Default for DiscoveryLimits {
-    fn default() -> Self {
-        Self {
-            max_depth: DEFAULT_DISCOVERY_MAX_DEPTH,
-            max_entries: DEFAULT_DISCOVERY_MAX_ENTRIES,
-            max_projects: DEFAULT_DISCOVERY_MAX_PROJECTS,
-            timeout: Duration::from_millis(DEFAULT_DISCOVERY_TIMEOUT_MS),
-        }
-    }
-}
+pub use moto_dev_center_workspace::limits::{
+    DEFAULT_AGENT_MAX_FILE_BYTES, DEFAULT_AGENT_MAX_RECORDS, DEFAULT_AGENT_RETENTION_SECS,
+    DEFAULT_AGENT_STALE_AFTER_SECS, DEFAULT_AGENT_TIMEOUT_MS, DEFAULT_DISCOVERY_MAX_DEPTH,
+    DEFAULT_DISCOVERY_MAX_ENTRIES, DEFAULT_DISCOVERY_MAX_PROJECTS, DEFAULT_DISCOVERY_TIMEOUT_MS,
+    DEFAULT_OPENSPEC_MAX_CHANGES, DEFAULT_OPENSPEC_MAX_FILE_BYTES, DEFAULT_OPENSPEC_TIMEOUT_MS,
+    DiscoveryLimits,
+};
 
 /// Restricted Unix socket access configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -180,6 +151,43 @@ impl SocketAccessConfig {
     }
 }
 
+/// Restricted publisher bridge configuration for workspace metadata reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceMetadataConfig {
+    /// Optional bridge directory; None keeps direct development mode.
+    pub directory: Option<PathBuf>,
+    /// Optional restricted bridge group GID/name.
+    pub group_gid: Option<u32>,
+    /// Expected publisher owner UID when group mode is configured.
+    pub owner_uid: Option<u32>,
+    /// Publisher snapshot stale threshold in seconds.
+    pub stale_after: Duration,
+    /// Maximum accepted snapshot file bytes.
+    pub max_file_bytes: usize,
+}
+
+impl Default for WorkspaceMetadataConfig {
+    fn default() -> Self {
+        Self {
+            directory: None,
+            group_gid: None,
+            owner_uid: None,
+            stale_after: Duration::from_secs(
+                moto_dev_center_core::DEFAULT_WORKSPACE_METADATA_STALE_AFTER_SECS,
+            ),
+            max_file_bytes: moto_dev_center_core::DEFAULT_WORKSPACE_METADATA_MAX_FILE_BYTES,
+        }
+    }
+}
+
+impl WorkspaceMetadataConfig {
+    /// Return whether bridge mode is configured.
+    #[must_use]
+    pub fn is_enabled(&self) -> bool {
+        self.directory.is_some()
+    }
+}
+
 /// Collector process configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
@@ -217,6 +225,8 @@ pub struct Config {
     pub system: SystemConfig,
     /// Docker inventory collection settings.
     pub docker: DockerConfig,
+    /// Workspace metadata bridge collection settings.
+    pub workspace_metadata: WorkspaceMetadataConfig,
 }
 
 /// Exact configured shared-service mapping.
@@ -397,6 +407,11 @@ impl Config {
         let max_entries = env::var(DISCOVERY_MAX_ENTRIES_ENV).ok();
         let max_projects = env::var(DISCOVERY_MAX_PROJECTS_ENV).ok();
         let timeout_ms = env::var(DISCOVERY_TIMEOUT_MS_ENV).ok();
+        let workspace_metadata_dir = env::var(WORKSPACE_METADATA_DIR_ENV).ok();
+        let workspace_metadata_group = env::var(WORKSPACE_METADATA_GROUP_ENV).ok();
+        let workspace_metadata_owner_uid = env::var(WORKSPACE_METADATA_OWNER_UID_ENV).ok();
+        let workspace_metadata_stale = env::var(WORKSPACE_METADATA_STALE_AFTER_SECS_ENV).ok();
+        let workspace_metadata_max = env::var(WORKSPACE_METADATA_MAX_FILE_BYTES_ENV).ok();
         let agent_status_dir = env::var(AGENT_STATUS_DIR_ENV).ok();
         let agent_status_group = env::var(AGENT_STATUS_GROUP_ENV).ok();
         let agent_stale_after = env::var(AGENT_STALE_AFTER_SECS_ENV).ok();
@@ -444,6 +459,55 @@ impl Config {
             env::var(DOCKER_SHARED_SERVICES_ENV).ok().as_deref(),
             env::var(DOCKER_TIMEOUT_MS_ENV).ok().as_deref(),
         )?;
+        let directory = parse_workspace_bridge_dir(workspace_metadata_dir.as_deref())?;
+        let group_gid = parse_ws_group(workspace_metadata_group.as_deref())?;
+        let owner_uid = parse_ws_owner_uid(workspace_metadata_owner_uid.as_deref())?;
+        if group_gid.is_some() && owner_uid.is_none() {
+            return Err(ConfigError::new(format!(
+                "{WORKSPACE_METADATA_GROUP_ENV} requires {WORKSPACE_METADATA_OWNER_UID_ENV}"
+            )));
+        }
+        validate_workspace_bridge_sources(
+            directory.as_deref(),
+            &config.project_roots,
+            config.agent_status_dir.as_deref(),
+        )?;
+        let stale_after_secs = match workspace_metadata_stale.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => raw.trim().parse::<u64>().map_err(|_| {
+                ConfigError::new(format!(
+                    "{WORKSPACE_METADATA_STALE_AFTER_SECS_ENV} must be a positive integer"
+                ))
+            })?,
+            _ => moto_dev_center_core::DEFAULT_WORKSPACE_METADATA_STALE_AFTER_SECS,
+        };
+        if stale_after_secs == 0 {
+            return Err(ConfigError::new(format!(
+                "{WORKSPACE_METADATA_STALE_AFTER_SECS_ENV} must be greater than zero"
+            )));
+        }
+        let max_file_bytes = match workspace_metadata_max.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => raw.trim().parse::<usize>().map_err(|_| {
+                ConfigError::new(format!(
+                    "{WORKSPACE_METADATA_MAX_FILE_BYTES_ENV} must be a positive integer"
+                ))
+            })?,
+            _ => moto_dev_center_core::DEFAULT_WORKSPACE_METADATA_MAX_FILE_BYTES,
+        };
+        if max_file_bytes == 0
+            || max_file_bytes > moto_dev_center_core::MAX_WORKSPACE_METADATA_MAX_FILE_BYTES
+        {
+            return Err(ConfigError::new(format!(
+                "{WORKSPACE_METADATA_MAX_FILE_BYTES_ENV} must be between 1 and {}",
+                moto_dev_center_core::MAX_WORKSPACE_METADATA_MAX_FILE_BYTES
+            )));
+        }
+        config.workspace_metadata = WorkspaceMetadataConfig {
+            directory,
+            group_gid,
+            owner_uid,
+            stale_after: Duration::from_secs(stale_after_secs),
+            max_file_bytes,
+        };
         Ok(config)
     }
 
@@ -634,6 +698,7 @@ impl Config {
             openspec_timeout,
             system: SystemConfig::default(),
             docker: DockerConfig::default(),
+            workspace_metadata: WorkspaceMetadataConfig::default(),
         })
     }
 
@@ -642,6 +707,72 @@ impl Config {
     pub fn socket_path(&self) -> &Path {
         &self.socket_path
     }
+}
+
+fn validate_workspace_bridge_sources(
+    directory: Option<&Path>,
+    project_roots: &[PathBuf],
+    agent_status_dir: Option<&Path>,
+) -> Result<(), ConfigError> {
+    if directory.is_some() && (!project_roots.is_empty() || agent_status_dir.is_some()) {
+        return Err(ConfigError::new(format!(
+            "{WORKSPACE_METADATA_DIR_ENV} cannot be combined with direct MOTO_PROJECT_ROOTS or MOTO_AGENT_STATUS_DIR"
+        )));
+    }
+    Ok(())
+}
+
+fn parse_optional_absolute_env(
+    value: Option<&str>,
+    env_name: &str,
+) -> Result<Option<PathBuf>, ConfigError> {
+    let Some(raw) = value else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.contains('\0') {
+        return Err(ConfigError::new(format!(
+            "{env_name} must not contain NUL characters"
+        )));
+    }
+    let path = PathBuf::from(trimmed);
+    if !path.is_absolute() {
+        return Err(ConfigError::new(format!(
+            "{env_name} must be an absolute path"
+        )));
+    }
+    Ok(Some(path))
+}
+
+fn parse_workspace_bridge_dir(value: Option<&str>) -> Result<Option<PathBuf>, ConfigError> {
+    parse_optional_absolute_env(value, WORKSPACE_METADATA_DIR_ENV)
+}
+
+fn parse_ws_group(value: Option<&str>) -> Result<Option<u32>, ConfigError> {
+    let Some(raw) = value.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    resolve_group_gid_for_env(raw, WORKSPACE_METADATA_GROUP_ENV).map(Some)
+}
+
+fn parse_ws_owner_uid(value: Option<&str>) -> Result<Option<u32>, ConfigError> {
+    let Some(raw) = value.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    let uid = raw.parse::<u32>().map_err(|_| {
+        ConfigError::new(format!(
+            "{WORKSPACE_METADATA_OWNER_UID_ENV} must be a positive numeric UID"
+        ))
+    })?;
+    if uid == 0 {
+        return Err(ConfigError::new(format!(
+            "{WORKSPACE_METADATA_OWNER_UID_ENV} must not be root UID 0"
+        )));
+    }
+    Ok(Some(uid))
 }
 
 fn parse_octal_mode(value: &str) -> Result<u32, ConfigError> {
@@ -1395,5 +1526,43 @@ mod tests {
                     .expect_err("invalid limit is rejected");
             assert!(error.to_string().contains(env_name));
         }
+    }
+}
+
+#[cfg(test)]
+mod workspace_bridge_config_tests {
+    use super::*;
+
+    #[test]
+    fn bridge_mode_validates_modes_and_rejects_direct_source_combinations() {
+        let dir = Path::new("/run/moto-dev-center-workspace");
+        assert!(validate_workspace_bridge_sources(Some(dir), &[], None).is_ok());
+        assert!(
+            validate_workspace_bridge_sources(None, &[PathBuf::from("/tmp/projects")], None)
+                .is_ok()
+        );
+        let conflict_roots =
+            validate_workspace_bridge_sources(Some(dir), &[PathBuf::from("/tmp/projects")], None)
+                .expect_err("bridge and direct roots conflict");
+        assert!(
+            conflict_roots
+                .to_string()
+                .contains(WORKSPACE_METADATA_DIR_ENV)
+        );
+        let conflict_agent =
+            validate_workspace_bridge_sources(Some(dir), &[], Some(Path::new("/tmp/agent-status")))
+                .expect_err("bridge and direct agent status conflict");
+        assert!(
+            conflict_agent
+                .to_string()
+                .contains(WORKSPACE_METADATA_DIR_ENV)
+        );
+
+        assert_eq!(parse_ws_owner_uid(Some("1000")).unwrap(), Some(1000));
+        assert!(parse_ws_owner_uid(Some("0")).is_err());
+        assert!(parse_ws_owner_uid(Some("root")).is_err());
+        assert!(parse_workspace_bridge_dir(Some("relative/dir")).is_err());
+        assert!(parse_ws_group(Some("0")).is_err());
+        assert!(parse_ws_group(Some("root")).is_err());
     }
 }
