@@ -4,7 +4,8 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use moto_dev_center_core::{
-    CollectorConnectivity, ContainerSnapshot, ContainersStatusResponse, SnapshotFreshness,
+    CollectorConnectivity, ContainerSnapshot, ContainersStatusResponse, DockerMetadataStatus,
+    SnapshotFreshness,
 };
 use tokio::sync::RwLock;
 use tokio::task::JoinHandle;
@@ -18,6 +19,7 @@ struct ContainerCacheState {
     last_success_at: Option<SystemTime>,
     last_error: Option<String>,
     snapshot: Option<ContainerSnapshot>,
+    docker_metadata: Option<DockerMetadataStatus>,
 }
 
 /// Shared in-memory cache of the latest collector container snapshot.
@@ -75,22 +77,36 @@ impl ContainerCache {
             freshness,
             snapshot_age_seconds,
             snapshot: state.snapshot.clone(),
+            docker_metadata: state.docker_metadata.clone(),
         }
     }
 
     /// Record a successful collector refresh, including Docker degraded states.
     pub async fn record_success(&self, snapshot: ContainerSnapshot) {
-        self.record_success_at(snapshot, SystemTime::now()).await;
+        self.record_success_with_metadata_at(snapshot, None, SystemTime::now())
+            .await;
     }
 
     /// Record a successful collector refresh at an explicit receive time.
     pub async fn record_success_at(&self, snapshot: ContainerSnapshot, now: SystemTime) {
+        self.record_success_with_metadata_at(snapshot, None, now)
+            .await;
+    }
+
+    /// Record a successful collector refresh with additive Docker metadata status.
+    pub async fn record_success_with_metadata_at(
+        &self,
+        snapshot: ContainerSnapshot,
+        docker_metadata: Option<DockerMetadataStatus>,
+        now: SystemTime,
+    ) {
         let mut state = self.inner.write().await;
         state.connected = true;
         state.last_attempt_at = Some(now);
         state.last_success_at = Some(now);
         state.last_error = None;
         state.snapshot = Some(snapshot);
+        state.docker_metadata = docker_metadata;
     }
 
     /// Record a failed container protocol refresh.
@@ -109,18 +125,29 @@ impl ContainerCache {
 
 /// Perform one container refresh and update cache and logs.
 pub async fn refresh_containers_once(client: &CollectorClient, cache: &ContainerCache) {
-    let result = client.fetch_containers().await;
+    let result = client.fetch_containers_with_status().await;
     let now = SystemTime::now();
     match result {
-        Ok(snapshot) => {
+        Ok(response) => {
+            let Some(snapshot) = response.snapshot else {
+                let message = "collector response omitted container snapshot".to_owned();
+                tracing::warn!(error = %message, "collector container refresh failed");
+                cache.record_failure_at(message, now).await;
+                return;
+            };
             tracing::info!(
                 environment = ?snapshot.environment,
                 docker = ?snapshot.docker.status,
                 containers = snapshot.containers.len(),
+                running = ?snapshot.running_count,
+                stopped = ?snapshot.stopped_count,
                 truncated = snapshot.truncated,
+                metadata = ?response.docker_metadata.as_ref().map(|value| value.freshness),
                 "collector container snapshot refreshed"
             );
-            cache.record_success_at(snapshot, now).await;
+            cache
+                .record_success_with_metadata_at(snapshot, response.docker_metadata, now)
+                .await;
         }
         Err(error) => {
             let message = error.to_string();
@@ -164,6 +191,8 @@ mod tests {
                 reason: Some("fixture state".to_owned()),
             },
             containers: Vec::new(),
+            running_count: None,
+            stopped_count: None,
             truncated: false,
         }
     }

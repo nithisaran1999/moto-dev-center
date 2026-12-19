@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+PROBE_SCRIPT="$SCRIPT_DIR/access-probe.sh"
 UNIT="moto-dev-center-workspace-publisher.service"
 PID=""
 PROC_ROOT="/proc"
@@ -87,35 +89,41 @@ done
 no_new_privs="$(field_value "NoNewPrivs" | tr -d '[:space:]')"
 [[ "$no_new_privs" == "1" ]] || fail "NoNewPrivs must be 1 for publisher, got: ${no_new_privs:-missing}"
 
-for tool in nsenter setpriv curl; do
+for tool in nsenter setpriv bash true; do
   command -v "$tool" >/dev/null 2>&1 || fail "cannot verify Docker socket isolation: required command missing: $tool"
 done
-command -v true >/dev/null 2>&1 || fail "cannot verify mount namespace isolation: true command missing"
+[[ -f "$PROBE_SCRIPT" && ! -L "$PROBE_SCRIPT" ]] || fail "missing access probe script: $PROBE_SCRIPT"
 
 # Fail closed if the publisher mount namespace cannot be entered for inspection.
 if ! nsenter --target "$PID" --mount -- true >/dev/null 2>&1; then
   fail "cannot enter publisher mount namespace to verify Docker socket access"
 fi
 
-for socket in /var/run/docker.sock /run/docker.sock; do
-  set +e
-  nsenter --target "$PID" --mount -- \
-    setpriv --reuid "$expected_uid" --regid "$expected_gid" --clear-groups \
-      --inh-caps=-all --ambient-caps=-all --bounding-set=-all --no-new-privs -- \
-    curl --silent --show-error --max-time 2 --unix-socket "$socket" http://localhost/_ping \
-    >/dev/null 2>&1
-  probe_status=$?
-  set -e
-  case "$probe_status" in
-    0)
-      fail "publisher can access Docker socket under effective credentials/mount namespace: $socket"
-      ;;
-    126|127)
-      fail "could not execute Docker socket probe under publisher credentials for $socket"
-      ;;
-    *)
-      ;;
-  esac
-done
+# The workspace publisher has verified empty supplementary groups, so clearing
+# groups matches its actual runtime credential set.
+set +e
+probe_output="$(nsenter --target "$PID" --mount -- \
+  setpriv --reuid "$expected_uid" --regid "$expected_gid" --clear-groups \
+    --inh-caps=-all --ambient-caps=-all --bounding-set=-all --no-new-privs -- \
+  bash -s -- socket-denied "$expected_uid" "$expected_gid" "" /var/run/docker.sock /run/docker.sock \
+  < "$PROBE_SCRIPT" 2>&1)"
+probe_status=$?
+set -e
+if [[ "$probe_status" -ne 0 ]]; then
+  fail "inconclusive publisher Docker socket probe execution failure (exit=$probe_status)"
+fi
+case "$probe_output" in
+  PROBE_CONFIRMED_DENIED)
+    ;;
+  "PROBE_ACCESSIBLE "*)
+    fail "publisher can access Docker socket under effective credentials/mount namespace: ${probe_output#PROBE_ACCESSIBLE }"
+    ;;
+  "PROBE_INCONCLUSIVE "*)
+    fail "inconclusive publisher Docker socket probe result: ${probe_output#PROBE_INCONCLUSIVE }"
+    ;;
+  *)
+    fail "inconclusive publisher Docker socket probe result (unrecognized output)"
+    ;;
+esac
 
 echo "publisher isolation verification passed: uid=$expected_uid gid=$expected_gid groups=empty caps=zero no_new_privs=1 docker_socket=denied"

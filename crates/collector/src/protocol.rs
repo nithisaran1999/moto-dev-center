@@ -4,11 +4,17 @@ use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use moto_dev_center_core::{
-    AgentMonitoringSnapshot, ContainerSnapshot, MAX_RESPONSE_BYTES, OpenSpecSnapshot,
-    PROTOCOL_VERSION, ProjectDiscoverySnapshot, ProtocolErrorCode, ProtocolResponse,
-    ProtocolResult, SnapshotFreshness, SystemSnapshot, WorkspaceDomainName, WorkspaceDomainState,
+    AgentMonitoringSnapshot, ContainerSnapshot, DockerAvailability, DockerMetadataSource,
+    DockerMetadataStatus, DockerStatus, MAX_RESPONSE_BYTES, OpenSpecSnapshot, PROTOCOL_VERSION,
+    ProjectDiscoverySnapshot, ProtocolErrorCode, ProtocolResponse, ProtocolResult,
+    SnapshotFreshness, SystemSnapshot, WorkspaceDomainName, WorkspaceDomainState,
     WorkspaceDomainStatus, WorkspaceMetadataSource, WorkspaceMetadataStatus,
 };
+use moto_dev_center_docker::bridge::{
+    BridgeAccess as DockerBridgeAccess, build_docker_status,
+    read_validated_snapshot as read_docker_snapshot,
+};
+use moto_dev_center_docker::running_stopped_counts;
 use moto_dev_center_workspace::bridge::{
     BridgeAccess, build_workspace_status, read_validated_snapshot,
 };
@@ -197,7 +203,13 @@ pub async fn process_request_with_infrastructure_and_workspace(
             ),
         },
         "get_containers" => {
-            fit_containers_response(request.request_id, collect_containers(docker).await)
+            if docker.is_bridge_enabled() {
+                docker_bridge_response(request.request_id, docker)
+            } else {
+                let snapshot = collect_containers(docker).await;
+                let metadata = direct_docker_status(&snapshot, docker.enabled);
+                fit_containers_response_with_metadata(request.request_id, snapshot, Some(metadata))
+            }
         }
         _ => unsupported_method(request),
     }
@@ -292,6 +304,107 @@ fn process_bridge_request(
                     ))
                 }
             }
+        }
+    }
+}
+
+fn current_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn direct_docker_status(snapshot: &ContainerSnapshot, enabled: bool) -> DockerMetadataStatus {
+    let source = if enabled {
+        DockerMetadataSource::DirectDevelopment
+    } else {
+        DockerMetadataSource::Disabled
+    };
+    let available = snapshot.docker.status == DockerStatus::Available;
+    let partial = available
+        && snapshot.containers.iter().any(|container| {
+            container.state == moto_dev_center_core::ContainerState::Running
+                && (container.statistics.cpu_percent.status
+                    == moto_dev_center_core::MetricStatus::Unavailable
+                    || container.statistics.memory_used_bytes.status
+                        == moto_dev_center_core::MetricStatus::Unavailable)
+        });
+    DockerMetadataStatus {
+        source,
+        freshness: if available {
+            SnapshotFreshness::Fresh
+        } else {
+            SnapshotFreshness::Unavailable
+        },
+        published_at_unix_ms: None,
+        snapshot_age_seconds: if enabled { Some(0) } else { None },
+        sequence: None,
+        publisher_version: None,
+        partial,
+        truncated: snapshot.truncated,
+        error: snapshot.docker.reason.clone(),
+    }
+}
+
+fn docker_bridge_response(request_id: String, docker: &DockerConfig) -> ProtocolResponse {
+    let Some(directory) = docker.bridge_directory.as_deref() else {
+        return fit_containers_response_with_metadata(
+            request_id,
+            ContainerSnapshot {
+                collected_at_unix_ms: current_unix_ms(),
+                environment: crate::host::detect_current_environment(),
+                docker: DockerAvailability {
+                    status: DockerStatus::Disabled,
+                    reason: Some("Docker metadata bridge is not configured".to_owned()),
+                },
+                containers: Vec::new(),
+                running_count: None,
+                stopped_count: None,
+                truncated: false,
+            },
+            Some(DockerMetadataStatus::disabled()),
+        );
+    };
+    let access = DockerBridgeAccess {
+        group_gid: docker.bridge_group_gid,
+        owner_uid: docker.bridge_owner_uid,
+        max_file_bytes: docker.bridge_max_file_bytes,
+    };
+    let now = current_unix_ms();
+    match read_docker_snapshot(directory, &access) {
+        Err(error) => {
+            let reason = error.to_string();
+            let snapshot = ContainerSnapshot {
+                collected_at_unix_ms: now,
+                environment: crate::host::detect_current_environment(),
+                docker: DockerAvailability {
+                    status: DockerStatus::Unavailable,
+                    reason: Some(reason.clone()),
+                },
+                containers: Vec::new(),
+                running_count: None,
+                stopped_count: None,
+                truncated: false,
+            };
+            fit_containers_response_with_metadata(
+                request_id,
+                snapshot,
+                Some(DockerMetadataStatus::bridge_unavailable(reason)),
+            )
+        }
+        Ok(file) => {
+            let status = build_docker_status(&file, now, docker.bridge_stale_after);
+            let snapshot = ContainerSnapshot {
+                collected_at_unix_ms: file.collected_at_unix_ms,
+                environment: file.environment,
+                docker: file.docker,
+                containers: file.containers,
+                running_count: Some(file.running_count),
+                stopped_count: Some(file.stopped_count),
+                truncated: file.truncated,
+            };
+            fit_containers_response_with_metadata(request_id, snapshot, Some(status))
         }
     }
 }
@@ -620,22 +733,42 @@ fn fit_system_response(request_id: String, mut system: SystemSnapshot) -> Protoc
     }
 }
 
-fn fit_containers_response(
+#[cfg(test)]
+fn fit_containers_response(request_id: String, containers: ContainerSnapshot) -> ProtocolResponse {
+    fit_containers_response_with_metadata(request_id, containers, None)
+}
+
+fn fit_containers_response_with_metadata(
     request_id: String,
     mut containers: ContainerSnapshot,
+    mut metadata: Option<DockerMetadataStatus>,
 ) -> ProtocolResponse {
     loop {
-        let response = ProtocolResponse::ok_containers(request_id.clone(), containers.clone());
-        match serde_json::to_vec(&response) {
-            Ok(bytes) if bytes.len() <= MAX_RESPONSE_BYTES => return response,
-            _ => {}
+        let response = ProtocolResponse::ok_containers_with_metadata(
+            request_id.clone(),
+            containers.clone(),
+            metadata.clone(),
+        );
+        if response_fits(&response) {
+            return response;
         }
         if containers.containers.pop().is_some() {
+            let (running, stopped) = running_stopped_counts(&containers.containers);
+            containers.running_count = Some(running);
+            containers.stopped_count = Some(stopped);
             containers.truncated = true;
+            if let Some(status) = metadata.as_mut() {
+                status.truncated = true;
+                status.partial = true;
+            }
             continue;
         }
         containers.truncated = true;
-        return ProtocolResponse::ok_containers(request_id, containers);
+        if let Some(status) = metadata.as_mut() {
+            status.truncated = true;
+            status.partial = true;
+        }
+        return ProtocolResponse::ok_containers_with_metadata(request_id, containers, metadata);
     }
 }
 
@@ -1296,9 +1429,12 @@ mod tests {
                     uptime_seconds: None,
                     devcontainer: false,
                     shared_service: None,
+                    ports: Some(Vec::new()),
                     statistics: empty_statistics(ContainerState::Exited),
                 })
                 .collect(),
+            running_count: Some(0),
+            stopped_count: Some(400),
             truncated: false,
         };
         let response = fit_containers_response("trim".to_owned(), snapshot);

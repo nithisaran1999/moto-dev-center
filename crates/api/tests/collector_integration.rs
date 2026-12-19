@@ -25,14 +25,15 @@ use moto_dev_center_api::{
 use moto_dev_center_core::{
     AgentIntegration, AgentIntegrationKind, AgentIntegrationStatus, AgentMonitoringSnapshot,
     AgentRecord, AgentState, AgentWorkspaceAssociation, AgentWorkspaceMatch, CollectionEnvironment,
-    ContainerHealth, ContainerRecord, ContainerSnapshot, ContainerState, ContainerStatistics,
-    CpuMetrics, DiscoveredProject, DiskUsage, DockerAvailability, DockerStatus, HostSnapshot,
-    LoadAverages, MAX_RESPONSE_BYTES, MemoryUsage, MetricStatus, MetricValue, MountMetrics,
+    ContainerHealth, ContainerPort, ContainerRecord, ContainerSnapshot, ContainerState,
+    ContainerStatistics, CpuMetrics, DiscoveredProject, DiskUsage, DockerAvailability,
+    DockerMetadataSource, DockerMetadataStatus, DockerStatus, HostSnapshot, LoadAverages,
+    MAX_RESPONSE_BYTES, MemoryUsage, MetricStatus, MetricValue, MountMetrics,
     OpenSpecArtifactAvailability, OpenSpecChange, OpenSpecChangeState, OpenSpecSnapshot,
-    OpenSpecWorkspaceAssociation, OpenSpecWorkspaceKind, ProjectDiscoverySnapshot, ProjectWorktree,
-    ProtocolErrorCode, ProtocolMethod, ProtocolRequest, ProtocolResponse, ProtocolResult,
-    RemoteInfo, RemoteProvider, SharedServiceKind, SnapshotFreshness, SwapUsage, SystemSnapshot,
-    WorkingTreeStatus,
+    OpenSpecWorkspaceAssociation, OpenSpecWorkspaceKind, PortProtocol, ProjectDiscoverySnapshot,
+    ProjectWorktree, ProtocolErrorCode, ProtocolMethod, ProtocolRequest, ProtocolResponse,
+    ProtocolResult, RemoteInfo, RemoteProvider, SharedServiceKind, SnapshotFreshness, SwapUsage,
+    SystemSnapshot, WorkingTreeStatus,
 };
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -76,6 +77,7 @@ impl Drop for TempSocket {
 enum FakeBehavior {
     Success(HostSnapshot),
     Containers(ContainerSnapshot),
+    ContainersWithMetadata(ContainerSnapshot, DockerMetadataStatus),
     InfrastructureUnsupported(HostSnapshot),
     LegacyCollector(HostSnapshot),
     Malformed,
@@ -192,6 +194,22 @@ async fn handle_fake_connection(mut stream: UnixStream, behavior: FakeBehavior) 
             };
             write_protocol_response(&mut stream, &response).await;
         }
+        FakeBehavior::ContainersWithMetadata(containers, metadata) => {
+            let response = match method {
+                Some(ProtocolMethod::GetContainers) => {
+                    ProtocolResponse::ok_containers_with_metadata(
+                        request_id.unwrap_or_default(),
+                        containers,
+                        Some(metadata),
+                    )
+                }
+                Some(ProtocolMethod::GetSystem) => {
+                    ProtocolResponse::ok_system(request_id.unwrap_or_default(), sample_system())
+                }
+                _ => ProtocolResponse::ok(request_id.unwrap_or_default(), sample_snapshot()),
+            };
+            write_protocol_response(&mut stream, &response).await;
+        }
         FakeBehavior::InfrastructureUnsupported(snapshot) => {
             let response = match method {
                 Some(ProtocolMethod::GetSystem) | Some(ProtocolMethod::GetContainers) => {
@@ -267,6 +285,7 @@ async fn handle_fake_connection(mut stream: UnixStream, behavior: FakeBehavior) 
                     system: None,
                     containers: None,
                     workspace_metadata: None,
+                    docker_metadata: None,
                 },
             };
             write_protocol_response(&mut stream, &response).await;
@@ -359,6 +378,8 @@ fn sample_containers_with_status(status: DockerStatus) -> ContainerSnapshot {
             reason: Some("fixture Docker state".to_owned()),
         },
         containers: Vec::new(),
+        running_count: None,
+        stopped_count: None,
         truncated: false,
     }
 }
@@ -375,6 +396,11 @@ fn sample_populated_containers() -> ContainerSnapshot {
             uptime_seconds: Some(1_100),
             devcontainer: true,
             shared_service: Some(SharedServiceKind::PostgreSql),
+            ports: Some(vec![ContainerPort {
+                container_port: 5432,
+                protocol: PortProtocol::Tcp,
+                host_port: Some(15432),
+            }]),
             statistics: ContainerStatistics {
                 sampled_at_unix_ms: Some(1_700_000_000_000),
                 cpu_percent: MetricValue::available(125.0),
@@ -383,6 +409,8 @@ fn sample_populated_containers() -> ContainerSnapshot {
                 memory_usage_percent: MetricValue::available(37.5),
             },
         }],
+        running_count: Some(1),
+        stopped_count: Some(0),
         ..sample_containers_with_status(DockerStatus::Available)
     }
 }
@@ -1074,6 +1102,73 @@ async fn containers_api_distinguishes_docker_states_from_collector_failures() {
             .as_u64()
             .is_some_and(|age| age >= 10)
     );
+}
+
+#[tokio::test]
+async fn containers_api_preserves_bridge_metadata_stale_partial_and_minimizes_ports() {
+    let mut snapshot = sample_populated_containers();
+    snapshot.truncated = true;
+    snapshot.running_count = Some(3);
+    snapshot.stopped_count = Some(2);
+    let metadata = DockerMetadataStatus {
+        source: DockerMetadataSource::Bridge,
+        freshness: SnapshotFreshness::Stale,
+        published_at_unix_ms: Some(1_000),
+        snapshot_age_seconds: Some(45),
+        sequence: Some(7),
+        publisher_version: Some("0.1.0".to_owned()),
+        partial: true,
+        truncated: true,
+        error: Some("daemon partial".to_owned()),
+    };
+    let server = FakeServer::start(
+        "containers-api-bridge-metadata",
+        FakeBehavior::ContainersWithMetadata(snapshot, metadata),
+    )
+    .await;
+    let cache = ContainerCache::new(Duration::from_secs(30));
+    let client = CollectorClient::new(server.path(), Duration::from_millis(300));
+    refresh_containers_once(&client, &cache).await;
+    let router = infrastructure_router(SystemCache::new(Duration::from_secs(30)), cache.clone());
+    let (status, body) = get_json_from(router.clone(), "/api/containers").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["collector"]["connected"], true);
+    assert_eq!(body["freshness"], "fresh");
+    assert_eq!(body["snapshot"]["running_count"], 3);
+    assert_eq!(body["snapshot"]["stopped_count"], 2);
+    assert_eq!(
+        body["snapshot"]["containers"][0]["ports"][0]["container_port"],
+        5432
+    );
+    assert_eq!(
+        body["snapshot"]["containers"][0]["ports"][0]["host_port"],
+        15432
+    );
+    assert_eq!(body["docker_metadata"]["source"], "bridge");
+    assert_eq!(body["docker_metadata"]["freshness"], "stale");
+    assert_eq!(body["docker_metadata"]["snapshot_age_seconds"], 45);
+    assert_eq!(body["docker_metadata"]["partial"], true);
+    assert_eq!(body["docker_metadata"]["sequence"], 7);
+    let encoded = serde_json::to_string(&body).unwrap();
+    for forbidden in [
+        "0.0.0.0",
+        "127.0.0.1",
+        "bind_address",
+        "environment_variables",
+        "SECRET",
+    ] {
+        assert!(!encoded.contains(forbidden), "leaked {forbidden}");
+    }
+    // Disconnect retains cached snapshot and metadata.
+    server.stop().await;
+    refresh_containers_once(&client, &cache).await;
+    let (_, retained) = get_json_from(router, "/api/containers").await;
+    assert_eq!(retained["collector"]["connected"], false);
+    assert_eq!(
+        retained["snapshot"]["containers"][0]["name"],
+        "shared-postgres"
+    );
+    assert_eq!(retained["docker_metadata"]["freshness"], "stale");
 }
 
 #[tokio::test]

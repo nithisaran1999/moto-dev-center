@@ -21,6 +21,8 @@
 		formatDuration,
 		formatPercent,
 		formatTimestamp,
+		dockerMetadataSourceLabel,
+		portLabel,
 		type ContainerHealth,
 		type ContainerState,
 		type SharedServiceKind
@@ -29,6 +31,7 @@
 
 	const snapshot = $derived(containers.status?.snapshot ?? null);
 	const freshness = $derived(containers.status?.freshness ?? 'unavailable');
+	const dockerMetadata = $derived(containers.status?.docker_metadata ?? null);
 	const connected = $derived(containers.status?.collector.connected ?? false);
 	const initialLoading = $derived(
 		containers.loading && containers.status === null && containers.error === null
@@ -127,6 +130,14 @@
 					{freshness === 'fresh' ? 'Fresh' : freshness === 'stale' ? 'Stale' : 'Unavailable'}
 				</Badge>
 			{/if}
+			{#if dockerMetadata}
+				<Badge variant="outline">{dockerMetadataSourceLabel(dockerMetadata.source)}</Badge>
+				{#if dockerMetadata.source === 'bridge'}
+					<Badge variant={dockerMetadata.freshness === 'stale' ? 'destructive' : 'secondary'}>
+						Bridge {dockerMetadata.freshness}
+					</Badge>
+				{/if}
+			{/if}
 			<Button
 				variant="outline"
 				size="sm"
@@ -220,6 +231,35 @@
 			</Card>
 		{/if}
 
+		{#if dockerMetadata?.source === 'bridge' && dockerMetadata.freshness === 'stale'}
+			<Card class="border-destructive/40">
+				<CardContent class="py-4 text-sm">
+					<p class="font-medium text-destructive">Docker metadata stale</p>
+					<p class="mt-1 text-muted-foreground">
+						The Docker metadata snapshot is {dockerMetadata.snapshot_age_seconds ?? 'several'} seconds
+						old. Last validated inventory is retained but is not live Docker data.
+					</p>
+				</CardContent>
+			</Card>
+		{/if}
+
+		{#if dockerMetadata?.partial}
+			<Card class="border-amber-500/40">
+				<CardContent class="py-4 text-sm text-amber-800 dark:text-amber-300">
+					Docker metadata partial: optional Docker collection work did not complete for all
+					containers or metrics.
+				</CardContent>
+			</Card>
+		{/if}
+
+		{#if dockerMetadata?.error && snapshot.docker.status === 'available'}
+			<Card class="border-amber-500/40">
+				<CardContent class="py-4 text-sm text-amber-800 dark:text-amber-300">
+					Docker metadata warning: {dockerMetadata.error}
+				</CardContent>
+			</Card>
+		{/if}
+
 		{#if snapshot.truncated}
 			<Card class="border-amber-500/40">
 				<CardContent class="py-4 text-sm text-amber-800 dark:text-amber-300">
@@ -235,6 +275,48 @@
 				<span>Snapshot age: {containers.status.snapshot_age_seconds}s</span>
 			{/if}
 		</div>
+
+		{#if snapshot.docker.status === 'available'}
+			<div class="grid gap-3 sm:grid-cols-2">
+				<Card>
+					<CardHeader class="pb-2">
+						<CardDescription>Running containers</CardDescription>
+						<CardTitle class="text-2xl">
+							{snapshot.running_count !== null ? snapshot.running_count : 'Not reported'}
+						</CardTitle>
+						{#if snapshot.truncated}
+							<p class="text-xs text-muted-foreground">Collected lower bound (truncated)</p>
+						{/if}
+					</CardHeader>
+				</Card>
+				<Card>
+					<CardHeader class="pb-2">
+						<CardDescription>Stopped containers</CardDescription>
+						<CardTitle class="text-2xl">
+							{snapshot.stopped_count !== null ? snapshot.stopped_count : 'Not reported'}
+						</CardTitle>
+						{#if snapshot.truncated}
+							<p class="text-xs text-muted-foreground">Collected lower bound (truncated)</p>
+						{/if}
+					</CardHeader>
+				</Card>
+			</div>
+		{/if}
+
+		{#if dockerMetadata?.source === 'bridge'}
+			<div class="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground">
+				<span>Docker metadata source: {dockerMetadataSourceLabel(dockerMetadata.source)}</span>
+				{#if dockerMetadata.published_at_unix_ms !== null}
+					<span>Published {formatTimestamp(dockerMetadata.published_at_unix_ms)}</span>
+				{/if}
+				{#if dockerMetadata.snapshot_age_seconds !== null}
+					<span>Docker metadata age: {dockerMetadata.snapshot_age_seconds}s</span>
+				{/if}
+				{#if dockerMetadata.sequence !== null}
+					<span>Sequence {dockerMetadata.sequence}</span>
+				{/if}
+			</div>
+		{/if}
 
 		{#if snapshot.docker.status === 'disabled'}
 			<Card>
@@ -330,6 +412,16 @@
 									<span>
 										Stats sampled {formatTimestamp(container.statistics.sampled_at_unix_ms)}
 									</span>
+								{/if}
+							</div>
+							<div class="text-xs text-muted-foreground">
+								{#if container.ports === null}
+									<span>Port data not reported</span>
+								{:else if container.ports.length === 0}
+									<span>No ports reported</span>
+								{:else}
+									<span class="font-medium text-foreground">Ports:</span>
+									<span>{container.ports.map(portLabel).join(', ')}</span>
 								{/if}
 							</div>
 							<div class="grid gap-4 md:grid-cols-2">

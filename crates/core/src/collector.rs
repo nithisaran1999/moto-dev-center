@@ -433,6 +433,7 @@ pub enum MetricStatus {
 
 /// A metric value paired with its explicit availability.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MetricValue<T> {
     /// Collected value, absent unless available.
     pub value: Option<T>,
@@ -664,6 +665,25 @@ pub struct SystemStatusResponse {
     pub snapshot: Option<SystemSnapshot>,
 }
 
+/// Docker metadata bridge snapshot schema version.
+pub const DOCKER_METADATA_SCHEMA_VERSION: u32 = 1;
+/// Default maximum Docker metadata snapshot file size in bytes.
+pub const DEFAULT_DOCKER_METADATA_MAX_FILE_BYTES: usize = 262_144;
+/// Hard maximum accepted Docker metadata snapshot file size in bytes.
+pub const MAX_DOCKER_METADATA_MAX_FILE_BYTES: usize = 1_048_576;
+/// Default age after which a Docker metadata snapshot is stale, in seconds.
+pub const DEFAULT_DOCKER_METADATA_STALE_AFTER_SECS: u64 = 30;
+/// Default Docker metadata publish interval in seconds.
+pub const DEFAULT_DOCKER_PUBLISH_INTERVAL_SECS: u64 = 5;
+/// Minimum accepted Docker metadata publish interval in seconds.
+pub const MIN_DOCKER_PUBLISH_INTERVAL_SECS: u64 = 1;
+/// Maximum accepted Docker metadata publish interval in seconds.
+pub const MAX_DOCKER_PUBLISH_INTERVAL_SECS: u64 = 300;
+/// Maximum accepted containers in a Docker metadata snapshot.
+pub const MAX_DOCKER_METADATA_CONTAINERS: usize = 100;
+/// Maximum accepted port entries per container.
+pub const MAX_DOCKER_CONTAINER_PORTS: usize = 32;
+
 /// Availability of the Docker integration rather than collector connectivity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -680,6 +700,7 @@ pub enum DockerStatus {
 
 /// Docker integration state and sanitized failure reason.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DockerAvailability {
     /// Current integration state.
     pub status: DockerStatus,
@@ -738,8 +759,34 @@ pub enum SharedServiceKind {
     Other,
 }
 
+/// Transport protocol for an allowlisted container port entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PortProtocol {
+    /// TCP port.
+    Tcp,
+    /// UDP port.
+    Udp,
+    /// SCTP port.
+    Sctp,
+}
+
+/// Allowlisted container port mapping without host bind addresses.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContainerPort {
+    /// Container-side port number.
+    pub container_port: u16,
+    /// Transport protocol.
+    pub protocol: PortProtocol,
+    /// Optional published host port; host bind addresses are never retained.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_port: Option<u16>,
+}
+
 /// Optional one-shot resource measurements for one container.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ContainerStatistics {
     /// Daemon statistics sample time in milliseconds since the Unix epoch.
     pub sampled_at_unix_ms: Option<u64>,
@@ -755,6 +802,7 @@ pub struct ContainerStatistics {
 
 /// Allowlisted inventory and usage data for one Docker container.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ContainerRecord {
     /// Stable Docker container identifier.
     pub id: String,
@@ -774,6 +822,9 @@ pub struct ContainerRecord {
     pub devcontainer: bool,
     /// Exact configured shared-service kind.
     pub shared_service: Option<SharedServiceKind>,
+    /// Bounded, deduplicated allowlisted port mappings; absent for older collectors.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ports: Option<Vec<ContainerPort>>,
     /// Optional container-scoped statistics.
     pub statistics: ContainerStatistics,
 }
@@ -789,8 +840,262 @@ pub struct ContainerSnapshot {
     pub docker: DockerAvailability,
     /// Bounded and deterministically sorted containers.
     pub containers: Vec<ContainerRecord>,
+    /// Explicit running container count; absent for older collectors.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running_count: Option<u32>,
+    /// Explicit non-running/stopped container count; absent for older collectors.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_count: Option<u32>,
     /// Whether collection or response trimming omitted containers or optional work.
     pub truncated: bool,
+}
+
+/// Source of Docker metadata reported to the API and dashboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DockerMetadataSource {
+    /// Docker monitoring is disabled.
+    Disabled,
+    /// Explicit native-host development direct collection.
+    DirectDevelopment,
+    /// Restricted Docker metadata bridge.
+    Bridge,
+}
+
+/// Additive Docker metadata source/freshness status.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DockerMetadataStatus {
+    /// Source of Docker metadata.
+    pub source: DockerMetadataSource,
+    /// Publisher-derived freshness when applicable.
+    pub freshness: SnapshotFreshness,
+    /// Publisher publication timestamp in milliseconds since Unix epoch.
+    pub published_at_unix_ms: Option<u64>,
+    /// Age of the publisher snapshot in whole seconds.
+    pub snapshot_age_seconds: Option<u64>,
+    /// Publisher sequence number within a publisher run.
+    pub sequence: Option<u64>,
+    /// Publisher crate version string.
+    pub publisher_version: Option<String>,
+    /// Whether optional Docker collection work was incomplete.
+    pub partial: bool,
+    /// Whether any inventory or port results were truncated.
+    pub truncated: bool,
+    /// Sanitized bridge or validation error when unavailable.
+    pub error: Option<String>,
+}
+
+impl DockerMetadataStatus {
+    /// Build a disabled status for default/disabled monitoring.
+    #[must_use]
+    pub fn disabled() -> Self {
+        Self {
+            source: DockerMetadataSource::Disabled,
+            freshness: SnapshotFreshness::Unavailable,
+            published_at_unix_ms: None,
+            snapshot_age_seconds: None,
+            sequence: None,
+            publisher_version: None,
+            partial: false,
+            truncated: false,
+            error: None,
+        }
+    }
+
+    /// Build an unavailable status for a rejected or missing bridge snapshot.
+    #[must_use]
+    pub fn bridge_unavailable(error: impl Into<String>) -> Self {
+        Self {
+            source: DockerMetadataSource::Bridge,
+            freshness: SnapshotFreshness::Unavailable,
+            published_at_unix_ms: None,
+            snapshot_age_seconds: None,
+            sequence: None,
+            publisher_version: None,
+            partial: false,
+            truncated: false,
+            error: Some(sanitize_docker_reason(error.into())),
+        }
+    }
+}
+
+/// Strict versioned Docker metadata snapshot published over the bridge.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DockerMetadataFile {
+    /// Snapshot schema version.
+    pub schema_version: u32,
+    /// Publisher binary version.
+    pub publisher_version: String,
+    /// Monotonic sequence number within a publisher run.
+    pub sequence: u64,
+    /// Publication timestamp in milliseconds since Unix epoch.
+    pub published_at_unix_ms: u64,
+    /// Collection timestamp in milliseconds since Unix epoch.
+    pub collected_at_unix_ms: u64,
+    /// Publisher collection provenance (`host` or `container`).
+    pub environment: CollectionEnvironment,
+    /// Docker availability state and sanitized reason.
+    pub docker: DockerAvailability,
+    /// Bounded, sorted allowlisted containers.
+    pub containers: Vec<ContainerRecord>,
+    /// Running container count derived from published containers.
+    pub running_count: u32,
+    /// Non-running/stopped container count derived from published containers.
+    pub stopped_count: u32,
+    /// Whether optional collection work was incomplete.
+    pub partial: bool,
+    /// Whether bounded inventory or port data was truncated.
+    pub truncated: bool,
+}
+
+impl DockerMetadataFile {
+    /// Validate schema version, bounds, timestamps, ports, metrics, and counts.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.schema_version != DOCKER_METADATA_SCHEMA_VERSION {
+            return Err(format!(
+                "unsupported Docker metadata schema version {}",
+                self.schema_version
+            ));
+        }
+        if self.publisher_version.trim().is_empty()
+            || self.publisher_version.len() > 128
+            || self
+                .publisher_version
+                .chars()
+                .any(|character| character.is_control())
+        {
+            return Err("invalid Docker publisher_version".to_owned());
+        }
+        if self.sequence == 0 {
+            return Err("Docker metadata sequence must be greater than zero".to_owned());
+        }
+        if self.published_at_unix_ms == 0 || self.collected_at_unix_ms == 0 {
+            return Err("Docker metadata timestamps must be greater than zero".to_owned());
+        }
+        if self.collected_at_unix_ms > self.published_at_unix_ms {
+            return Err("Docker metadata collection timestamp exceeds publication time".to_owned());
+        }
+        if let Some(reason) = &self.docker.reason {
+            validate_snapshot_text("docker reason", reason, 256)?;
+        }
+        if self.containers.len() > MAX_DOCKER_METADATA_CONTAINERS {
+            return Err("Docker metadata contains too many containers".to_owned());
+        }
+        let mut running = 0_u32;
+        let mut stopped = 0_u32;
+        let mut had_ports = false;
+        let mut all_have_ports = true;
+        for container in &self.containers {
+            validate_snapshot_text("container id", &container.id, 64)?;
+            if !(12..=64).contains(&container.id.len())
+                || !container.id.chars().all(|ch| ch.is_ascii_hexdigit())
+                || container.id.chars().any(|ch| ch.is_ascii_uppercase())
+            {
+                return Err("invalid Docker container id".to_owned());
+            }
+            validate_snapshot_text("container name", &container.name, 256)?;
+            validate_snapshot_text("container image", &container.image, 512)?;
+            if let Some(ports) = &container.ports {
+                had_ports = true;
+                if ports.len() > MAX_DOCKER_CONTAINER_PORTS {
+                    return Err("Docker container has too many ports".to_owned());
+                }
+                let mut previous: Option<&ContainerPort> = None;
+                for port in ports {
+                    if port.container_port == 0 || port.host_port == Some(0) {
+                        return Err("Docker container port must be greater than zero".to_owned());
+                    }
+                    if previous.is_some_and(|value| value >= port) {
+                        return Err("Docker container ports must be unique and sorted".to_owned());
+                    }
+                    previous = Some(port);
+                }
+            } else {
+                all_have_ports = false;
+            }
+            validate_container_statistics(container)?;
+            if container.state == ContainerState::Running {
+                running = running.saturating_add(1);
+            } else {
+                stopped = stopped.saturating_add(1);
+            }
+        }
+        if had_ports && !all_have_ports {
+            return Err("Docker metadata containers mix port presence".to_owned());
+        }
+        if self.running_count != running || self.stopped_count != stopped {
+            return Err("Docker metadata counts do not match containers".to_owned());
+        }
+        Ok(())
+    }
+}
+
+fn validate_snapshot_text(label: &str, value: &str, max_len: usize) -> Result<(), String> {
+    if value.trim().is_empty()
+        || value.len() > max_len
+        || value.chars().any(|character| character.is_control())
+    {
+        return Err(format!("invalid Docker {label}"));
+    }
+    Ok(())
+}
+
+fn validate_metric<T>(label: &str, metric: &MetricValue<T>) -> Result<(), String> {
+    if metric.status == MetricStatus::Available {
+        if metric.value.is_none() || metric.reason.is_some() {
+            return Err(format!("invalid available Docker {label} metric"));
+        }
+    } else if metric.value.is_some() || metric.reason.is_none() {
+        return Err(format!("invalid unavailable Docker {label} metric"));
+    }
+    if let Some(reason) = &metric.reason {
+        validate_snapshot_text("metric reason", reason, 256)?;
+    }
+    Ok(())
+}
+
+fn validate_container_statistics(container: &ContainerRecord) -> Result<(), String> {
+    let stats = &container.statistics;
+    validate_metric("cpu_percent", &stats.cpu_percent)?;
+    validate_metric("memory_used_bytes", &stats.memory_used_bytes)?;
+    validate_metric("memory_limit_bytes", &stats.memory_limit_bytes)?;
+    validate_metric("memory_usage_percent", &stats.memory_usage_percent)?;
+    if let Some(cpu) = stats.cpu_percent.value {
+        if !cpu.is_finite() || cpu < 0.0 {
+            return Err("invalid Docker CPU metric value".to_owned());
+        }
+    }
+    if let Some(memory) = stats.memory_usage_percent.value {
+        if !memory.is_finite() || memory < 0.0 {
+            return Err("invalid Docker memory metric value".to_owned());
+        }
+    }
+    Ok(())
+}
+
+/// Preserve only a short sanitized Docker metadata reason string.
+#[must_use]
+pub fn sanitize_docker_reason(reason: String) -> String {
+    let sanitized: String = reason
+        .chars()
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect();
+    let trimmed = sanitized.trim();
+    if trimmed.is_empty() {
+        "Docker metadata unavailable".to_owned()
+    } else if trimmed.len() <= 256 {
+        trimmed.to_owned()
+    } else {
+        trimmed.chars().take(256).collect()
+    }
 }
 
 /// Response body for `GET /api/containers`.
@@ -804,6 +1109,9 @@ pub struct ContainersStatusResponse {
     pub snapshot_age_seconds: Option<u64>,
     /// Cached container snapshot, when available.
     pub snapshot: Option<ContainerSnapshot>,
+    /// Additive Docker metadata source/freshness status when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub docker_metadata: Option<DockerMetadataStatus>,
 }
 
 /// Supported protocol request methods.
@@ -856,6 +1164,7 @@ pub enum ProtocolErrorCode {
 /// Outcome of a protocol request.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum ProtocolResult {
     /// Successful response carrying one requested domain snapshot.
     Ok {
@@ -880,6 +1189,9 @@ pub enum ProtocolResult {
         /// Additive workspace publisher/bridge status when applicable.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         workspace_metadata: Option<crate::workspace::WorkspaceMetadataStatus>,
+        /// Additive Docker metadata bridge status when applicable.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        docker_metadata: Option<DockerMetadataStatus>,
     },
     /// Structured protocol error response.
     Error {
@@ -916,6 +1228,7 @@ impl ProtocolResponse {
                 system: None,
                 containers: None,
                 workspace_metadata: None,
+                docker_metadata: None,
             },
         }
     }
@@ -934,6 +1247,7 @@ impl ProtocolResponse {
                 system: None,
                 containers: None,
                 workspace_metadata: None,
+                docker_metadata: None,
             },
         }
     }
@@ -956,6 +1270,7 @@ impl ProtocolResponse {
                 system: None,
                 containers: None,
                 workspace_metadata,
+                docker_metadata: None,
             },
         }
     }
@@ -978,6 +1293,7 @@ impl ProtocolResponse {
                 system: None,
                 containers: None,
                 workspace_metadata,
+                docker_metadata: None,
             },
         }
     }
@@ -1000,6 +1316,7 @@ impl ProtocolResponse {
                 system: None,
                 containers: None,
                 workspace_metadata,
+                docker_metadata: None,
             },
         }
     }
@@ -1018,6 +1335,7 @@ impl ProtocolResponse {
                 system: None,
                 containers: None,
                 workspace_metadata: None,
+                docker_metadata: None,
             },
         }
     }
@@ -1036,6 +1354,7 @@ impl ProtocolResponse {
                 system: None,
                 containers: None,
                 workspace_metadata: None,
+                docker_metadata: None,
             },
         }
     }
@@ -1054,6 +1373,7 @@ impl ProtocolResponse {
                 system: Some(Box::new(system)),
                 containers: None,
                 workspace_metadata: None,
+                docker_metadata: None,
             },
         }
     }
@@ -1072,6 +1392,30 @@ impl ProtocolResponse {
                 system: None,
                 containers: Some(Box::new(containers)),
                 workspace_metadata: None,
+                docker_metadata: None,
+            },
+        }
+    }
+
+    /// Build a successful Docker container snapshot response with additive bridge status.
+    #[must_use]
+    pub fn ok_containers_with_metadata(
+        request_id: impl Into<String>,
+        containers: ContainerSnapshot,
+        docker_metadata: Option<DockerMetadataStatus>,
+    ) -> Self {
+        Self {
+            protocol_version: PROTOCOL_VERSION,
+            request_id: Some(request_id.into()),
+            result: ProtocolResult::Ok {
+                snapshot: None,
+                projects: None,
+                agents: None,
+                openspec: None,
+                system: None,
+                containers: Some(Box::new(containers)),
+                workspace_metadata: None,
+                docker_metadata,
             },
         }
     }
@@ -1730,6 +2074,11 @@ mod tests {
                 uptime_seconds: Some(1_100),
                 devcontainer: true,
                 shared_service: Some(SharedServiceKind::PostgreSql),
+                ports: Some(vec![ContainerPort {
+                    container_port: 5432,
+                    protocol: PortProtocol::Tcp,
+                    host_port: Some(15432),
+                }]),
                 statistics: ContainerStatistics {
                     sampled_at_unix_ms: Some(1_700_000_000_090),
                     cpu_percent: MetricValue::available(125.0),
@@ -1738,6 +2087,8 @@ mod tests {
                     memory_usage_percent: MetricValue::available(50.0),
                 },
             }],
+            running_count: Some(1),
+            stopped_count: Some(0),
             truncated: false,
         }
     }
@@ -1767,6 +2118,7 @@ mod tests {
             "uptime_seconds",
             "devcontainer",
             "shared_service",
+            "ports",
             "statistics",
         ]
         .into_iter()
@@ -1802,11 +2154,72 @@ mod tests {
             freshness: SnapshotFreshness::Fresh,
             snapshot_age_seconds: Some(0),
             snapshot: Some(snapshot),
+            docker_metadata: Some(DockerMetadataStatus::disabled()),
         };
         let value = serde_json::to_value(&status).expect("container status serializes");
         let decoded: ContainersStatusResponse =
             serde_json::from_value(value).expect("container status deserializes");
         assert_eq!(decoded, status);
+    }
+
+    #[test]
+    fn legacy_container_snapshot_without_additive_fields_deserializes() {
+        let legacy = serde_json::json!({
+            "collected_at_unix_ms": 1,
+            "environment": "host",
+            "docker": { "status": "available", "reason": null },
+            "containers": [{
+                "id": "0123456789abcdef",
+                "name": "legacy",
+                "image": "fixture",
+                "state": "running",
+                "health": "none",
+                "created_at_unix_ms": 1,
+                "uptime_seconds": 1,
+                "devcontainer": false,
+                "shared_service": null,
+                "statistics": {
+                    "sampled_at_unix_ms": null,
+                    "cpu_percent": { "value": null, "status": "unavailable", "reason": "x" },
+                    "memory_used_bytes": { "value": null, "status": "unavailable", "reason": "x" },
+                    "memory_limit_bytes": { "value": null, "status": "unavailable", "reason": "x" },
+                    "memory_usage_percent": { "value": null, "status": "unavailable", "reason": "x" }
+                }
+            }],
+            "truncated": false
+        });
+        let decoded: ContainerSnapshot = serde_json::from_value(legacy).expect("legacy decodes");
+        assert_eq!(decoded.running_count, None);
+        assert_eq!(decoded.stopped_count, None);
+        assert_eq!(decoded.containers[0].ports, None);
+    }
+
+    #[test]
+    fn docker_metadata_file_rejects_unknown_fields_and_invalid_counts() {
+        let file = DockerMetadataFile {
+            schema_version: DOCKER_METADATA_SCHEMA_VERSION,
+            publisher_version: "0.1.0".to_owned(),
+            sequence: 1,
+            published_at_unix_ms: 1_000,
+            collected_at_unix_ms: 1_000,
+            environment: CollectionEnvironment::Host,
+            docker: DockerAvailability {
+                status: DockerStatus::Available,
+                reason: None,
+            },
+            containers: Vec::new(),
+            running_count: 0,
+            stopped_count: 0,
+            partial: false,
+            truncated: false,
+        };
+        file.validate().expect("valid empty file");
+        let mut value = serde_json::to_value(&file).unwrap();
+        value["extra"] = serde_json::json!(true);
+        assert!(serde_json::from_value::<DockerMetadataFile>(value).is_err());
+        let mut bad = file.clone();
+        bad.running_count = 1;
+        assert!(bad.validate().is_err());
     }
 
     fn sample_system() -> SystemSnapshot {

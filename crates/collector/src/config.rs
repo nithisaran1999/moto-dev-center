@@ -6,7 +6,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use moto_dev_center_core::SharedServiceKind;
+pub use moto_dev_center_docker::SharedServiceMapping;
 
 /// Environment variable controlling the Unix domain socket path.
 pub const SOCKET_ENV: &str = "MOTO_COLLECTOR_SOCKET";
@@ -64,6 +64,16 @@ pub const DOCKER_ENABLED_ENV: &str = "MOTO_DOCKER_ENABLED";
 pub const DOCKER_SHARED_SERVICES_ENV: &str = "MOTO_DOCKER_SHARED_SERVICES";
 /// Environment variable overriding the total Docker collection deadline.
 pub const DOCKER_TIMEOUT_MS_ENV: &str = "MOTO_DOCKER_TIMEOUT_MS";
+/// Environment variable configuring the restricted Docker metadata bridge directory.
+pub const DOCKER_METADATA_DIR_ENV: &str = "MOTO_DOCKER_METADATA_DIR";
+/// Environment variable configuring the optional Docker metadata bridge group.
+pub const DOCKER_METADATA_GROUP_ENV: &str = "MOTO_DOCKER_METADATA_GROUP";
+/// Environment variable configuring the expected Docker publisher owner UID.
+pub const DOCKER_METADATA_OWNER_UID_ENV: &str = "MOTO_DOCKER_METADATA_OWNER_UID";
+/// Environment variable configuring Docker metadata snapshot stale threshold in seconds.
+pub const DOCKER_METADATA_STALE_AFTER_SECS_ENV: &str = "MOTO_DOCKER_METADATA_STALE_AFTER_SECS";
+/// Environment variable overriding maximum Docker metadata snapshot bytes.
+pub const DOCKER_METADATA_MAX_FILE_BYTES_ENV: &str = "MOTO_DOCKER_METADATA_MAX_FILE_BYTES";
 /// Environment variable configuring the restricted workspace metadata bridge directory.
 pub const WORKSPACE_METADATA_DIR_ENV: &str = "MOTO_WORKSPACE_METADATA_DIR";
 /// Environment variable configuring the optional workspace bridge group GID/name.
@@ -229,19 +239,10 @@ pub struct Config {
     pub workspace_metadata: WorkspaceMetadataConfig,
 }
 
-/// Exact configured shared-service mapping.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SharedServiceMapping {
-    /// Exact normalized Docker container name.
-    pub name: String,
-    /// Explicit service classification.
-    pub kind: SharedServiceKind,
-}
-
-/// Docker collection configuration.
+/// Docker collection and bridge configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DockerConfig {
-    /// Whether native-host Docker monitoring was explicitly enabled.
+    /// Whether native-host direct Docker monitoring was explicitly enabled.
     pub enabled: bool,
     /// Exact shared-service mappings.
     pub shared_services: Vec<SharedServiceMapping>,
@@ -249,6 +250,16 @@ pub struct DockerConfig {
     pub timeout: Duration,
     /// Fixed production path or a directly injected mock path for tests.
     pub socket_path: PathBuf,
+    /// Optional restricted Docker metadata bridge directory.
+    pub bridge_directory: Option<PathBuf>,
+    /// Optional restricted bridge group GID.
+    pub bridge_group_gid: Option<u32>,
+    /// Expected publisher owner UID in group mode.
+    pub bridge_owner_uid: Option<u32>,
+    /// Bridge snapshot stale threshold.
+    pub bridge_stale_after: Duration,
+    /// Maximum accepted bridge snapshot bytes.
+    pub bridge_max_file_bytes: usize,
 }
 
 impl Default for DockerConfig {
@@ -258,6 +269,13 @@ impl Default for DockerConfig {
             shared_services: Vec::new(),
             timeout: Duration::from_millis(DEFAULT_DOCKER_TIMEOUT_MS),
             socket_path: PathBuf::from(DOCKER_SOCKET_PATH),
+            bridge_directory: None,
+            bridge_group_gid: None,
+            bridge_owner_uid: None,
+            bridge_stale_after: Duration::from_secs(
+                moto_dev_center_core::DEFAULT_DOCKER_METADATA_STALE_AFTER_SECS,
+            ),
+            bridge_max_file_bytes: moto_dev_center_core::DEFAULT_DOCKER_METADATA_MAX_FILE_BYTES,
         }
     }
 }
@@ -291,6 +309,23 @@ impl DockerConfig {
             timeout: Duration::from_millis(timeout_ms),
             ..Self::default()
         })
+    }
+
+    /// Return whether the Docker metadata bridge is configured.
+    #[must_use]
+    pub fn is_bridge_enabled(&self) -> bool {
+        self.bridge_directory.is_some()
+    }
+
+    /// Convert collector settings to shared Docker collection settings.
+    #[must_use]
+    pub fn to_settings(&self) -> moto_dev_center_docker::DockerCollectSettings {
+        moto_dev_center_docker::DockerCollectSettings {
+            enabled: self.enabled,
+            shared_services: self.shared_services.clone(),
+            timeout: self.timeout,
+            socket_path: self.socket_path.clone(),
+        }
     }
 }
 
@@ -458,6 +493,16 @@ impl Config {
             env::var(DOCKER_ENABLED_ENV).ok().as_deref(),
             env::var(DOCKER_SHARED_SERVICES_ENV).ok().as_deref(),
             env::var(DOCKER_TIMEOUT_MS_ENV).ok().as_deref(),
+        )?;
+        apply_docker_bridge_config(
+            &mut config.docker,
+            env::var(DOCKER_METADATA_DIR_ENV).ok().as_deref(),
+            env::var(DOCKER_METADATA_GROUP_ENV).ok().as_deref(),
+            env::var(DOCKER_METADATA_OWNER_UID_ENV).ok().as_deref(),
+            env::var(DOCKER_METADATA_STALE_AFTER_SECS_ENV)
+                .ok()
+                .as_deref(),
+            env::var(DOCKER_METADATA_MAX_FILE_BYTES_ENV).ok().as_deref(),
         )?;
         let directory = parse_workspace_bridge_dir(workspace_metadata_dir.as_deref())?;
         let group_gid = parse_ws_group(workspace_metadata_group.as_deref())?;
@@ -775,6 +820,88 @@ fn parse_ws_owner_uid(value: Option<&str>) -> Result<Option<u32>, ConfigError> {
     Ok(Some(uid))
 }
 
+fn apply_docker_bridge_config(
+    docker: &mut DockerConfig,
+    directory: Option<&str>,
+    group: Option<&str>,
+    owner_uid: Option<&str>,
+    stale_after_secs: Option<&str>,
+    max_file_bytes: Option<&str>,
+) -> Result<(), ConfigError> {
+    let bridge_directory = parse_optional_absolute_env(directory, DOCKER_METADATA_DIR_ENV)?;
+    let bridge_group_gid = parse_docker_group(group)?;
+    let bridge_owner_uid = parse_docker_owner_uid(owner_uid)?;
+    if bridge_group_gid.is_some() && bridge_owner_uid.is_none() {
+        return Err(ConfigError::new(format!(
+            "{DOCKER_METADATA_GROUP_ENV} requires {DOCKER_METADATA_OWNER_UID_ENV}"
+        )));
+    }
+    if bridge_directory.is_some() && docker.enabled {
+        return Err(ConfigError::new(format!(
+            "{DOCKER_METADATA_DIR_ENV} cannot be combined with {DOCKER_ENABLED_ENV}=true"
+        )));
+    }
+    let stale_after_secs = match stale_after_secs {
+        Some(raw) if !raw.trim().is_empty() => raw.trim().parse::<u64>().map_err(|_| {
+            ConfigError::new(format!(
+                "{DOCKER_METADATA_STALE_AFTER_SECS_ENV} must be a positive integer"
+            ))
+        })?,
+        _ => moto_dev_center_core::DEFAULT_DOCKER_METADATA_STALE_AFTER_SECS,
+    };
+    if stale_after_secs == 0 {
+        return Err(ConfigError::new(format!(
+            "{DOCKER_METADATA_STALE_AFTER_SECS_ENV} must be greater than zero"
+        )));
+    }
+    let max_file_bytes = match max_file_bytes {
+        Some(raw) if !raw.trim().is_empty() => raw.trim().parse::<usize>().map_err(|_| {
+            ConfigError::new(format!(
+                "{DOCKER_METADATA_MAX_FILE_BYTES_ENV} must be a positive integer"
+            ))
+        })?,
+        _ => moto_dev_center_core::DEFAULT_DOCKER_METADATA_MAX_FILE_BYTES,
+    };
+    if max_file_bytes == 0
+        || max_file_bytes > moto_dev_center_core::MAX_DOCKER_METADATA_MAX_FILE_BYTES
+    {
+        return Err(ConfigError::new(format!(
+            "{DOCKER_METADATA_MAX_FILE_BYTES_ENV} must be between 1 and {}",
+            moto_dev_center_core::MAX_DOCKER_METADATA_MAX_FILE_BYTES
+        )));
+    }
+    docker.bridge_directory = bridge_directory;
+    docker.bridge_group_gid = bridge_group_gid;
+    docker.bridge_owner_uid = bridge_owner_uid;
+    docker.bridge_stale_after = Duration::from_secs(stale_after_secs);
+    docker.bridge_max_file_bytes = max_file_bytes;
+    Ok(())
+}
+
+fn parse_docker_group(value: Option<&str>) -> Result<Option<u32>, ConfigError> {
+    let Some(raw) = value.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    resolve_group_gid_for_env(raw, DOCKER_METADATA_GROUP_ENV).map(Some)
+}
+
+fn parse_docker_owner_uid(value: Option<&str>) -> Result<Option<u32>, ConfigError> {
+    let Some(raw) = value.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    let uid = raw.parse::<u32>().map_err(|_| {
+        ConfigError::new(format!(
+            "{DOCKER_METADATA_OWNER_UID_ENV} must be a positive numeric UID"
+        ))
+    })?;
+    if uid == 0 {
+        return Err(ConfigError::new(format!(
+            "{DOCKER_METADATA_OWNER_UID_ENV} must not be root UID 0"
+        )));
+    }
+    Ok(Some(uid))
+}
+
 fn parse_octal_mode(value: &str) -> Result<u32, ConfigError> {
     let trimmed = value.trim().strip_prefix("0o").unwrap_or(value.trim());
     let parsed = u32::from_str_radix(trimmed, 8).map_err(|_| {
@@ -841,54 +968,8 @@ fn resolve_group_gid_for_env(value: &str, env_name: &str) -> Result<u32, ConfigE
 }
 
 fn parse_shared_services(value: Option<&str>) -> Result<Vec<SharedServiceMapping>, ConfigError> {
-    let Some(value) = value else {
-        return Ok(Vec::new());
-    };
-    if value.trim().is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut mappings: Vec<SharedServiceMapping> = Vec::new();
-    for raw in value.split(',') {
-        let entry = raw.trim();
-        let Some((name, raw_kind)) = entry.split_once('=') else {
-            return Err(ConfigError::new(format!(
-                "{DOCKER_SHARED_SERVICES_ENV} entries must use name=kind, got {entry:?}"
-            )));
-        };
-        let valid_name = !name.is_empty()
-            && name
-                .chars()
-                .next()
-                .is_some_and(|ch| ch.is_ascii_alphanumeric())
-            && name
-                .chars()
-                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '-'));
-        if !valid_name {
-            return Err(ConfigError::new(format!(
-                "{DOCKER_SHARED_SERVICES_ENV} contains invalid container name {name:?}"
-            )));
-        }
-        let kind = match raw_kind {
-            "postgresql" => SharedServiceKind::PostgreSql,
-            "redis" => SharedServiceKind::Redis,
-            "other" => SharedServiceKind::Other,
-            _ => {
-                return Err(ConfigError::new(format!(
-                    "{DOCKER_SHARED_SERVICES_ENV} contains unsupported service kind {raw_kind:?}"
-                )));
-            }
-        };
-        if mappings.iter().any(|mapping| mapping.name == name) {
-            return Err(ConfigError::new(format!(
-                "{DOCKER_SHARED_SERVICES_ENV} contains duplicate container name {name:?}"
-            )));
-        }
-        mappings.push(SharedServiceMapping {
-            name: name.to_owned(),
-            kind,
-        });
-    }
-    Ok(mappings)
+    moto_dev_center_docker::parse_shared_services(value, DOCKER_SHARED_SERVICES_ENV)
+        .map_err(ConfigError::new)
 }
 
 fn parse_system_mounts(value: Option<&str>) -> Result<Vec<PathBuf>, ConfigError> {
@@ -1070,6 +1151,7 @@ fn parse_positive_u64(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use moto_dev_center_core::SharedServiceKind;
 
     #[test]
     fn socket_access_defaults_to_user_only_and_validates_production_settings() {
@@ -1204,6 +1286,101 @@ mod tests {
             let error = DockerConfig::from_values(enabled, services, timeout)
                 .expect_err("invalid Docker setting is rejected");
             assert!(error.to_string().contains(expected));
+        }
+    }
+
+    #[test]
+    fn docker_bridge_configuration_is_bounded_and_rejects_direct_conflicts() {
+        let mut default_docker = DockerConfig::default();
+        apply_docker_bridge_config(
+            &mut default_docker,
+            Some("/run/moto-dev-center-docker"),
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("bridge config valid");
+        assert!(default_docker.is_bridge_enabled());
+        assert_eq!(
+            default_docker.bridge_directory.as_deref(),
+            Some(Path::new("/run/moto-dev-center-docker"))
+        );
+        assert_eq!(default_docker.bridge_stale_after, Duration::from_secs(30));
+        assert_eq!(
+            default_docker.bridge_max_file_bytes,
+            moto_dev_center_core::DEFAULT_DOCKER_METADATA_MAX_FILE_BYTES
+        );
+
+        let mut conflict = DockerConfig::from_values(Some("true"), None, None).unwrap();
+        let error = apply_docker_bridge_config(
+            &mut conflict,
+            Some("/run/moto-dev-center-docker"),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains(DOCKER_METADATA_DIR_ENV));
+
+        for (dir, group, owner, stale, max, expected) in [
+            (
+                Some("relative"),
+                None,
+                None,
+                None,
+                None,
+                DOCKER_METADATA_DIR_ENV,
+            ),
+            (
+                None,
+                Some("12"),
+                None,
+                None,
+                None,
+                DOCKER_METADATA_OWNER_UID_ENV,
+            ),
+            (
+                None,
+                None,
+                Some("0"),
+                None,
+                None,
+                DOCKER_METADATA_OWNER_UID_ENV,
+            ),
+            (
+                None,
+                None,
+                None,
+                Some("0"),
+                None,
+                DOCKER_METADATA_STALE_AFTER_SECS_ENV,
+            ),
+            (
+                None,
+                None,
+                None,
+                None,
+                Some("0"),
+                DOCKER_METADATA_MAX_FILE_BYTES_ENV,
+            ),
+            (
+                None,
+                None,
+                None,
+                None,
+                Some("5000000"),
+                DOCKER_METADATA_MAX_FILE_BYTES_ENV,
+            ),
+        ] {
+            let mut docker = DockerConfig::default();
+            let error = apply_docker_bridge_config(&mut docker, dir, group, owner, stale, max)
+                .expect_err("invalid bridge config rejected");
+            assert!(
+                error.to_string().contains(expected),
+                "unexpected error: {error}"
+            );
         }
     }
 

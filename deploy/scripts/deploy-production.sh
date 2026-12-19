@@ -22,6 +22,11 @@ PUBLISHER_ENV="$ETC_DIR/publisher.env"
 UNIT_API="$SYSTEMD_DIR/moto-dev-center-api.service"
 UNIT_COLLECTOR="$SYSTEMD_DIR/moto-dev-center-collector.service"
 UNIT_PUBLISHER="$SYSTEMD_DIR/moto-dev-center-workspace-publisher.service"
+DOCKER_PUBLISHER_USER="${MOTO_SERVICE_USER_DOCKER_PUBLISHER:-moto-dev-center-docker-publisher}"
+DOCKER_BRIDGE_GROUP="${MOTO_DOCKER_BRIDGE_GROUP:-moto-dev-center-docker}"
+DOCKER_BRIDGE_DIR="${MOTO_DEPLOY_DOCKER_METADATA_DIR:-$(dirname -- "$RUNTIME_DIR")/moto-dev-center-docker}"
+DOCKER_PUBLISHER_ENV="$ETC_DIR/docker-publisher.env"
+UNIT_DOCKER_PUBLISHER="$SYSTEMD_DIR/moto-dev-center-docker-publisher.service"
 
 ACTION="${1:-}"
 [[ -n "$ACTION" ]] || { echo "usage: deploy-production.sh <package|validate|install|upgrade|status|verify|rollback|uninstall> [options]" >&2; exit 2; }
@@ -41,6 +46,9 @@ CONFIG_AGENT_SET=0
 CLEAR_PROJECTS=0
 CLEAR_AGENT=0
 ENABLE_DOCKER=0
+ENABLE_DOCKER_MONITORING=0
+DISABLE_DOCKER_MONITORING=0
+ACCEPT_DOCKER_SOCKET_RISK=0
 ACCEPT_EFFECTIVE_READ_RISK=0
 SOURCE_ROOT=""
 SOURCE_ROOT_SET=0
@@ -52,8 +60,10 @@ TX_NEW_RELEASE_DIR=""
 TX_CREATED_ENV_API=0
 TX_CREATED_ENV_COLLECTOR=0
 TX_CREATED_ENV_PUBLISHER=0
+TX_CREATED_ENV_DOCKER_PUBLISHER=0
 TX_CREATED_RUNTIME_DIR=0
 TX_CREATED_WORKSPACE_METADATA_DIR=0
+TX_CREATED_DOCKER_BRIDGE_DIR=0
 TX_CREATED_DEPLOY_ROOT=0
 TX_CREATED_RELEASES_DIR=0
 TX_CREATED_ETC_DIR=0
@@ -64,6 +74,7 @@ TX_CREATED_GROUPS=()
 TX_API_UNIT_EXISTED=0
 TX_COLLECTOR_UNIT_EXISTED=0
 TX_PUBLISHER_UNIT_EXISTED=0
+TX_DOCKER_PUBLISHER_UNIT_EXISTED=0
 TX_UNIT_BACKUP_DIR=""
 TX_ENV_BACKUP_DIR=""
 TX_SERVICE_STATE_CAPTURED=0
@@ -71,9 +82,11 @@ TX_SERVICE_STATE_MODIFIED=0
 TX_PREV_API_ENABLED=0
 TX_PREV_COLLECTOR_ENABLED=0
 TX_PREV_PUBLISHER_ENABLED=0
+TX_PREV_DOCKER_PUBLISHER_ENABLED=0
 TX_PREV_API_ACTIVE=0
 TX_PREV_COLLECTOR_ACTIVE=0
 TX_PREV_PUBLISHER_ACTIVE=0
+TX_PREV_DOCKER_PUBLISHER_ACTIVE=0
 TX_API_USER_EXISTED=0
 TX_API_PREV_PRIMARY_GROUP=""
 TX_API_PREV_SUPP_GROUPS=""
@@ -106,7 +119,13 @@ Options:
   --agent-status-dir DIR Explicit Pi bridge directory opt-in (configure)
   --agent-status-group GID Explicit Pi bridge numeric GID opt-in (configure)
   --clear-agent-bridge Clear Pi bridge opt-in (configure)
-  --enable-docker      Explicitly rejected: Docker opt-in requires separate approval
+  --enable-docker      Rejected legacy flag; use explicit Docker monitoring flags
+  --enable-docker-monitoring
+                       Explicitly activate isolated Docker metadata publisher/bridge
+  --accept-docker-socket-risk
+                       Explicit operator acceptance of root-equivalent Docker socket risk
+  --disable-docker-monitoring
+                       Disable Docker monitoring and stop the Docker publisher
   --accept-effective-read-risk
                        Explicitly accept detected non-metadata read risk (verify)
 USAGE
@@ -127,6 +146,9 @@ while [[ $# -gt 0 ]]; do
     --agent-status-group) CONFIG_AGENT_GROUP="$2"; CONFIG_AGENT_SET=1; shift 2 ;;
     --clear-agent-bridge) CLEAR_AGENT=1; shift ;;
     --enable-docker) ENABLE_DOCKER=1; shift ;;
+    --enable-docker-monitoring) ENABLE_DOCKER_MONITORING=1; shift ;;
+    --disable-docker-monitoring) DISABLE_DOCKER_MONITORING=1; shift ;;
+    --accept-docker-socket-risk) ACCEPT_DOCKER_SOCKET_RISK=1; shift ;;
     --accept-effective-read-risk) ACCEPT_EFFECTIVE_READ_RISK=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "unknown option: $1" >&2; usage >&2; exit 2 ;;
@@ -162,13 +184,16 @@ begin_install_tx() {
   TX_CREATED_ENV_API=0
   TX_CREATED_ENV_COLLECTOR=0
   TX_CREATED_ENV_PUBLISHER=0
+  TX_CREATED_ENV_DOCKER_PUBLISHER=0
   TX_CREATED_RUNTIME_DIR=0
   TX_CREATED_WORKSPACE_METADATA_DIR=0
+  TX_CREATED_DOCKER_BRIDGE_DIR=0
   TX_CREATED_USERS=()
   TX_CREATED_GROUPS=()
   TX_API_UNIT_EXISTED=0
   TX_COLLECTOR_UNIT_EXISTED=0
   TX_PUBLISHER_UNIT_EXISTED=0
+  TX_DOCKER_PUBLISHER_UNIT_EXISTED=0
   TX_UNIT_BACKUP_DIR=""
   TX_ENV_BACKUP_DIR=""
   TX_SERVICE_STATE_CAPTURED=0
@@ -176,9 +201,11 @@ begin_install_tx() {
   TX_PREV_API_ENABLED=0
   TX_PREV_COLLECTOR_ENABLED=0
   TX_PREV_PUBLISHER_ENABLED=0
+  TX_PREV_DOCKER_PUBLISHER_ENABLED=0
   TX_PREV_API_ACTIVE=0
   TX_PREV_COLLECTOR_ACTIVE=0
   TX_PREV_PUBLISHER_ACTIVE=0
+  TX_PREV_DOCKER_PUBLISHER_ACTIVE=0
   if [[ -L "$DEPLOY_ROOT/current" ]]; then
     TX_CURRENT_EXISTED=1
     TX_PREVIOUS_CURRENT="$(readlink -- "$DEPLOY_ROOT/current")"
@@ -196,17 +223,22 @@ begin_install_tx() {
   if [[ -f "$UNIT_PUBLISHER" && ! -L "$UNIT_PUBLISHER" ]]; then
     TX_PUBLISHER_UNIT_EXISTED=1
   fi
-  if [[ "$TX_API_UNIT_EXISTED" -eq 1 || "$TX_COLLECTOR_UNIT_EXISTED" -eq 1 || "$TX_PUBLISHER_UNIT_EXISTED" -eq 1 ]]; then
+  if [[ -f "$UNIT_DOCKER_PUBLISHER" && ! -L "$UNIT_DOCKER_PUBLISHER" ]]; then
+    TX_DOCKER_PUBLISHER_UNIT_EXISTED=1
+  fi
+  if [[ "$TX_API_UNIT_EXISTED" -eq 1 || "$TX_COLLECTOR_UNIT_EXISTED" -eq 1 || "$TX_PUBLISHER_UNIT_EXISTED" -eq 1 || "$TX_DOCKER_PUBLISHER_UNIT_EXISTED" -eq 1 ]]; then
     TX_UNIT_BACKUP_DIR="$(mktemp -d)"
     [[ "$TX_API_UNIT_EXISTED" -eq 1 ]] && cp -a "$UNIT_API" "$TX_UNIT_BACKUP_DIR/moto-dev-center-api.service"
     [[ "$TX_COLLECTOR_UNIT_EXISTED" -eq 1 ]] && cp -a "$UNIT_COLLECTOR" "$TX_UNIT_BACKUP_DIR/moto-dev-center-collector.service"
     [[ "$TX_PUBLISHER_UNIT_EXISTED" -eq 1 ]] && cp -a "$UNIT_PUBLISHER" "$TX_UNIT_BACKUP_DIR/moto-dev-center-workspace-publisher.service"
+    [[ "$TX_DOCKER_PUBLISHER_UNIT_EXISTED" -eq 1 ]] && cp -a "$UNIT_DOCKER_PUBLISHER" "$TX_UNIT_BACKUP_DIR/moto-dev-center-docker-publisher.service"
   fi
-  if [[ -f "$API_ENV" || -f "$COLLECTOR_ENV" || -f "$PUBLISHER_ENV" ]]; then
+  if [[ -f "$API_ENV" || -f "$COLLECTOR_ENV" || -f "$PUBLISHER_ENV" || -f "$DOCKER_PUBLISHER_ENV" ]]; then
     TX_ENV_BACKUP_DIR="$(mktemp -d)"
     [[ -f "$API_ENV" && ! -L "$API_ENV" ]] && cp -a "$API_ENV" "$TX_ENV_BACKUP_DIR/api.env"
     [[ -f "$COLLECTOR_ENV" && ! -L "$COLLECTOR_ENV" ]] && cp -a "$COLLECTOR_ENV" "$TX_ENV_BACKUP_DIR/collector.env"
     [[ -f "$PUBLISHER_ENV" && ! -L "$PUBLISHER_ENV" ]] && cp -a "$PUBLISHER_ENV" "$TX_ENV_BACKUP_DIR/publisher.env"
+    [[ -f "$DOCKER_PUBLISHER_ENV" && ! -L "$DOCKER_PUBLISHER_ENV" ]] && cp -a "$DOCKER_PUBLISHER_ENV" "$TX_ENV_BACKUP_DIR/docker-publisher.env"
   fi
   if id -u "$API_USER" >/dev/null 2>&1; then
     TX_API_USER_EXISTED=1
@@ -248,9 +280,11 @@ capture_service_state_for_upgrade() {
   TX_PREV_API_ENABLED=0
   TX_PREV_COLLECTOR_ENABLED=0
   TX_PREV_PUBLISHER_ENABLED=0
+  TX_PREV_DOCKER_PUBLISHER_ENABLED=0
   TX_PREV_API_ACTIVE=0
   TX_PREV_COLLECTOR_ACTIVE=0
   TX_PREV_PUBLISHER_ACTIVE=0
+  TX_PREV_DOCKER_PUBLISHER_ACTIVE=0
   if service_is_enabled moto-dev-center-api.service; then TX_PREV_API_ENABLED=1; fi
   if service_is_enabled moto-dev-center-collector.service; then TX_PREV_COLLECTOR_ENABLED=1; fi
   if service_is_enabled moto-dev-center-workspace-publisher.service; then TX_PREV_PUBLISHER_ENABLED=1; fi
@@ -281,6 +315,12 @@ restore_service_state_after_failed_upgrade() {
     systemctl disable moto-dev-center-workspace-publisher.service >/dev/null 2>&1 || true
     systemctl stop moto-dev-center-workspace-publisher.service >/dev/null 2>&1 || true
   fi
+  if [[ "$TX_DOCKER_PUBLISHER_UNIT_EXISTED" -eq 1 && "$TX_PREV_DOCKER_PUBLISHER_ENABLED" -eq 1 ]]; then
+    systemctl enable moto-dev-center-docker-publisher.service >/dev/null 2>&1 || true
+  else
+    systemctl disable moto-dev-center-docker-publisher.service >/dev/null 2>&1 || true
+    systemctl stop moto-dev-center-docker-publisher.service >/dev/null 2>&1 || true
+  fi
 }
 
 restore_service_activity_after_rollback() {
@@ -302,6 +342,13 @@ restore_service_activity_after_rollback() {
       systemctl start moto-dev-center-workspace-publisher.service >/dev/null 2>&1 || true
     else
       systemctl stop moto-dev-center-workspace-publisher.service >/dev/null 2>&1 || true
+    fi
+  fi
+  if [[ "$TX_DOCKER_PUBLISHER_UNIT_EXISTED" -eq 1 ]]; then
+    if [[ "$TX_PREV_DOCKER_PUBLISHER_ACTIVE" -eq 1 ]]; then
+      systemctl start moto-dev-center-docker-publisher.service >/dev/null 2>&1 || true
+    else
+      systemctl stop moto-dev-center-docker-publisher.service >/dev/null 2>&1 || true
     fi
   fi
 }
@@ -331,6 +378,13 @@ rollback_failed_install() {
       rm -f -- "$UNIT_PUBLISHER" || true
     fi
   fi
+  if [[ -f "$UNIT_DOCKER_PUBLISHER" && ! -L "$UNIT_DOCKER_PUBLISHER" ]]; then
+    if [[ "$TX_DOCKER_PUBLISHER_UNIT_EXISTED" -eq 1 && -n "$TX_UNIT_BACKUP_DIR" && -f "$TX_UNIT_BACKUP_DIR/moto-dev-center-docker-publisher.service" ]]; then
+      install -m 0644 -o 0 -g 0 "$TX_UNIT_BACKUP_DIR/moto-dev-center-docker-publisher.service" "$UNIT_DOCKER_PUBLISHER" || true
+    else
+      rm -f -- "$UNIT_DOCKER_PUBLISHER" || true
+    fi
+  fi
   if [[ "$TX_CURRENT_EXISTED" -eq 1 && -n "$TX_PREVIOUS_CURRENT" ]]; then
     tmp_link="$DEPLOY_ROOT/.current.rollback.$$"
     ln -s "$TX_PREVIOUS_CURRENT" "$tmp_link" || true
@@ -355,10 +409,16 @@ rollback_failed_install() {
     elif [[ "$TX_CREATED_ENV_PUBLISHER" -eq 1 ]]; then
       rm -f -- "$PUBLISHER_ENV" || true
     fi
+    if [[ -f "$TX_ENV_BACKUP_DIR/docker-publisher.env" ]]; then
+      install -m 0644 -o 0 -g 0 "$TX_ENV_BACKUP_DIR/docker-publisher.env" "$DOCKER_PUBLISHER_ENV" || true
+    elif [[ "$TX_CREATED_ENV_DOCKER_PUBLISHER" -eq 1 ]]; then
+      rm -f -- "$DOCKER_PUBLISHER_ENV" || true
+    fi
   else
     [[ "$TX_CREATED_ENV_API" -eq 1 ]] && rm -f -- "$API_ENV" || true
     [[ "$TX_CREATED_ENV_COLLECTOR" -eq 1 ]] && rm -f -- "$COLLECTOR_ENV" || true
     [[ "$TX_CREATED_ENV_PUBLISHER" -eq 1 ]] && rm -f -- "$PUBLISHER_ENV" || true
+    [[ "$TX_CREATED_ENV_DOCKER_PUBLISHER" -eq 1 ]] && rm -f -- "$DOCKER_PUBLISHER_ENV" || true
   fi
   if [[ "$TX_API_USER_EXISTED" -eq 1 ]]; then
     usermod -g "$TX_API_PREV_PRIMARY_GROUP" "$API_USER" >/dev/null 2>&1 || true
@@ -381,6 +441,9 @@ rollback_failed_install() {
   fi
   if [[ "$TX_CREATED_WORKSPACE_METADATA_DIR" -eq 1 ]]; then
     rmdir "$WORKSPACE_METADATA_DIR" >/dev/null 2>&1 || true
+  fi
+  if [[ "$TX_CREATED_DOCKER_BRIDGE_DIR" -eq 1 ]]; then
+    rmdir "$DOCKER_BRIDGE_DIR" >/dev/null 2>&1 || true
   fi
   if [[ -n "${TX_NEW_RELEASE_DIR:-}" && -d "$TX_NEW_RELEASE_DIR" && "$TX_NEW_RELEASE_DIR" == "$DEPLOY_ROOT/releases/"* ]]; then
     rm -rf -- "$TX_NEW_RELEASE_DIR" || true
@@ -453,7 +516,7 @@ validate_deploy_paths() {
     current_target="$(readlink -- "$DEPLOY_ROOT/current")"
     [[ "$current_target" == releases/* && "$current_target" != *..* ]] || fail "current release symlink must point inside releases/: $current_target"
   fi
-  for label_path in "DEPLOY_ROOT:$DEPLOY_ROOT" "ETC_DIR:$ETC_DIR" "SYSTEMD_DIR:$SYSTEMD_DIR" "RUNTIME_DIR:$RUNTIME_DIR" "WORKSPACE_METADATA_DIR:$WORKSPACE_METADATA_DIR"; do
+  for label_path in "DEPLOY_ROOT:$DEPLOY_ROOT" "ETC_DIR:$ETC_DIR" "SYSTEMD_DIR:$SYSTEMD_DIR" "RUNTIME_DIR:$RUNTIME_DIR" "WORKSPACE_METADATA_DIR:$WORKSPACE_METADATA_DIR" "DOCKER_BRIDGE_DIR:$DOCKER_BRIDGE_DIR"; do
     label="${label_path%%:*}"
     path="${label_path#*:}"
     [[ -n "$path" && "$path" == /* ]] || fail "$label must be an absolute path"
@@ -479,6 +542,10 @@ validate_deploy_paths() {
   case "$WORKSPACE_METADATA_DIR" in
     "/"|"/home"*|"/root"*|"/usr"*|"/etc"*|"/var"*|"/opt"*|"/run"|"/tmp") fail "refusing unsafe workspace bridge directory: $WORKSPACE_METADATA_DIR" ;;
   esac
+  case "$DOCKER_BRIDGE_DIR" in
+    "/"|"/home"*|"/root"*|"/usr"*|"/etc"*|"/var"*|"/opt"*|"/run"|"/tmp") fail "refusing unsafe Docker bridge directory: $DOCKER_BRIDGE_DIR" ;;
+  esac
+  [[ "$DOCKER_BRIDGE_DIR" != "$WORKSPACE_METADATA_DIR" && "$DOCKER_BRIDGE_DIR" != "$RUNTIME_DIR" ]] || fail "Docker bridge directory must be separate from workspace/runtime directories"
 }
 
 validate_service_config() {
@@ -489,13 +556,16 @@ validate_service_config() {
     [[ "$name" != "root" ]] || fail "service users must not be root"
   done
   [[ "$API_USER" != "$COLLECTOR_USER" ]] || fail "API and collector service users must be distinct"
-  for group in "$SOCKET_GROUP" "$AGENT_GROUP" "$WORKSPACE_METADATA_GROUP"; do
+  for group in "$SOCKET_GROUP" "$AGENT_GROUP" "$WORKSPACE_METADATA_GROUP" "$DOCKER_BRIDGE_GROUP"; do
     [[ "$group" =~ ^[a-z_][a-z0-9_-]*$ ]] || fail "invalid group name: $group"
     [[ ${#group} -le 32 ]] || fail "group name must be at most 32 characters for portable Linux groupadd: $group"
     [[ "$group" != "docker" ]] || fail "production groups must not be docker"
   done
   [[ "$SOCKET_GROUP" != "$AGENT_GROUP" ]] || fail "socket and agent bridge groups must be distinct"
   [[ "$WORKSPACE_METADATA_GROUP" != "$SOCKET_GROUP" && "$WORKSPACE_METADATA_GROUP" != "$AGENT_GROUP" ]] || fail "workspace metadata bridge group must be distinct"
+  [[ "$DOCKER_BRIDGE_GROUP" != "$SOCKET_GROUP" && "$DOCKER_BRIDGE_GROUP" != "$AGENT_GROUP" && "$DOCKER_BRIDGE_GROUP" != "$WORKSPACE_METADATA_GROUP" ]] || fail "Docker bridge group must be distinct"
+  [[ "$DOCKER_PUBLISHER_USER" =~ ^[a-z_][a-z0-9_-]*$ ]] || fail "invalid Docker publisher user name: $DOCKER_PUBLISHER_USER"
+  [[ "$DOCKER_PUBLISHER_USER" != "root" && "$DOCKER_PUBLISHER_USER" != "$HUMAN_USER" && "$DOCKER_PUBLISHER_USER" != "$API_USER" && "$DOCKER_PUBLISHER_USER" != "$COLLECTOR_USER" && "$DOCKER_PUBLISHER_USER" != "$PUBLISHER_USER" ]] || fail "Docker publisher identity must be distinct from root, human, API, collector, and workspace publisher"
   [[ "$PUBLISHER_USER" == "$HUMAN_USER" ]] || fail "workspace publisher must run as the workspace owner ($HUMAN_USER)"
   [[ "$PUBLISHER_PROJECT_ROOT" == /* && "$PUBLISHER_PROJECT_ROOT" != "/" && "$PUBLISHER_PROJECT_ROOT" != "/home" && "$PUBLISHER_PROJECT_ROOT" != "/home/"*"/../"* ]] || fail "invalid publisher project root: $PUBLISHER_PROJECT_ROOT"
   [[ "$PUBLISHER_PROJECT_ROOT" != */../* && "$PUBLISHER_PROJECT_ROOT" != */.. ]] || fail "publisher project root must not contain .."
@@ -566,6 +636,11 @@ MOTO_WORKSPACE_METADATA_STALE_AFTER_SECS=30
 MOTO_WORKSPACE_METADATA_MAX_FILE_BYTES=262144
 MOTO_SYSTEM_MOUNTS=${mounts}
 MOTO_DOCKER_ENABLED=false
+MOTO_DOCKER_METADATA_DIR=
+MOTO_DOCKER_METADATA_GROUP=
+MOTO_DOCKER_METADATA_OWNER_UID=
+MOTO_DOCKER_METADATA_STALE_AFTER_SECS=30
+MOTO_DOCKER_METADATA_MAX_FILE_BYTES=262144
 RUST_LOG=moto_dev_center_collector=info,moto_collector=info
 ENV
 }
@@ -602,6 +677,35 @@ RUST_LOG=moto_dev_center_publisher=info,moto_workspace_publisher=info
 ENV
 }
 
+docker_publisher_env_content() {
+  cat <<ENV
+# Generated by deploy/scripts/deploy-production.sh; root-owned, mode 0644.
+# Docker socket access is root-equivalent; service remains disabled unless activated.
+MOTO_DOCKER_METADATA_DIR=${DOCKER_BRIDGE_DIR}
+MOTO_DOCKER_METADATA_GROUP=${DOCKER_BRIDGE_GROUP}
+MOTO_DOCKER_PUBLISH_INTERVAL_SECS=5
+MOTO_DOCKER_TIMEOUT_MS=750
+MOTO_DOCKER_METADATA_MAX_FILE_BYTES=262144
+MOTO_DOCKER_SHARED_SERVICES=
+MOTO_DOCKER_REQUIRE_ISOLATION=true
+RUST_LOG=moto_dev_center_docker_publisher=info,moto_docker_publisher=info
+ENV
+}
+
+migrate_docker_publisher_env_content() {
+  local content="$1"
+  if [[ -z "$(env_value "$content" MOTO_DOCKER_METADATA_DIR)" ]]; then
+    content="$(replace_env_key "$content" MOTO_DOCKER_METADATA_DIR "$DOCKER_BRIDGE_DIR")"
+  fi
+  if [[ -z "$(env_value "$content" MOTO_DOCKER_METADATA_GROUP)" ]]; then
+    content="$(replace_env_key "$content" MOTO_DOCKER_METADATA_GROUP "$DOCKER_BRIDGE_GROUP")"
+  fi
+  if [[ "$(env_value "$content" MOTO_DOCKER_REQUIRE_ISOLATION)" != "true" ]]; then
+    content="$(replace_env_key "$content" MOTO_DOCKER_REQUIRE_ISOLATION true)"
+  fi
+  printf '%s\n' "$content"
+}
+
 migrate_collector_env_content() {
   local content="$1" publisher_uid
   publisher_uid="$(id -u "$HUMAN_USER" 2>/dev/null || echo 1000)"
@@ -619,6 +723,21 @@ migrate_collector_env_content() {
   fi
   if [[ -z "$(env_value "$content" MOTO_WORKSPACE_METADATA_MAX_FILE_BYTES)" ]]; then
     content="$(replace_env_key "$content" MOTO_WORKSPACE_METADATA_MAX_FILE_BYTES "262144")"
+  fi
+  if ! grep -q '^MOTO_DOCKER_METADATA_DIR=' <<<"$content"; then
+    content="$(replace_env_key "$content" MOTO_DOCKER_METADATA_DIR "")"
+  fi
+  if ! grep -q '^MOTO_DOCKER_METADATA_GROUP=' <<<"$content"; then
+    content="$(replace_env_key "$content" MOTO_DOCKER_METADATA_GROUP "")"
+  fi
+  if ! grep -q '^MOTO_DOCKER_METADATA_OWNER_UID=' <<<"$content"; then
+    content="$(replace_env_key "$content" MOTO_DOCKER_METADATA_OWNER_UID "")"
+  fi
+  if ! grep -q '^MOTO_DOCKER_METADATA_STALE_AFTER_SECS=' <<<"$content"; then
+    content="$(replace_env_key "$content" MOTO_DOCKER_METADATA_STALE_AFTER_SECS "30")"
+  fi
+  if ! grep -q '^MOTO_DOCKER_METADATA_MAX_FILE_BYTES=' <<<"$content"; then
+    content="$(replace_env_key "$content" MOTO_DOCKER_METADATA_MAX_FILE_BYTES "262144")"
   fi
   printf '%s\n' "$content"
 }
@@ -663,6 +782,7 @@ validate_release_structure() {
   [[ -x "$release_dir/bin/moto-collector" ]] || fail "missing executable collector binary"
   if [[ "$allow_legacy" -ne 1 ]]; then
     [[ -x "$release_dir/bin/moto-workspace-publisher" ]] || fail "missing executable workspace publisher binary"
+    [[ -x "$release_dir/bin/moto-docker-publisher" ]] || fail "missing executable Docker publisher binary"
   fi
   [[ -f "$release_dir/share/web/index.html" ]] || fail "missing static SPA index.html"
 }
@@ -674,6 +794,9 @@ validate_release_dir() {
   "$SCRIPT_DIR/check-binary-compat.sh" "$release_dir/bin/moto-collector" >/dev/null || fail "collector binary compatibility failed"
   if [[ -x "$release_dir/bin/moto-workspace-publisher" ]]; then
     "$SCRIPT_DIR/check-binary-compat.sh" "$release_dir/bin/moto-workspace-publisher" >/dev/null || fail "workspace publisher binary compatibility failed"
+  fi
+  if [[ -x "$release_dir/bin/moto-docker-publisher" ]]; then
+    "$SCRIPT_DIR/check-binary-compat.sh" "$release_dir/bin/moto-docker-publisher" >/dev/null || fail "Docker publisher binary compatibility failed"
   fi
   if [[ "$(id -u)" -eq 0 || "$DEPLOY_ROOT" == "/opt/moto-dev-center" ]]; then
     if [[ -n "$(find "$release_dir" \( ! -uid 0 -o ! -gid 0 \) -print -quit)" ]]; then
@@ -692,6 +815,8 @@ validate_artifact_release() {
   "$SCRIPT_DIR/check-binary-compat.sh" "$release_dir/bin/moto-dev-center-api" >/dev/null || fail "API binary compatibility failed"
   "$SCRIPT_DIR/check-binary-compat.sh" "$release_dir/bin/moto-collector" >/dev/null || fail "collector binary compatibility failed"
   "$SCRIPT_DIR/check-binary-compat.sh" "$release_dir/bin/moto-workspace-publisher" >/dev/null || fail "workspace publisher binary compatibility failed"
+  [[ -x "$release_dir/bin/moto-docker-publisher" ]] || fail "missing executable Docker publisher binary"
+  "$SCRIPT_DIR/check-binary-compat.sh" "$release_dir/bin/moto-docker-publisher" >/dev/null || fail "Docker publisher binary compatibility failed"
   info "artifact validation passed: $release_dir"
 }
 
@@ -772,6 +897,7 @@ validate_collector_env_content() {
   local content="$1" check_files="${2:-0}"
   local socket_path group mode docker_enabled roots agent_dir agent_group root_abs
   local ws_dir ws_group ws_uid
+  local docker_dir docker_group docker_uid docker_stale docker_max
   socket_path="$(env_value "$content" MOTO_COLLECTOR_SOCKET)"
   group="$(env_value "$content" MOTO_COLLECTOR_SOCKET_GROUP)"
   mode="$(env_value "$content" MOTO_COLLECTOR_SOCKET_MODE)"
@@ -782,8 +908,13 @@ validate_collector_env_content() {
   ws_dir="$(env_value "$content" MOTO_WORKSPACE_METADATA_DIR)"
   ws_group="$(env_value "$content" MOTO_WORKSPACE_METADATA_GROUP)"
   ws_uid="$(env_value "$content" MOTO_WORKSPACE_METADATA_OWNER_UID)"
+  docker_dir="$(env_value "$content" MOTO_DOCKER_METADATA_DIR)"
+  docker_group="$(env_value "$content" MOTO_DOCKER_METADATA_GROUP)"
+  docker_uid="$(env_value "$content" MOTO_DOCKER_METADATA_OWNER_UID)"
+  docker_stale="$(env_value "$content" MOTO_DOCKER_METADATA_STALE_AFTER_SECS)"
+  docker_max="$(env_value "$content" MOTO_DOCKER_METADATA_MAX_FILE_BYTES)"
 
-  [[ "$socket_path" != *$'\n'* && "$group" != *$'\n'* && "$mode" != *$'\n'* && "$roots" != *$'\n'* && "$agent_dir" != *$'\n'* && "$agent_group" != *$'\n'* && "$ws_dir" != *$'\n'* && "$ws_group" != *$'\n'* && "$ws_uid" != *$'\n'* ]] || fail "collector environment values must be single-line"
+  [[ "$socket_path" != *$'\n'* && "$group" != *$'\n'* && "$mode" != *$'\n'* && "$roots" != *$'\n'* && "$agent_dir" != *$'\n'* && "$agent_group" != *$'\n'* && "$ws_dir" != *$'\n'* && "$ws_group" != *$'\n'* && "$ws_uid" != *$'\n'* && "$docker_dir" != *$'\n'* && "$docker_group" != *$'\n'* && "$docker_uid" != *$'\n'* && "$docker_stale" != *$'\n'* && "$docker_max" != *$'\n'* ]] || fail "collector environment values must be single-line"
   [[ "$socket_path" == "$SOCKET_PATH" ]] || fail "collector socket must be $SOCKET_PATH, got: ${socket_path:-unset}"
   [[ "$group" == "$SOCKET_GROUP" ]] || fail "MOTO_COLLECTOR_SOCKET_GROUP must be $SOCKET_GROUP, got: ${group:-unset}"
   [[ "$group" != "docker" ]] || fail "socket group must not be docker"
@@ -840,6 +971,30 @@ validate_collector_env_content() {
     fi
   elif [[ "$check_files" -eq 1 && -z "$roots" && -z "$agent_dir" ]]; then
     fail "collector must configure MOTO_WORKSPACE_METADATA_DIR for production workspace metadata isolation"
+  fi
+
+  if [[ -n "$docker_dir" ]]; then
+    [[ "$docker_dir" == /* && "$docker_dir" != /home* && "$docker_dir" != /srv/pi* ]] || fail "Docker metadata bridge directory must be outside home and /srv/pi: ${docker_dir:-unset}"
+    [[ "$docker_dir" != "$ws_dir" ]] || fail "Docker metadata bridge directory must differ from workspace bridge directory"
+    [[ "$docker_group" == "$DOCKER_BRIDGE_GROUP" && "$docker_group" != "docker" ]] || fail "MOTO_DOCKER_METADATA_GROUP must be $DOCKER_BRIDGE_GROUP"
+    [[ "$docker_uid" =~ ^[0-9]+$ && "$docker_uid" != "0" ]] || fail "MOTO_DOCKER_METADATA_OWNER_UID must be a numeric non-zero publisher UID"
+    [[ "$docker_stale" =~ ^[0-9]+$ && "$docker_stale" -gt 0 ]] || fail "MOTO_DOCKER_METADATA_STALE_AFTER_SECS must be positive"
+    [[ "$docker_max" =~ ^[0-9]+$ && "$docker_max" -gt 0 && "$docker_max" -le 1048576 ]] || fail "MOTO_DOCKER_METADATA_MAX_FILE_BYTES must be between 1 and 1048576"
+    if path_has_symlink_component "$docker_dir"; then
+      fail "Docker metadata bridge path must not contain symlink components: $docker_dir"
+    fi
+    if [[ "$check_files" -eq 1 ]]; then
+      [[ -d "$docker_dir" && ! -L "$docker_dir" ]] || fail "Docker metadata bridge directory is missing: $docker_dir"
+      [[ "$(stat -c '%a' "$docker_dir")" == "750" ]] || fail "Docker metadata bridge directory must have mode 0750: $docker_dir"
+      [[ "$(stat -c '%U' "$docker_dir")" == "$DOCKER_PUBLISHER_USER" && "$(stat -c '%G' "$docker_dir")" == "$DOCKER_BRIDGE_GROUP" ]] || fail "Docker bridge directory must be owned by $DOCKER_PUBLISHER_USER:$DOCKER_BRIDGE_GROUP: $docker_dir"
+      if [[ -e "$docker_dir/snapshot.json" || -L "$docker_dir/snapshot.json" ]]; then
+        [[ -f "$docker_dir/snapshot.json" && ! -L "$docker_dir/snapshot.json" ]] || fail "Docker bridge snapshot must be a regular non-symlink file"
+        [[ "$(stat -c '%a' "$docker_dir/snapshot.json")" == "640" ]] || fail "Docker bridge snapshot must have mode 0640"
+        [[ "$(stat -c '%U' "$docker_dir/snapshot.json")" == "$DOCKER_PUBLISHER_USER" && "$(stat -c '%G' "$docker_dir/snapshot.json")" == "$DOCKER_BRIDGE_GROUP" ]] || fail "Docker bridge snapshot ownership mismatch"
+      fi
+    fi
+  elif [[ -n "$docker_group" || -n "$docker_uid" ]]; then
+    fail "Docker metadata bridge group/owner configured without MOTO_DOCKER_METADATA_DIR"
   fi
 }
 
@@ -908,6 +1063,33 @@ validate_publisher_env_content() {
   fi
 }
 
+validate_docker_publisher_env_content() {
+  local content="$1" check_files="${2:-0}"
+  local dir group interval timeout max_bytes shared require
+  dir="$(env_value "$content" MOTO_DOCKER_METADATA_DIR)"
+  group="$(env_value "$content" MOTO_DOCKER_METADATA_GROUP)"
+  interval="$(env_value "$content" MOTO_DOCKER_PUBLISH_INTERVAL_SECS)"
+  timeout="$(env_value "$content" MOTO_DOCKER_TIMEOUT_MS)"
+  max_bytes="$(env_value "$content" MOTO_DOCKER_METADATA_MAX_FILE_BYTES)"
+  shared="$(env_value "$content" MOTO_DOCKER_SHARED_SERVICES)"
+  require="$(env_value "$content" MOTO_DOCKER_REQUIRE_ISOLATION)"
+  [[ "$dir" != *$'\n'* && "$group" != *$'\n'* && "$interval" != *$'\n'* && "$timeout" != *$'\n'* && "$max_bytes" != *$'\n'* && "$shared" != *$'\n'* && "$require" != *$'\n'* ]] || fail "Docker publisher environment values must be single-line"
+  [[ "$dir" == "$DOCKER_BRIDGE_DIR" ]] || fail "Docker publisher bridge directory must be $DOCKER_BRIDGE_DIR, got: ${dir:-unset}"
+  [[ "$group" == "$DOCKER_BRIDGE_GROUP" && "$group" != "docker" ]] || fail "Docker publisher bridge group must be $DOCKER_BRIDGE_GROUP"
+  [[ "$interval" =~ ^[0-9]+$ && "$interval" -ge 1 && "$interval" -le 300 ]] || fail "Docker publisher interval must be between 1 and 300 seconds"
+  [[ "$timeout" =~ ^[0-9]+$ && "$timeout" -ge 1 && "$timeout" -le 1500 ]] || fail "Docker publisher timeout must be between 1 and 1500 milliseconds"
+  [[ "$max_bytes" =~ ^[0-9]+$ && "$max_bytes" -gt 0 && "$max_bytes" -le 1048576 ]] || fail "Docker publisher max snapshot bytes must be between 1 and 1048576"
+  [[ "$require" == "true" ]] || fail "Docker publisher MOTO_DOCKER_REQUIRE_ISOLATION must be true in production"
+  if path_has_symlink_component "$dir"; then
+    fail "Docker publisher bridge path must not contain symlink components: $dir"
+  fi
+  if [[ "$check_files" -eq 1 ]]; then
+    [[ -d "$dir" && ! -L "$dir" ]] || fail "Docker publisher bridge directory is missing: $dir"
+    [[ "$(stat -c '%a' "$dir")" == "750" ]] || fail "Docker publisher bridge directory must have mode 0750: $dir"
+    [[ "$(stat -c '%U' "$dir")" == "$DOCKER_PUBLISHER_USER" && "$(stat -c '%G' "$dir")" == "$DOCKER_BRIDGE_GROUP" ]] || fail "Docker publisher bridge directory ownership mismatch: $dir"
+  fi
+}
+
 release_names() {
   local dir="$DEPLOY_ROOT/releases"
   [[ -d "$dir" ]] || return 0
@@ -958,17 +1140,33 @@ validate_installed_units() {
   [[ -f "$UNIT_API" && ! -L "$UNIT_API" ]] || fail "API unit not installed or is symlink: $UNIT_API"
   [[ -f "$UNIT_COLLECTOR" && ! -L "$UNIT_COLLECTOR" ]] || fail "collector unit not installed or is symlink: $UNIT_COLLECTOR"
   [[ -f "$UNIT_PUBLISHER" && ! -L "$UNIT_PUBLISHER" ]] || fail "publisher unit not installed or is symlink: $UNIT_PUBLISHER"
+  [[ -f "$UNIT_DOCKER_PUBLISHER" && ! -L "$UNIT_DOCKER_PUBLISHER" ]] || fail "Docker publisher unit not installed or is symlink: $UNIT_DOCKER_PUBLISHER"
   [[ "$(stat -c '%u:%g' "$UNIT_API")" == "0:0" ]] || fail "API unit must be root-owned"
   [[ "$(stat -c '%u:%g' "$UNIT_COLLECTOR")" == "0:0" ]] || fail "collector unit must be root-owned"
   [[ "$(stat -c '%u:%g' "$UNIT_PUBLISHER")" == "0:0" ]] || fail "publisher unit must be root-owned"
+  [[ "$(stat -c '%u:%g' "$UNIT_DOCKER_PUBLISHER")" == "0:0" ]] || fail "Docker publisher unit must be root-owned"
   for directive in NoNewPrivileges=yes PrivateTmp=yes ProtectSystem=strict ProtectHome=; do
     grep -q "^${directive}" "$UNIT_API" || fail "API unit missing $directive"
     grep -q "^${directive}" "$UNIT_COLLECTOR" || fail "collector unit missing $directive"
     grep -q "^${directive}" "$UNIT_PUBLISHER" || fail "publisher unit missing $directive"
+    grep -q "^${directive}" "$UNIT_DOCKER_PUBLISHER" || fail "Docker publisher unit missing $directive"
   done
   grep -q '^ProtectHome=yes' "$UNIT_API" || fail "API unit must use ProtectHome=yes"
   grep -q '^ProtectHome=yes' "$UNIT_COLLECTOR" || fail "collector base unit must use ProtectHome=yes"
   grep -q '^ProtectHome=read-only' "$UNIT_PUBLISHER" || fail "publisher unit must restrict home to read-only"
+  grep -q '^ProtectHome=yes' "$UNIT_DOCKER_PUBLISHER" || fail "Docker publisher unit must hide home"
+  grep -q '^PrivateNetwork=yes' "$UNIT_DOCKER_PUBLISHER" || fail "Docker publisher unit must disable network access"
+  grep -q '^RestrictAddressFamilies=AF_UNIX' "$UNIT_DOCKER_PUBLISHER" || fail "Docker publisher unit must restrict address families"
+  grep -q '^Environment=MOTO_DOCKER_REQUIRE_ISOLATION=1$' "$UNIT_DOCKER_PUBLISHER" || fail "Docker publisher unit must require startup isolation"
+  grep -q '^RuntimeDirectory=moto-dev-center-docker' "$UNIT_DOCKER_PUBLISHER" || fail "Docker publisher unit missing RuntimeDirectory"
+  grep -q '^RuntimeDirectoryMode=0750' "$UNIT_DOCKER_PUBLISHER" || fail "Docker publisher unit missing 0750 runtime mode"
+  [[ "$(grep -c '^SupplementaryGroups=' "$UNIT_DOCKER_PUBLISHER")" -eq 1 ]] || fail "Docker publisher unit must have exactly one SupplementaryGroups line"
+  grep -qx 'SupplementaryGroups=docker' "$UNIT_DOCKER_PUBLISHER" || fail "Docker publisher unit must be the only unit with Docker group access"
+  bash "$SCRIPT_DIR/unit-grants-docker-group.sh" "$UNIT_DOCKER_PUBLISHER" || fail "Docker publisher unit missing exact docker supplementary group"
+  grep -q '^InaccessiblePaths=.*-/run/moto-dev-center-workspace' "$UNIT_DOCKER_PUBLISHER" || fail "Docker publisher unit must deny workspace bridge access"
+  grep -q '^InaccessiblePaths=.*-/run/moto-dev-center' "$UNIT_DOCKER_PUBLISHER" || fail "Docker publisher unit must deny collector runtime access"
+  grep -q '^CapabilityBoundingSet=$' "$UNIT_DOCKER_PUBLISHER" || fail "Docker publisher unit must drop all capabilities"
+  grep -q '^AmbientCapabilities=$' "$UNIT_DOCKER_PUBLISHER" || fail "Docker publisher unit must have no ambient capabilities"
   grep -q '^PrivateNetwork=yes' "$UNIT_PUBLISHER" || fail "publisher unit must disable network access"
   grep -q '^Environment=MOTO_WORKSPACE_REQUIRE_ISOLATION=1$' "$UNIT_PUBLISHER" || fail "publisher unit must require startup isolation"
   grep -q '^CapabilityBoundingSet=CAP_SETGID CAP_SETPCAP$' "$UNIT_PUBLISHER" || fail "publisher unit must bound capabilities to CAP_SETGID CAP_SETPCAP"
@@ -989,21 +1187,32 @@ validate_installed_units() {
   grep -q "^SupplementaryGroups=${SOCKET_GROUP}$" "$UNIT_API" || fail "API unit socket group mismatch"
   grep -q "^User=${COLLECTOR_USER}$" "$UNIT_COLLECTOR" || fail "collector unit user mismatch"
   grep -q "^Group=${SOCKET_GROUP}$" "$UNIT_COLLECTOR" || fail "collector unit socket group mismatch"
-  grep -q "^SupplementaryGroups=${WORKSPACE_METADATA_GROUP}$" "$UNIT_COLLECTOR" || fail "collector unit workspace bridge group mismatch"
+  if docker_bridge_configured_for_collector; then
+    grep -q "^SupplementaryGroups=${WORKSPACE_METADATA_GROUP} ${DOCKER_BRIDGE_GROUP}$" "$UNIT_COLLECTOR" || fail "collector unit workspace/Docker bridge group mismatch"
+    grep -q "^ReadOnlyPaths=${DEPLOY_ROOT} /run/moto-dev-center-workspace ${DOCKER_BRIDGE_DIR}$" "$UNIT_COLLECTOR" || fail "collector unit Docker bridge read-only path mismatch"
+  else
+    grep -q "^SupplementaryGroups=${WORKSPACE_METADATA_GROUP}$" "$UNIT_COLLECTOR" || fail "collector unit workspace bridge group mismatch"
+  fi
   grep -q "^User=${PUBLISHER_USER}$" "$UNIT_PUBLISHER" || fail "publisher unit user mismatch"
   grep -q "^Group=${WORKSPACE_METADATA_GROUP}$" "$UNIT_PUBLISHER" || fail "publisher unit group mismatch"
   grep -q "^ExecStart=${DEPLOY_ROOT}/current/bin/moto-workspace-publisher$" "$UNIT_PUBLISHER" || fail "publisher unit ExecStart mismatch"
+  grep -q "^User=${DOCKER_PUBLISHER_USER}$" "$UNIT_DOCKER_PUBLISHER" || fail "Docker publisher unit user mismatch"
+  grep -q "^Group=${DOCKER_BRIDGE_GROUP}$" "$UNIT_DOCKER_PUBLISHER" || fail "Docker publisher unit group mismatch"
+  grep -q "^ExecStart=${DEPLOY_ROOT}/current/bin/moto-docker-publisher$" "$UNIT_DOCKER_PUBLISHER" || fail "Docker publisher unit ExecStart mismatch"
   grep -q "^ExecStart=${DEPLOY_ROOT}/current/bin/moto-dev-center-api$" "$UNIT_API" || fail "API unit ExecStart mismatch"
   grep -q "^ExecStart=${DEPLOY_ROOT}/current/bin/moto-collector$" "$UNIT_COLLECTOR" || fail "collector unit ExecStart mismatch"
-  if grep -Eq '^User=root|^Group=root' "$UNIT_API" "$UNIT_COLLECTOR" "$UNIT_PUBLISHER"; then
+  if grep -Eq '^User=root|^Group=root' "$UNIT_API" "$UNIT_COLLECTOR" "$UNIT_PUBLISHER" "$UNIT_DOCKER_PUBLISHER"; then
     fail "production units must not run as root"
   fi
   if grep -q 'docker.sock' "$UNIT_API" "$UNIT_COLLECTOR" "$UNIT_PUBLISHER"; then
     fail "production units must not reference a Docker socket"
   fi
-  if grep -Eq '^SupplementaryGroups=.*\bdocker\b|^Group=docker' "$UNIT_API" "$UNIT_COLLECTOR" "$UNIT_PUBLISHER"; then
-    fail "production units must not grant docker group membership"
-  fi
+  local protected_unit
+  for protected_unit in "$UNIT_API" "$UNIT_COLLECTOR" "$UNIT_PUBLISHER"; do
+    if bash "$SCRIPT_DIR/unit-grants-docker-group.sh" "$protected_unit"; then
+      fail "production units must not grant docker group membership"
+    fi
+  done
   if grep -q "$AGENT_GROUP" "$UNIT_COLLECTOR"; then
     fail "collector unit must not use raw agent bridge group in bridge mode"
   fi
@@ -1011,7 +1220,7 @@ validate_installed_units() {
 
 validate_installed_env_files() {
   local path label label_path
-  for label_path in "API_ENV:$API_ENV" "COLLECTOR_ENV:$COLLECTOR_ENV" "PUBLISHER_ENV:$PUBLISHER_ENV"; do
+  for label_path in "API_ENV:$API_ENV" "COLLECTOR_ENV:$COLLECTOR_ENV" "PUBLISHER_ENV:$PUBLISHER_ENV" "DOCKER_PUBLISHER_ENV:$DOCKER_PUBLISHER_ENV"; do
     label="${label_path%%:*}"
     path="${label_path#*:}"
     [[ -f "$path" && ! -L "$path" ]] || fail "$label missing or symlink: $path"
@@ -1068,11 +1277,25 @@ validate_integration_dropin() {
 }
 
 
+env_content_has_docker_bridge() {
+  local content="$1"
+  [[ -n "$(env_value "$content" MOTO_DOCKER_METADATA_DIR)" ]]
+}
+
+docker_bridge_configured_for_collector() {
+  [[ -f "$COLLECTOR_ENV" && ! -L "$COLLECTOR_ENV" ]] || return 1
+  [[ -n "$(env_value "$(cat "$COLLECTOR_ENV")" MOTO_DOCKER_METADATA_DIR)" ]]
+}
+
 render_unit() {
   local template="$1" output="$2" current_path="${3:-$DEPLOY_ROOT/current}"
-  local home value
+  local home value docker_group_suffix="" docker_readonly_suffix=""
   home="$(human_home)"
-  for value in "$DEPLOY_ROOT" "$ETC_DIR" "$RUNTIME_DIR" "$COLLECTOR_USER" "$API_USER" "$SOCKET_GROUP" "$AGENT_GROUP" "$WORKSPACE_METADATA_GROUP" "$PUBLISHER_USER" "$current_path" "${home:-/nonexistent}"; do
+  if docker_bridge_configured_for_collector; then
+    docker_group_suffix=" ${DOCKER_BRIDGE_GROUP}"
+    docker_readonly_suffix=" ${DOCKER_BRIDGE_DIR}"
+  fi
+  for value in "$DEPLOY_ROOT" "$ETC_DIR" "$RUNTIME_DIR" "$COLLECTOR_USER" "$API_USER" "$SOCKET_GROUP" "$AGENT_GROUP" "$WORKSPACE_METADATA_GROUP" "$DOCKER_BRIDGE_GROUP" "$DOCKER_BRIDGE_DIR" "$DOCKER_PUBLISHER_USER" "$PUBLISHER_USER" "$current_path" "${home:-/nonexistent}"; do
     [[ "$value" != *$'\n'* && "$value" != *$'\r'* && "$value" != *'|'* && "$value" != *'&'* ]] || fail "unsafe unit template substitution value: $value"
   done
   sed \
@@ -1085,6 +1308,11 @@ render_unit() {
     -e "s|@SOCKET_GROUP@|${SOCKET_GROUP}|g" \
     -e "s|@AGENT_GROUP@|${AGENT_GROUP}|g" \
     -e "s|@WORKSPACE_METADATA_GROUP@|${WORKSPACE_METADATA_GROUP}|g" \
+    -e "s|@DOCKER_BRIDGE_GROUP@|${DOCKER_BRIDGE_GROUP}|g" \
+    -e "s|@DOCKER_BRIDGE_DIR@|${DOCKER_BRIDGE_DIR}|g" \
+    -e "s|@DOCKER_PUBLISHER_USER@|${DOCKER_PUBLISHER_USER}|g" \
+    -e "s|@DOCKER_COLLECTOR_GROUP_SUFFIX@|${docker_group_suffix}|g" \
+    -e "s|@DOCKER_BRIDGE_READONLY_SUFFIX@|${docker_readonly_suffix}|g" \
     -e "s|@PUBLISHER_USER@|${PUBLISHER_USER}|g" \
     -e "s|@USER_HOME@|${home:-/nonexistent}|g" \
     "$template" > "$output"
@@ -1094,33 +1322,38 @@ validate_existing_unit_paths() {
   [[ ! -L "$UNIT_API" ]] || fail "existing API unit must not be a symlink: $UNIT_API"
   [[ ! -L "$UNIT_COLLECTOR" ]] || fail "existing collector unit must not be a symlink: $UNIT_COLLECTOR"
   [[ ! -L "$UNIT_PUBLISHER" ]] || fail "existing publisher unit must not be a symlink: $UNIT_PUBLISHER"
+  [[ ! -L "$UNIT_DOCKER_PUBLISHER" ]] || fail "existing Docker publisher unit must not be a symlink: $UNIT_DOCKER_PUBLISHER"
 }
 
 validate_unit_templates() {
-  local tmp_dir api_tmp collector_tmp publisher_tmp
+  local tmp_dir api_tmp collector_tmp publisher_tmp docker_tmp
   tmp_dir="$(mktemp -d)"
   api_tmp="$tmp_dir/moto-dev-center-api.service"
   collector_tmp="$tmp_dir/moto-dev-center-collector.service"
   publisher_tmp="$tmp_dir/moto-dev-center-workspace-publisher.service"
+  docker_tmp="$tmp_dir/moto-dev-center-docker-publisher.service"
   render_unit "$SCRIPT_DIR/../systemd/moto-dev-center-api.service" "$api_tmp"
   render_unit "$SCRIPT_DIR/../systemd/moto-dev-center-collector.service" "$collector_tmp"
   render_unit "$SCRIPT_DIR/../systemd/moto-dev-center-workspace-publisher.service" "$publisher_tmp"
+  render_unit "$SCRIPT_DIR/../systemd/moto-dev-center-docker-publisher.service" "$docker_tmp"
   # Full systemd-analyze verification requires the activated ExecStart path and
   # runs transactionally after release activation (with rollback on failure).
   rm -rf -- "$tmp_dir"
 }
 
 validate_units_for_release() {
-  local release_dir="$1" tmp_dir api_tmp collector_tmp publisher_tmp
+  local release_dir="$1" tmp_dir api_tmp collector_tmp publisher_tmp docker_tmp
   command -v systemd-analyze >/dev/null 2>&1 || return 0
   tmp_dir="$(mktemp -d)"
   api_tmp="$tmp_dir/moto-dev-center-api.service"
   collector_tmp="$tmp_dir/moto-dev-center-collector.service"
   publisher_tmp="$tmp_dir/moto-dev-center-workspace-publisher.service"
+  docker_tmp="$tmp_dir/moto-dev-center-docker-publisher.service"
   render_unit "$SCRIPT_DIR/../systemd/moto-dev-center-api.service" "$api_tmp" "$release_dir"
   render_unit "$SCRIPT_DIR/../systemd/moto-dev-center-collector.service" "$collector_tmp" "$release_dir"
   render_unit "$SCRIPT_DIR/../systemd/moto-dev-center-workspace-publisher.service" "$publisher_tmp" "$release_dir"
-  if ! systemd-analyze verify "$api_tmp" "$collector_tmp" "$publisher_tmp"; then
+  render_unit "$SCRIPT_DIR/../systemd/moto-dev-center-docker-publisher.service" "$docker_tmp" "$release_dir"
+  if ! systemd-analyze verify "$api_tmp" "$collector_tmp" "$publisher_tmp" "$docker_tmp"; then
     rm -rf -- "$tmp_dir"
     fail "systemd unit verification failed before activation"
   fi
@@ -1181,6 +1414,7 @@ install_env_file_if_missing() {
   if [[ "$path" == "$API_ENV" ]]; then TX_CREATED_ENV_API=1
   elif [[ "$path" == "$COLLECTOR_ENV" ]]; then TX_CREATED_ENV_COLLECTOR=1
   elif [[ "$path" == "$PUBLISHER_ENV" ]]; then TX_CREATED_ENV_PUBLISHER=1
+  elif [[ "$path" == "$DOCKER_PUBLISHER_ENV" ]]; then TX_CREATED_ENV_DOCKER_PUBLISHER=1
   fi
   install -m 0644 -o 0 -g 0 "$tmp" "$path"
   rm -f -- "$tmp"
@@ -1208,6 +1442,7 @@ write_root_env_file() {
     if [[ "$path" == "$API_ENV" ]]; then TX_CREATED_ENV_API=1
     elif [[ "$path" == "$COLLECTOR_ENV" ]]; then TX_CREATED_ENV_COLLECTOR=1
     elif [[ "$path" == "$PUBLISHER_ENV" ]]; then TX_CREATED_ENV_PUBLISHER=1
+    elif [[ "$path" == "$DOCKER_PUBLISHER_ENV" ]]; then TX_CREATED_ENV_DOCKER_PUBLISHER=1
     fi
   fi
   install -m 0644 -o 0 -g 0 "$tmp" "$path"
@@ -1215,31 +1450,34 @@ write_root_env_file() {
 }
 
 install_units() {
-  local skip_verify="${1:-0}" tmp_dir api_tmp collector_tmp publisher_tmp
+  local skip_verify="${1:-0}" tmp_dir api_tmp collector_tmp publisher_tmp docker_tmp
   tmp_dir="$(mktemp -d)"
   api_tmp="$tmp_dir/moto-dev-center-api.service"
   collector_tmp="$tmp_dir/moto-dev-center-collector.service"
   publisher_tmp="$tmp_dir/moto-dev-center-workspace-publisher.service"
+  docker_tmp="$tmp_dir/moto-dev-center-docker-publisher.service"
   render_unit "$SCRIPT_DIR/../systemd/moto-dev-center-api.service" "$api_tmp"
   render_unit "$SCRIPT_DIR/../systemd/moto-dev-center-collector.service" "$collector_tmp"
   render_unit "$SCRIPT_DIR/../systemd/moto-dev-center-workspace-publisher.service" "$publisher_tmp"
+  render_unit "$SCRIPT_DIR/../systemd/moto-dev-center-docker-publisher.service" "$docker_tmp"
   if [[ "$skip_verify" -ne 1 ]] && command -v systemd-analyze >/dev/null 2>&1; then
     # Keep all diagnostics/warnings visible; never suppress verification output.
-    if ! systemd-analyze verify "$api_tmp" "$collector_tmp" "$publisher_tmp"; then
+    if ! systemd-analyze verify "$api_tmp" "$collector_tmp" "$publisher_tmp" "$docker_tmp"; then
       rm -rf -- "$tmp_dir"
       fail "systemd unit verification failed"
     fi
   fi
-  if [[ -L "$UNIT_API" || -L "$UNIT_COLLECTOR" || -L "$UNIT_PUBLISHER" ]]; then
+  if [[ -L "$UNIT_API" || -L "$UNIT_COLLECTOR" || -L "$UNIT_PUBLISHER" || -L "$UNIT_DOCKER_PUBLISHER" ]]; then
     rm -rf -- "$tmp_dir"
     fail "existing unit paths must not be symlinks"
   fi
   if [[ "$DRY_RUN" -eq 1 ]]; then
-    info "[dry-run] install $UNIT_API and $UNIT_COLLECTOR and $UNIT_PUBLISHER"
+    info "[dry-run] install $UNIT_API and $UNIT_COLLECTOR and $UNIT_PUBLISHER and $UNIT_DOCKER_PUBLISHER"
   else
     install -m 0644 -o 0 -g 0 "$api_tmp" "$UNIT_API"
     install -m 0644 -o 0 -g 0 "$collector_tmp" "$UNIT_COLLECTOR"
     install -m 0644 -o 0 -g 0 "$publisher_tmp" "$UNIT_PUBLISHER"
+    install -m 0644 -o 0 -g 0 "$docker_tmp" "$UNIT_DOCKER_PUBLISHER"
   fi
   rm -rf -- "$tmp_dir"
 }
@@ -1265,11 +1503,22 @@ status_summary() {
     echo "workspace_metadata_dir=$(env_value "$(cat "$COLLECTOR_ENV")" MOTO_WORKSPACE_METADATA_DIR)"
     echo "workspace_metadata_group=$(env_value "$(cat "$COLLECTOR_ENV")" MOTO_WORKSPACE_METADATA_GROUP)"
     echo "workspace_metadata_owner_uid=$(env_value "$(cat "$COLLECTOR_ENV")" MOTO_WORKSPACE_METADATA_OWNER_UID)"
+    echo "docker_metadata_dir=$(env_value "$(cat "$COLLECTOR_ENV")" MOTO_DOCKER_METADATA_DIR)"
+    echo "docker_metadata_group=$(env_value "$(cat "$COLLECTOR_ENV")" MOTO_DOCKER_METADATA_GROUP)"
+    echo "docker_metadata_owner_uid=$(env_value "$(cat "$COLLECTOR_ENV")" MOTO_DOCKER_METADATA_OWNER_UID)"
   fi
   if [[ -f "$PUBLISHER_ENV" ]]; then
     echo "publisher_project_roots=$(env_value "$(cat "$PUBLISHER_ENV")" MOTO_PROJECT_ROOTS)"
     echo "publisher_metadata_dir=$(env_value "$(cat "$PUBLISHER_ENV")" MOTO_WORKSPACE_METADATA_DIR)"
     echo "publisher_agent_status_dir=$(env_value "$(cat "$PUBLISHER_ENV")" MOTO_AGENT_STATUS_DIR)"
+  fi
+  if [[ -f "$DOCKER_PUBLISHER_ENV" ]]; then
+    echo "docker_publisher_metadata_dir=$(env_value "$(cat "$DOCKER_PUBLISHER_ENV")" MOTO_DOCKER_METADATA_DIR)"
+    echo "docker_publisher_group=$(env_value "$(cat "$DOCKER_PUBLISHER_ENV")" MOTO_DOCKER_METADATA_GROUP)"
+    echo "docker_publisher_interval=$(env_value "$(cat "$DOCKER_PUBLISHER_ENV")" MOTO_DOCKER_PUBLISH_INTERVAL_SECS)"
+  fi
+  if [[ -e "$DOCKER_BRIDGE_DIR" ]]; then
+    echo "docker_bridge_dir_mode=$(stat -c '%a' "$DOCKER_BRIDGE_DIR") owner=$(stat -c '%U:%G' "$DOCKER_BRIDGE_DIR")"
   fi
   if [[ -e "$RUNTIME_DIR" ]]; then
     echo "runtime_dir_mode=$(stat -c '%a' "$RUNTIME_DIR") owner=$(stat -c '%U:%G' "$RUNTIME_DIR")"
@@ -1280,7 +1529,7 @@ status_summary() {
   if [[ -e "$WORKSPACE_METADATA_DIR" ]]; then
     echo "workspace_metadata_dir_mode=$(stat -c '%a' "$WORKSPACE_METADATA_DIR") owner=$(stat -c '%U:%G' "$WORKSPACE_METADATA_DIR")"
   fi
-  for unit in moto-dev-center-collector.service moto-dev-center-api.service moto-dev-center-workspace-publisher.service; do
+  for unit in moto-dev-center-collector.service moto-dev-center-api.service moto-dev-center-workspace-publisher.service moto-dev-center-docker-publisher.service; do
     if command -v systemctl >/dev/null 2>&1; then
       echo "unit_${unit}_enabled=$(systemctl is-enabled "$unit" 2>/dev/null || echo unknown)"
       echo "unit_${unit}_active=$(systemctl is-active "$unit" 2>/dev/null || echo unknown)"
@@ -1292,7 +1541,7 @@ status_summary() {
 }
 
 verify_production() {
-  local release_dir api_content collector_content publisher_content failures=0
+  local release_dir api_content collector_content publisher_content docker_publisher_content docker_active=0 failures=0
   release_dir="$(resolve_requested_release)"
   validate_deploy_paths || failures=$((failures + 1))
   validate_service_config || failures=$((failures + 1))
@@ -1301,20 +1550,25 @@ verify_production() {
   [[ -f "$API_ENV" ]] || fail "missing installed API env: $API_ENV"
   [[ -f "$COLLECTOR_ENV" ]] || fail "missing installed collector env: $COLLECTOR_ENV"
   [[ -f "$PUBLISHER_ENV" ]] || fail "missing installed publisher env: $PUBLISHER_ENV"
+  [[ -f "$DOCKER_PUBLISHER_ENV" ]] || fail "missing installed Docker publisher env: $DOCKER_PUBLISHER_ENV"
   api_content="$(cat "$API_ENV")"
   collector_content="$(cat "$COLLECTOR_ENV")"
   publisher_content="$(cat "$PUBLISHER_ENV")"
+  docker_publisher_content="$(cat "$DOCKER_PUBLISHER_ENV")"
+  if [[ -n "$(env_value "$collector_content" MOTO_DOCKER_METADATA_DIR)" ]]; then docker_active=1; fi
   validate_api_env_content "$api_content" 1 || failures=$((failures + 1))
   validate_collector_env_content "$collector_content" 1 || failures=$((failures + 1))
   validate_publisher_env_content "$publisher_content" 1 || failures=$((failures + 1))
+  validate_docker_publisher_env_content "$docker_publisher_content" "$docker_active" || failures=$((failures + 1))
   validate_integration_dropin "$collector_content" || failures=$((failures + 1))
   validate_installed_units || failures=$((failures + 1))
 
-  local api_bin collector_bin publisher_bin port
+  local api_bin collector_bin publisher_bin docker_publisher_bin port
   api_bin="$DEPLOY_ROOT/current/bin/moto-dev-center-api"
   collector_bin="$DEPLOY_ROOT/current/bin/moto-collector"
   publisher_bin="$DEPLOY_ROOT/current/bin/moto-workspace-publisher"
-  [[ -x "$api_bin" && -x "$collector_bin" && -x "$publisher_bin" ]] || { echo "current release binaries missing" >&2; failures=$((failures + 1)); }
+  docker_publisher_bin="$DEPLOY_ROOT/current/bin/moto-docker-publisher"
+  [[ -x "$api_bin" && -x "$collector_bin" && -x "$publisher_bin" && -x "$docker_publisher_bin" ]] || { echo "current release binaries missing" >&2; failures=$((failures + 1)); }
   port="$(env_value "$api_content" MOTO_DEV_CENTER_PORT)"
 
   local user
@@ -1336,6 +1590,19 @@ verify_production() {
   fi
   if [[ "$API_USER" == "$COLLECTOR_USER" || "$PUBLISHER_USER" == "$API_USER" || "$PUBLISHER_USER" == "$COLLECTOR_USER" ]]; then
     echo "API, collector, and publisher must use distinct running identities" >&2; failures=$((failures + 1))
+  fi
+  if ! id -u "$DOCKER_PUBLISHER_USER" >/dev/null 2>&1; then
+    echo "missing Docker publisher user: $DOCKER_PUBLISHER_USER" >&2; failures=$((failures + 1))
+  elif [[ "$(id -u "$DOCKER_PUBLISHER_USER")" -eq 0 ]]; then
+    echo "Docker publisher must not be root: $DOCKER_PUBLISHER_USER" >&2; failures=$((failures + 1))
+  fi
+  if [[ "$DOCKER_PUBLISHER_USER" == "$API_USER" || "$DOCKER_PUBLISHER_USER" == "$COLLECTOR_USER" || "$DOCKER_PUBLISHER_USER" == "$PUBLISHER_USER" || "$DOCKER_PUBLISHER_USER" == "$HUMAN_USER" ]]; then
+    echo "Docker publisher identity must be distinct from API, collector, workspace publisher, and human user" >&2; failures=$((failures + 1))
+  fi
+  if [[ "$PUBLISHER_USER" != "$HUMAN_USER" ]]; then
+    if id -nG "$PUBLISHER_USER" 2>/dev/null | tr ' ' '\n' | grep -Fxq docker; then
+      echo "workspace publisher has forbidden docker group membership: $PUBLISHER_USER" >&2; failures=$((failures + 1))
+    fi
   fi
   local socket_members agent_members
   socket_members="$(getent group "$SOCKET_GROUP" 2>/dev/null | cut -d: -f4 || true)"
@@ -1405,11 +1672,55 @@ verify_production() {
   if id -nG "$COLLECTOR_USER" 2>/dev/null | tr ' ' '\n' | grep -Fxq "$AGENT_GROUP"; then
     echo "collector must not retain raw agent bridge group $AGENT_GROUP in workspace bridge mode" >&2; failures=$((failures + 1))
   fi
+  if [[ "$docker_active" -eq 1 ]]; then
+    if ! id -nG "$COLLECTOR_USER" 2>/dev/null | tr ' ' '\n' | grep -Fxq "$DOCKER_BRIDGE_GROUP"; then
+      echo "collector must be in Docker metadata bridge group $DOCKER_BRIDGE_GROUP when enabled" >&2; failures=$((failures + 1))
+    fi
+    if id -nG "$COLLECTOR_USER" 2>/dev/null | tr ' ' '\n' | grep -Fxq docker; then
+      echo "collector must never be in the docker group" >&2; failures=$((failures + 1))
+    fi
+    if [[ ! -d "$DOCKER_BRIDGE_DIR" ]]; then
+      echo "Docker metadata bridge directory missing: $DOCKER_BRIDGE_DIR" >&2; failures=$((failures + 1))
+    else
+      [[ "$(stat -c '%a' "$DOCKER_BRIDGE_DIR")" == "750" ]] || { echo "Docker bridge directory must be 0750" >&2; failures=$((failures + 1)); }
+      [[ "$(stat -c '%U' "$DOCKER_BRIDGE_DIR")" == "$DOCKER_PUBLISHER_USER" ]] || { echo "Docker bridge owner must be $DOCKER_PUBLISHER_USER" >&2; failures=$((failures + 1)); }
+      [[ "$(stat -c '%G' "$DOCKER_BRIDGE_DIR")" == "$DOCKER_BRIDGE_GROUP" ]] || { echo "Docker bridge group must be $DOCKER_BRIDGE_GROUP" >&2; failures=$((failures + 1)); }
+      if [[ -e "$DOCKER_BRIDGE_DIR/snapshot.json" || -L "$DOCKER_BRIDGE_DIR/snapshot.json" ]]; then
+        [[ -f "$DOCKER_BRIDGE_DIR/snapshot.json" && ! -L "$DOCKER_BRIDGE_DIR/snapshot.json" ]] || { echo "Docker bridge snapshot must be regular non-symlink" >&2; failures=$((failures + 1)); }
+        [[ "$(stat -c '%a' "$DOCKER_BRIDGE_DIR/snapshot.json")" == "640" ]] || { echo "Docker bridge snapshot must be 0640" >&2; failures=$((failures + 1)); }
+      fi
+    fi
+    if id -nG "$API_USER" 2>/dev/null | tr ' ' '\n' | grep -Fxq "$DOCKER_BRIDGE_GROUP"; then
+      echo "API user must not be in Docker bridge group" >&2; failures=$((failures + 1))
+    fi
+    bash "$SCRIPT_DIR/verify-docker-publisher-isolation.sh" \
+      --publisher-user "$DOCKER_PUBLISHER_USER" \
+      --bridge-group "$DOCKER_BRIDGE_GROUP" \
+      --collector-user "$COLLECTOR_USER" \
+      --api-user "$API_USER" \
+      --workspace-publisher-user "$PUBLISHER_USER" \
+      --human-home "$(human_home)" || failures=$((failures + 1))
+  else
+    if id -nG "$COLLECTOR_USER" 2>/dev/null | tr ' ' '\n' | grep -Fxq "$DOCKER_BRIDGE_GROUP"; then
+      echo "collector must not be in Docker bridge group while Docker monitoring is disabled" >&2; failures=$((failures + 1))
+    fi
+  fi
   if command -v systemctl >/dev/null 2>&1; then
     for unit in moto-dev-center-collector.service moto-dev-center-api.service moto-dev-center-workspace-publisher.service; do
       systemctl is-enabled --quiet "$unit" || { echo "unit is not enabled: $unit" >&2; failures=$((failures + 1)); }
       systemctl is-active --quiet "$unit" || { echo "unit is not active: $unit" >&2; failures=$((failures + 1)); }
     done
+    if [[ "$docker_active" -eq 1 ]]; then
+      systemctl is-enabled --quiet moto-dev-center-docker-publisher.service || { echo "Docker publisher unit is not enabled" >&2; failures=$((failures + 1)); }
+      systemctl is-active --quiet moto-dev-center-docker-publisher.service || { echo "Docker publisher unit is not active" >&2; failures=$((failures + 1)); }
+    else
+      if systemctl is-enabled --quiet moto-dev-center-docker-publisher.service 2>/dev/null; then
+        echo "Docker publisher unit must not be enabled while Docker monitoring is disabled" >&2; failures=$((failures + 1))
+      fi
+      if systemctl is-active --quiet moto-dev-center-docker-publisher.service 2>/dev/null; then
+        echo "Docker publisher unit must not be active while Docker monitoring is disabled" >&2; failures=$((failures + 1))
+      fi
+    fi
   fi
 
   if command -v ss >/dev/null 2>&1; then
@@ -1488,21 +1799,24 @@ do_validate() {
     validate_artifact_release "$source_release"
     return 0
   fi
-  local release_dir api_content collector_content
+  local release_dir api_content collector_content publisher_content docker_publisher_content docker_active=0
   validate_deploy_paths
   validate_service_config
   release_dir="$(resolve_requested_release)"
   validate_env_path_existing "$API_ENV" "API environment file"
   validate_env_path_existing "$COLLECTOR_ENV" "collector environment file"
   validate_env_path_existing "$PUBLISHER_ENV" "publisher environment file"
+  validate_env_path_existing "$DOCKER_PUBLISHER_ENV" "Docker publisher environment file"
   if [[ -f "$API_ENV" ]]; then api_content="$(cat "$API_ENV")"; else api_content="$(api_env_content)"; fi
   if [[ -f "$COLLECTOR_ENV" ]]; then collector_content="$(cat "$COLLECTOR_ENV")"; else collector_content="$(collector_env_content)"; fi
-  local publisher_content
   if [[ -f "$PUBLISHER_ENV" ]]; then publisher_content="$(migrate_publisher_env_content "$(cat "$PUBLISHER_ENV")")"; else publisher_content="$(publisher_env_content)"; fi
+  if [[ -f "$DOCKER_PUBLISHER_ENV" ]]; then docker_publisher_content="$(migrate_docker_publisher_env_content "$(cat "$DOCKER_PUBLISHER_ENV")")"; else docker_publisher_content="$(docker_publisher_env_content)"; fi
+  if env_content_has_docker_bridge "$collector_content"; then docker_active=1; fi
   validate_release_dir "$release_dir"
   validate_api_env_content "$api_content" 0
   validate_collector_env_content "$collector_content" 0
   validate_publisher_env_content "$publisher_content" 0
+  validate_docker_publisher_env_content "$docker_publisher_content" "$docker_active"
   validate_integration_dropin "$collector_content"
   info "configuration validation passed"
 }
@@ -1511,7 +1825,7 @@ do_install() {
   require_root
   validate_deploy_paths
   validate_service_config
-  local release_dir api_content collector_content source_release=""
+  local release_dir api_content collector_content publisher_content docker_publisher_content docker_active=0 source_release=""
   if [[ "$SOURCE_ROOT_SET" -eq 1 ]]; then
     source_release="$(resolve_source_release "$SOURCE_ROOT")"
     validate_release_structure "$source_release"
@@ -1526,13 +1840,16 @@ do_install() {
   validate_env_path_existing "$API_ENV" "API environment file"
   validate_env_path_existing "$COLLECTOR_ENV" "collector environment file"
   validate_env_path_existing "$PUBLISHER_ENV" "publisher environment file"
+  validate_env_path_existing "$DOCKER_PUBLISHER_ENV" "Docker publisher environment file"
   if [[ -f "$API_ENV" ]]; then api_content="$(cat "$API_ENV")"; else api_content="$(api_env_content)"; fi
   if [[ -f "$COLLECTOR_ENV" ]]; then collector_content="$(cat "$COLLECTOR_ENV")"; else collector_content="$(collector_env_content)"; fi
-  local publisher_content
   if [[ -f "$PUBLISHER_ENV" ]]; then publisher_content="$(migrate_publisher_env_content "$(cat "$PUBLISHER_ENV")")"; else publisher_content="$(publisher_env_content)"; fi
+  if [[ -f "$DOCKER_PUBLISHER_ENV" ]]; then docker_publisher_content="$(migrate_docker_publisher_env_content "$(cat "$DOCKER_PUBLISHER_ENV")")"; else docker_publisher_content="$(docker_publisher_env_content)"; fi
+  if env_content_has_docker_bridge "$collector_content"; then docker_active=1; fi
   validate_api_env_content "$api_content" 0
   validate_collector_env_content "$collector_content" 0
   validate_publisher_env_content "$publisher_content" 0
+  validate_docker_publisher_env_content "$docker_publisher_content" 0
   validate_integration_dropin "$collector_content"
   validate_existing_unit_paths
   validate_unit_templates
@@ -1561,9 +1878,11 @@ do_install() {
   ensure_group "$SOCKET_GROUP"
   ensure_group "$AGENT_GROUP"
   ensure_group "$WORKSPACE_METADATA_GROUP"
+  ensure_group "$DOCKER_BRIDGE_GROUP"
   ensure_group "$API_USER"
   ensure_user "$COLLECTOR_USER" "$SOCKET_GROUP"
   ensure_user "$API_USER" "$API_USER"
+  ensure_user "$DOCKER_PUBLISHER_USER" "$DOCKER_BRIDGE_GROUP"
   run_or_print usermod -g "$SOCKET_GROUP" "$COLLECTOR_USER"
   run_or_print usermod -aG "$SOCKET_GROUP" "$API_USER"
   run_or_print usermod -aG "$WORKSPACE_METADATA_GROUP" "$COLLECTOR_USER"
@@ -1575,6 +1894,7 @@ do_install() {
   install_env_file_if_missing "$API_ENV" "$api_content"
   install_env_file_if_missing "$COLLECTOR_ENV" "$collector_content"
   install_env_file_if_missing "$PUBLISHER_ENV" "$publisher_content"
+  install_env_file_if_missing "$DOCKER_PUBLISHER_ENV" "$docker_publisher_content"
   activate_release "$release_dir"
   install_units
   if [[ "$NO_START" -ne 1 && "$DRY_RUN" -ne 1 ]]; then
@@ -1601,12 +1921,13 @@ do_upgrade() {
   require_root
   validate_deploy_paths
   validate_service_config
-  local release_dir source_release="" api_content collector_content publisher_content
+  local release_dir source_release="" api_content collector_content publisher_content docker_publisher_content docker_active=0
   [[ -f "$API_ENV" ]] || fail "not installed: missing $API_ENV"
   [[ -f "$COLLECTOR_ENV" ]] || fail "not installed: missing $COLLECTOR_ENV"
   validate_env_path_existing "$API_ENV" "API environment file"
   validate_env_path_existing "$COLLECTOR_ENV" "collector environment file"
   validate_env_path_existing "$PUBLISHER_ENV" "publisher environment file"
+  validate_env_path_existing "$DOCKER_PUBLISHER_ENV" "Docker publisher environment file"
   if [[ "$SOURCE_ROOT_SET" -eq 1 ]]; then
     source_release="$(resolve_source_release "$SOURCE_ROOT")"
     validate_release_structure "$source_release"
@@ -1621,9 +1942,12 @@ do_upgrade() {
   api_content="$(cat "$API_ENV")"
   collector_content="$(migrate_collector_env_content "$(cat "$COLLECTOR_ENV")")"
   if [[ -f "$PUBLISHER_ENV" ]]; then publisher_content="$(migrate_publisher_env_content "$(cat "$PUBLISHER_ENV")")"; else publisher_content="$(publisher_env_content)"; fi
+  if [[ -f "$DOCKER_PUBLISHER_ENV" ]]; then docker_publisher_content="$(migrate_docker_publisher_env_content "$(cat "$DOCKER_PUBLISHER_ENV")")"; else docker_publisher_content="$(docker_publisher_env_content)"; fi
+  if env_content_has_docker_bridge "$collector_content"; then docker_active=1; fi
   validate_api_env_content "$api_content" 0
   validate_collector_env_content "$collector_content" 0
   validate_publisher_env_content "$publisher_content" 0
+  validate_docker_publisher_env_content "$docker_publisher_content" 0
   validate_integration_dropin "$collector_content"
   validate_existing_unit_paths
   validate_unit_templates
@@ -1652,6 +1976,8 @@ do_upgrade() {
   fi
   validate_release_dir "$release_dir"
   ensure_group "$WORKSPACE_METADATA_GROUP"
+  ensure_group "$DOCKER_BRIDGE_GROUP"
+  ensure_user "$DOCKER_PUBLISHER_USER" "$DOCKER_BRIDGE_GROUP"
   run_or_print usermod -aG "$WORKSPACE_METADATA_GROUP" "$COLLECTOR_USER"
   if id -nG "$COLLECTOR_USER" 2>/dev/null | tr ' ' '\n' | grep -Fxq "$AGENT_GROUP"; then
     run_or_print usermod -rG "$AGENT_GROUP" "$COLLECTOR_USER" || true
@@ -1663,6 +1989,7 @@ do_upgrade() {
   # Bridge/isolation keys are added additively while preserving existing operator keys.
   write_root_env_file "$COLLECTOR_ENV" "$collector_content" "collector environment file"
   write_root_env_file "$PUBLISHER_ENV" "$publisher_content" "publisher environment file"
+  write_root_env_file "$DOCKER_PUBLISHER_ENV" "$docker_publisher_content" "Docker publisher environment file"
   # Validate all rendered units against the staged release before touching current.
   validate_units_for_release "$release_dir"
   activate_release "$release_dir"
@@ -1673,6 +2000,10 @@ do_upgrade() {
     systemctl daemon-reload
     if [[ "$TX_PREV_COLLECTOR_ENABLED" -eq 1 && "$TX_PREV_API_ENABLED" -eq 1 ]]; then
       systemctl enable moto-dev-center-workspace-publisher.service
+    fi
+    if [[ "$docker_active" -eq 1 ]]; then
+      systemctl enable moto-dev-center-docker-publisher.service
+      systemctl restart moto-dev-center-docker-publisher.service
     fi
     systemctl restart moto-dev-center-collector.service moto-dev-center-api.service moto-dev-center-workspace-publisher.service
   fi
@@ -1699,44 +2030,66 @@ do_rollback() {
     done < <(find "$DEPLOY_ROOT/releases" -mindepth 1 -maxdepth 1 -type d ! -name '.*' -printf '%T@ %f\n' 2>/dev/null | sort -rn | awk '{print $2}')
   fi
   [[ -n "$target" && -d "$target" ]] || fail "no retained rollback release found"
-  local target_has_publisher=0
+  local target_has_publisher=0 target_has_docker_publisher=0
   if [[ -x "$target/bin/moto-workspace-publisher" ]]; then target_has_publisher=1; fi
-  if [[ "$target_has_publisher" -eq 1 ]]; then
+  if [[ -x "$target/bin/moto-docker-publisher" ]]; then target_has_docker_publisher=1; fi
+  if [[ "$target_has_publisher" -eq 1 && "$target_has_docker_publisher" -eq 1 ]]; then
     validate_release_dir "$target"
   else
     validate_release_dir "$target" 1
   fi
-  local api_content collector_content publisher_content collector_validation_content
+  local api_content collector_content publisher_content docker_publisher_content
+  local collector_validation_content current_docker_active=0 collector_disable_content
   [[ -f "$API_ENV" ]] && api_content="$(cat "$API_ENV")" || api_content="$(api_env_content)"
   [[ -f "$COLLECTOR_ENV" ]] && collector_content="$(cat "$COLLECTOR_ENV")" || collector_content="$(collector_env_content)"
+  if env_content_has_docker_bridge "$collector_content"; then current_docker_active=1; fi
   collector_validation_content="$collector_content"
   if [[ "$target_has_publisher" -eq 1 ]]; then
     collector_validation_content="$(migrate_collector_env_content "$collector_content")"
   elif [[ -z "$(env_value "$collector_content" MOTO_WORKSPACE_METADATA_DIR)" ]]; then
     collector_validation_content="$(migrate_collector_env_content "$collector_content")"
   fi
+  collector_disable_content="$(collector_env_without_docker_bridge "$collector_validation_content")"
+  if [[ "$target_has_docker_publisher" -eq 0 ]]; then
+    collector_validation_content="$collector_disable_content"
+  fi
   if [[ -f "$PUBLISHER_ENV" ]]; then publisher_content="$(cat "$PUBLISHER_ENV")"; else publisher_content="$(publisher_env_content)"; fi
+  if [[ -f "$DOCKER_PUBLISHER_ENV" ]]; then docker_publisher_content="$(migrate_docker_publisher_env_content "$(cat "$DOCKER_PUBLISHER_ENV")")"; else docker_publisher_content="$(docker_publisher_env_content)"; fi
   validate_api_env_content "$api_content" 0
   validate_collector_env_content "$collector_validation_content" 0
   if [[ "$target_has_publisher" -eq 1 ]]; then
     validate_publisher_env_content "$publisher_content" 0
   fi
-  if [[ "$target_has_publisher" -eq 0 ]]; then
+  if [[ "$target_has_docker_publisher" -eq 1 && "$current_docker_active" -eq 1 ]]; then
+    validate_docker_publisher_env_content "$docker_publisher_content" 0
+  fi
+  if [[ "$target_has_publisher" -eq 0 ]] || [[ "$target_has_docker_publisher" -eq 0 && "$current_docker_active" -eq 1 ]]; then
     if [[ "$DRY_RUN" -eq 1 ]]; then
-      info "[dry-run] stop and disable moto-dev-center-workspace-publisher.service for legacy system-only release"
+      [[ "$target_has_publisher" -eq 0 ]] && info "[dry-run] stop and disable moto-dev-center-workspace-publisher.service for legacy system-only release"
+      [[ "$target_has_docker_publisher" -eq 0 && "$current_docker_active" -eq 1 ]] && info "[dry-run] stop and disable moto-dev-center-docker-publisher.service and remove collector Docker bridge additions for legacy Docker-disabled release"
     elif [[ "$NO_START" -eq 1 ]]; then
-      info "no-start: skipping publisher stop/disable for legacy system-only rollback"
+      [[ "$target_has_publisher" -eq 0 ]] && info "no-start: skipping workspace publisher stop/disable for legacy rollback"
+      [[ "$target_has_docker_publisher" -eq 0 && "$current_docker_active" -eq 1 ]] && info "no-start: skipping Docker publisher stop/disable for legacy rollback"
     else
       if command -v systemctl >/dev/null 2>&1; then
-        systemctl disable --now moto-dev-center-workspace-publisher.service 2>/dev/null || true
+        [[ "$target_has_publisher" -eq 0 ]] && systemctl disable --now moto-dev-center-workspace-publisher.service 2>/dev/null || true
+        [[ "$target_has_docker_publisher" -eq 0 && "$current_docker_active" -eq 1 ]] && systemctl disable --now moto-dev-center-docker-publisher.service 2>/dev/null || true
       fi
     fi
   fi
   activate_release "$target"
+  if [[ "$DRY_RUN" -ne 1 && "$target_has_docker_publisher" -eq 0 && "$current_docker_active" -eq 1 ]]; then
+    write_root_env_file "$COLLECTOR_ENV" "$collector_disable_content" "collector environment file"
+    reinstall_collector_unit_only
+  fi
   if [[ "$NO_START" -ne 1 ]]; then
     if [[ "$DRY_RUN" -eq 1 ]]; then
       if [[ "$target_has_publisher" -eq 1 ]]; then
-        info "[dry-run] systemctl daemon-reload; systemctl restart moto-dev-center-collector.service moto-dev-center-api.service moto-dev-center-workspace-publisher.service"
+        if [[ "$target_has_docker_publisher" -eq 1 && "$current_docker_active" -eq 1 ]]; then
+          info "[dry-run] systemctl daemon-reload; systemctl restart moto-dev-center-collector.service moto-dev-center-api.service moto-dev-center-workspace-publisher.service moto-dev-center-docker-publisher.service"
+        else
+          info "[dry-run] systemctl daemon-reload; systemctl restart moto-dev-center-collector.service moto-dev-center-api.service moto-dev-center-workspace-publisher.service"
+        fi
       else
         info "[dry-run] systemctl daemon-reload; systemctl restart moto-dev-center-collector.service moto-dev-center-api.service"
       fi
@@ -1746,14 +2099,20 @@ do_rollback() {
       if [[ "$target_has_publisher" -eq 1 ]]; then
         systemctl restart moto-dev-center-workspace-publisher.service
       fi
+      if [[ "$target_has_docker_publisher" -eq 1 && "$current_docker_active" -eq 1 ]]; then
+        systemctl restart moto-dev-center-docker-publisher.service
+      fi
     fi
   fi
   if [[ "$target_has_publisher" -eq 0 ]]; then
     info "rollback complete to $(basename -- "$target") (legacy system-only release; workspace publisher disabled, workspace metadata unavailable)"
+  elif [[ "$target_has_docker_publisher" -eq 0 ]]; then
+    info "rollback complete to $(basename -- "$target") (Docker publisher disabled; Docker monitoring disabled)"
   else
     info "rollback complete to $(basename -- "$target")"
   fi
 }
+
 replace_env_key() {
   local content="$1" key="$2" value="$3"
   if grep -q "^${key}=" <<<"$content"; then
@@ -1763,9 +2122,142 @@ replace_env_key() {
   fi
 }
 
+reinstall_collector_unit_only() {
+  local tmp_dir collector_tmp
+  tmp_dir="$(mktemp -d)"
+  collector_tmp="$tmp_dir/moto-dev-center-collector.service"
+  render_unit "$SCRIPT_DIR/../systemd/moto-dev-center-collector.service" "$collector_tmp"
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    info "[dry-run] re-render $UNIT_COLLECTOR"
+  else
+    install -m 0644 -o 0 -g 0 "$collector_tmp" "$UNIT_COLLECTOR"
+  fi
+  rm -rf -- "$tmp_dir"
+}
+
+collector_env_with_docker_bridge() {
+  local content="$1" publisher_uid="$2"
+  content="$(replace_env_key "$content" MOTO_DOCKER_ENABLED false)"
+  content="$(replace_env_key "$content" MOTO_DOCKER_METADATA_DIR "$DOCKER_BRIDGE_DIR")"
+  content="$(replace_env_key "$content" MOTO_DOCKER_METADATA_GROUP "$DOCKER_BRIDGE_GROUP")"
+  content="$(replace_env_key "$content" MOTO_DOCKER_METADATA_OWNER_UID "$publisher_uid")"
+  content="$(replace_env_key "$content" MOTO_DOCKER_METADATA_STALE_AFTER_SECS "30")"
+  content="$(replace_env_key "$content" MOTO_DOCKER_METADATA_MAX_FILE_BYTES "262144")"
+  printf '%s\n' "$content"
+}
+
+collector_env_without_docker_bridge() {
+  local content="$1"
+  content="$(replace_env_key "$content" MOTO_DOCKER_ENABLED false)"
+  content="$(replace_env_key "$content" MOTO_DOCKER_METADATA_DIR "")"
+  content="$(replace_env_key "$content" MOTO_DOCKER_METADATA_GROUP "")"
+  content="$(replace_env_key "$content" MOTO_DOCKER_METADATA_OWNER_UID "")"
+  printf '%s\n' "$content"
+}
+
+configure_docker_monitoring() {
+  local release_dir api_content collector_content publisher_content docker_publisher_content
+  local publisher_uid collector_new
+  release_dir="$(resolve_requested_release)"
+  [[ -x "$release_dir/bin/moto-docker-publisher" ]] || fail "current release lacks moto-docker-publisher binary"
+  [[ -f "$COLLECTOR_ENV" && ! -L "$COLLECTOR_ENV" ]] || fail "collector env is not installed: $COLLECTOR_ENV"
+  [[ -f "$API_ENV" && ! -L "$API_ENV" ]] || fail "API env is not installed: $API_ENV"
+  validate_env_path_existing "$COLLECTOR_ENV" "collector environment file"
+  validate_env_path_existing "$DOCKER_PUBLISHER_ENV" "Docker publisher environment file"
+  api_content="$(cat "$API_ENV")"
+  collector_content="$(cat "$COLLECTOR_ENV")"
+  if [[ -f "$PUBLISHER_ENV" ]]; then publisher_content="$(cat "$PUBLISHER_ENV")"; else publisher_content="$(publisher_env_content)"; fi
+  if [[ -f "$DOCKER_PUBLISHER_ENV" ]]; then docker_publisher_content="$(migrate_docker_publisher_env_content "$(cat "$DOCKER_PUBLISHER_ENV")")"; else docker_publisher_content="$(docker_publisher_env_content)"; fi
+  publisher_uid="$(id -u "$DOCKER_PUBLISHER_USER" 2>/dev/null || true)"
+  [[ "$publisher_uid" =~ ^[0-9]+$ && "$publisher_uid" != "0" ]] || publisher_uid="1000"
+  collector_new="$(collector_env_with_docker_bridge "$collector_content" "$publisher_uid")"
+  validate_api_env_content "$api_content" 0
+  validate_collector_env_content "$collector_new" 0
+  validate_publisher_env_content "$publisher_content" 0
+  validate_docker_publisher_env_content "$docker_publisher_content" 0
+
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    info "[dry-run] validate Docker publisher account $DOCKER_PUBLISHER_USER, bridge group $DOCKER_BRIDGE_GROUP, and bridge directory $DOCKER_BRIDGE_DIR (0750)"
+    info "[dry-run] write root-owned $DOCKER_PUBLISHER_ENV (fixed socket /var/run/docker.sock, root-equivalent risk accepted)"
+    info "[dry-run] update $COLLECTOR_ENV with read-only Docker bridge configuration (MOTO_DOCKER_ENABLED=false)"
+    info "[dry-run] re-render collector unit with Docker bridge read-only group/path"
+    info "[dry-run] systemctl daemon-reload; systemctl enable --now moto-dev-center-docker-publisher.service; systemctl restart moto-dev-center-collector.service"
+    return 0
+  fi
+
+  ensure_group "$DOCKER_BRIDGE_GROUP"
+  ensure_user "$DOCKER_PUBLISHER_USER" "$DOCKER_BRIDGE_GROUP"
+  publisher_uid="$(id -u "$DOCKER_PUBLISHER_USER" 2>/dev/null || echo 1000)"
+  [[ "$publisher_uid" =~ ^[0-9]+$ && "$publisher_uid" != "0" ]] || fail "failed to resolve non-root Docker publisher UID"
+  collector_new="$(collector_env_with_docker_bridge "$collector_content" "$publisher_uid")"
+  validate_collector_env_content "$collector_new" 0
+
+  run_or_print usermod -aG "$DOCKER_BRIDGE_GROUP" "$COLLECTOR_USER"
+  if [[ ! -e "$DOCKER_BRIDGE_DIR" && ! -L "$DOCKER_BRIDGE_DIR" ]]; then
+    TX_CREATED_DOCKER_BRIDGE_DIR=1
+  fi
+  run_or_print install -d -m 0750 -o "$DOCKER_PUBLISHER_USER" -g "$DOCKER_BRIDGE_GROUP" "$DOCKER_BRIDGE_DIR"
+  write_root_env_file "$DOCKER_PUBLISHER_ENV" "$docker_publisher_content" "Docker publisher environment file"
+  write_root_env_file "$COLLECTOR_ENV" "$collector_new" "collector environment file"
+  install_units 0
+  if [[ "$NO_START" -ne 1 ]]; then
+    command -v systemctl >/dev/null 2>&1 || fail "systemctl is required to apply Docker monitoring activation"
+    systemctl daemon-reload
+    systemctl enable --now moto-dev-center-docker-publisher.service
+    systemctl restart moto-dev-center-collector.service
+  fi
+  info "Docker monitoring activated: isolated publisher/bridge enabled (Docker socket access remains root-equivalent)"
+}
+
+disable_docker_monitoring() {
+  local collector_content collector_new
+  [[ -f "$COLLECTOR_ENV" && ! -L "$COLLECTOR_ENV" ]] || fail "collector env is not installed: $COLLECTOR_ENV"
+  validate_env_path_existing "$COLLECTOR_ENV" "collector environment file"
+  collector_content="$(cat "$COLLECTOR_ENV")"
+  collector_new="$(collector_env_without_docker_bridge "$collector_content")"
+  validate_collector_env_content "$collector_new" 0
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    info "[dry-run] stop and disable moto-dev-center-docker-publisher.service"
+    info "[dry-run] update $COLLECTOR_ENV to remove read-only Docker bridge configuration (MOTO_DOCKER_ENABLED=false)"
+    info "[dry-run] re-render collector unit without Docker bridge group/path and restart collector"
+    return 0
+  fi
+  write_root_env_file "$COLLECTOR_ENV" "$collector_new" "collector environment file"
+  run_or_print usermod -rG "$DOCKER_BRIDGE_GROUP" "$COLLECTOR_USER" || true
+  reinstall_collector_unit_only
+  if [[ "$NO_START" -ne 1 ]]; then
+    command -v systemctl >/dev/null 2>&1 || fail "systemctl is required to apply Docker monitoring disablement"
+    systemctl disable --now moto-dev-center-docker-publisher.service 2>/dev/null || true
+    systemctl daemon-reload
+    systemctl restart moto-dev-center-collector.service
+  fi
+  info "Docker monitoring disabled; publisher stopped/disabled and collector bridge removed"
+}
+
 do_configure() {
   [[ "$SOURCE_ROOT_SET" -eq 0 ]] || fail "--source-root is only supported by install"
-  [[ "$ENABLE_DOCKER" -eq 0 ]] || fail "Docker opt-in is not supported by configure; it requires a separate approved isolated integration change"
+  [[ "$ENABLE_DOCKER" -eq 0 ]] || fail "Docker opt-in is not supported via --enable-docker; use --enable-docker-monitoring --accept-docker-socket-risk"
+  if [[ "$ENABLE_DOCKER_MONITORING" -eq 1 && "$DISABLE_DOCKER_MONITORING" -eq 1 ]]; then
+    fail "cannot combine --enable-docker-monitoring and --disable-docker-monitoring"
+  fi
+  if [[ "$DISABLE_DOCKER_MONITORING" -eq 1 ]]; then
+    [[ "$CONFIG_PROJECT_ROOTS_SET" -eq 0 && "$CONFIG_AGENT_SET" -eq 0 && "$CLEAR_PROJECTS" -eq 0 && "$CLEAR_AGENT" -eq 0 ]] || fail "cannot combine Docker disablement with project/agent bridge options"
+    require_root
+    validate_deploy_paths
+    validate_service_config
+    disable_docker_monitoring
+    return 0
+  fi
+  if [[ "$ENABLE_DOCKER_MONITORING" -eq 1 || "$ACCEPT_DOCKER_SOCKET_RISK" -eq 1 ]]; then
+    [[ "$ENABLE_DOCKER_MONITORING" -eq 1 ]] || fail "--accept-docker-socket-risk requires --enable-docker-monitoring"
+    [[ "$ACCEPT_DOCKER_SOCKET_RISK" -eq 1 ]] || fail "--enable-docker-monitoring requires explicit --accept-docker-socket-risk"
+    [[ "$CONFIG_PROJECT_ROOTS_SET" -eq 0 && "$CONFIG_AGENT_SET" -eq 0 && "$CLEAR_PROJECTS" -eq 0 && "$CLEAR_AGENT" -eq 0 ]] || fail "cannot combine Docker activation with project/agent bridge options"
+    require_root
+    validate_deploy_paths
+    validate_service_config
+    configure_docker_monitoring
+    return 0
+  fi
   require_root
   validate_deploy_paths
   validate_service_config
@@ -1867,10 +2359,11 @@ do_uninstall() {
     info "[dry-run] stop/disable and remove deployment units only; preserve releases/env/accounts unless explicitly requested"
   else
     if command -v systemctl >/dev/null 2>&1; then
-      systemctl disable --now moto-dev-center-workspace-publisher.service moto-dev-center-api.service moto-dev-center-collector.service 2>/dev/null || true
+      systemctl disable --now moto-dev-center-docker-publisher.service moto-dev-center-workspace-publisher.service moto-dev-center-api.service moto-dev-center-collector.service 2>/dev/null || true
     fi
-    rm -f -- "$UNIT_API" "$UNIT_COLLECTOR" "$UNIT_PUBLISHER"
+    rm -f -- "$UNIT_API" "$UNIT_COLLECTOR" "$UNIT_PUBLISHER" "$UNIT_DOCKER_PUBLISHER"
     rmdir "$WORKSPACE_METADATA_DIR" >/dev/null 2>&1 || true
+    rmdir "$DOCKER_BRIDGE_DIR" >/dev/null 2>&1 || true
     if command -v systemctl >/dev/null 2>&1; then systemctl daemon-reload || true; fi
   fi
   if [[ "$PURGE_RELEASE_ROOT" -eq 1 ]]; then
@@ -1883,10 +2376,12 @@ do_uninstall() {
   if [[ "$REMOVE_ACCOUNTS" -eq 1 ]]; then
     run_or_print userdel "$API_USER"
     run_or_print userdel "$COLLECTOR_USER"
+    run_or_print userdel "$DOCKER_PUBLISHER_USER"
     run_or_print groupdel "$API_USER"
     run_or_print groupdel "$SOCKET_GROUP"
     run_or_print groupdel "$AGENT_GROUP"
     run_or_print groupdel "$WORKSPACE_METADATA_GROUP"
+    run_or_print groupdel "$DOCKER_BRIDGE_GROUP"
   fi
   info "uninstall complete; repositories, DevContainers, /srv/pi, ACLs, and Tailscale config were not modified"
 }

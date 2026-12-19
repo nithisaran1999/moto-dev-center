@@ -1172,4 +1172,61 @@ describe("workspace publisher status aggregation", () => {
     expect(card?.value).toBe("0");
     expect(view.attention.complete).toBeTrue();
   });
+
+describe("Docker bridge metadata in dashboard", () => {
+  test("prefers explicit running and stopped counts over derived legacy counts", () => {
+    const input = baseInput({
+      containers: source(
+        status(
+          containersSnapshot([containerRecord("one")], {
+            running_count: 4,
+            stopped_count: 2,
+          }),
+        ),
+      ),
+    });
+    const view = buildDashboardView(input);
+    expect(view.summary.containers.running).toBe(4);
+    expect(view.summary.containers.stopped).toBe(2);
+    const card = view.summary.cards.find((candidate) => candidate.key === "containers");
+    expect(card?.value).toBe("4");
+    expect(card?.detail).toContain("2 stopped");
+  });
+
+  test("reports stale and partial Docker bridge metadata truthfully", () => {
+    const input = baseInput({
+      containers: source({
+        ...status(containersSnapshot([containerRecord("one")])),
+        docker_metadata: {
+          source: "bridge",
+          freshness: "stale",
+          published_at_unix_ms: 900,
+          snapshot_age_seconds: 42,
+          sequence: 2,
+          publisher_version: "0.1.0",
+          partial: true,
+          truncated: false,
+          error: null,
+        },
+      }),
+    });
+    const view = buildDashboardView(input);
+    expect(view.summary.containers.availability).toBe("stale");
+    expect(view.attention.items.some((item) => item.title === "Docker metadata stale")).toBeTrue();
+    expect(view.attention.items.some((item) => item.title === "Docker metadata partial")).toBeTrue();
+    expect(view.summary.containers.detail).toContain("Docker metadata stale");
+  });
+
+  test("does not fabricate counts when explicit and inventory data are absent", () => {
+    const input = baseInput({
+      containers: source(
+        status(containersSnapshot([], { dockerStatus: "disabled", dockerReason: "off" })),
+      ),
+    });
+    const view = buildDashboardView(input);
+    expect(view.summary.containers.running).toBeNull();
+    expect(view.summary.containers.stopped).toBeNull();
+    expect(view.summary.containers.availability).toBe("disabled");
+  });
+});
 });

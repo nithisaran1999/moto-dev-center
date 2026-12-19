@@ -1,0 +1,54 @@
+[Unit]
+Description=Moto Dev Center Docker metadata publisher (root-equivalent Docker socket access)
+Documentation=file://@DEPLOY_ROOT@/current/README.md
+After=local-fs.target
+Before=moto-dev-center-collector.service
+StartLimitIntervalSec=60s
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=@DOCKER_PUBLISHER_USER@
+Group=@DOCKER_BRIDGE_GROUP@
+SupplementaryGroups=docker
+ExecStart=@DEPLOY_ROOT@/current/bin/moto-docker-publisher
+EnvironmentFile=@ETC_DIR@/docker-publisher.env
+Environment=MOTO_DOCKER_REQUIRE_ISOLATION=1
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=10s
+RuntimeDirectory=moto-dev-center-docker
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
+UMask=0027
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=moto-dev-center-docker-publisher
+
+# Docker socket access is root-equivalent. The dedicated service account has
+# no home, repository, workspace bridge, collector socket, or network access.
+# The only supplementary group is docker, granted solely to this unit.
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/run/moto-dev-center-docker
+InaccessiblePaths=-/srv/pi -/run/user -/run/moto-dev-center -/run/moto-dev-center-workspace
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target

@@ -172,6 +172,7 @@ async fn system_request_returns_only_system_payload_with_real_fixed_sources() {
             system: Some(system),
             containers: None,
             workspace_metadata: None,
+            docker_metadata: None,
         } => system,
         other => panic!("unexpected response: {other:?}"),
     };
@@ -216,6 +217,7 @@ async fn containers_request_is_disabled_by_default_and_other_methods_survive() {
             system: None,
             containers: Some(containers),
             workspace_metadata: None,
+            docker_metadata: Some(_),
         } => containers,
         other => panic!("unexpected response: {other:?}"),
     };
