@@ -20,13 +20,13 @@ use tokio::time::timeout;
 use crate::agents::AgentMonitoringConfig;
 use crate::config::{
     DEFAULT_SOCKET_MODE, DockerConfig, PRODUCTION_SOCKET_DIR_MODE, PRODUCTION_SOCKET_MODE,
-    SocketAccessConfig, SystemConfig,
+    SocketAccessConfig, SystemConfig, WorkspaceMetadataConfig,
 };
 use crate::discovery::ProjectDiscoveryConfig;
 use crate::openspec::OpenSpecCollectionConfig;
 use crate::protocol::{
-    ReadLineError, encode_response, log_response, process_request_with_infrastructure,
-    read_bounded_line,
+    ReadLineError, encode_response, log_response,
+    process_request_with_infrastructure_and_workspace, read_bounded_line,
 };
 
 /// Default per-connection I/O timeout.
@@ -55,6 +55,8 @@ pub struct ServerConfig {
     pub system_collection: SystemConfig,
     /// Docker inventory collection configuration.
     pub docker_collection: DockerConfig,
+    /// Workspace metadata bridge configuration.
+    pub workspace_metadata: WorkspaceMetadataConfig,
 }
 
 impl ServerConfig {
@@ -71,6 +73,7 @@ impl ServerConfig {
             openspec_collection: OpenSpecCollectionConfig::default(),
             system_collection: SystemConfig::default(),
             docker_collection: DockerConfig::default(),
+            workspace_metadata: WorkspaceMetadataConfig::default(),
         }
     }
 
@@ -130,6 +133,13 @@ impl ServerConfig {
         openspec_collection: OpenSpecCollectionConfig,
     ) -> Self {
         self.openspec_collection = openspec_collection;
+        self
+    }
+
+    /// Configure workspace metadata bridge collection.
+    #[must_use]
+    pub fn with_workspace_metadata(mut self, workspace_metadata: WorkspaceMetadataConfig) -> Self {
+        self.workspace_metadata = workspace_metadata;
         self
     }
 }
@@ -329,6 +339,7 @@ pub struct CollectorServer {
     openspec_collection: OpenSpecCollectionConfig,
     system_collection: SystemConfig,
     docker_collection: DockerConfig,
+    workspace_metadata: WorkspaceMetadataConfig,
 }
 
 impl CollectorServer {
@@ -428,6 +439,7 @@ impl CollectorServer {
             openspec_collection: config.openspec_collection.clone(),
             system_collection: config.system_collection.clone(),
             docker_collection: config.docker_collection.clone(),
+            workspace_metadata: config.workspace_metadata.clone(),
         })
     }
 
@@ -452,6 +464,7 @@ impl CollectorServer {
             openspec_collection,
             system_collection,
             docker_collection,
+            workspace_metadata,
         } = self;
         let mut tasks = JoinSet::new();
         let mut shutdown = std::pin::pin!(shutdown);
@@ -473,6 +486,7 @@ impl CollectorServer {
                                 openspec_collection.clone(),
                                 system_collection.clone(),
                                 docker_collection.clone(),
+                                workspace_metadata.clone(),
                             ));
                         }
                         Err(error) => {
@@ -516,6 +530,7 @@ impl CollectorServer {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_connection(
     mut stream: UnixStream,
     io_timeout: Duration,
@@ -524,6 +539,7 @@ async fn handle_connection(
     openspec_collection: OpenSpecCollectionConfig,
     system_collection: SystemConfig,
     docker_collection: DockerConfig,
+    workspace_metadata: WorkspaceMetadataConfig,
 ) {
     match timeout(
         io_timeout,
@@ -534,6 +550,7 @@ async fn handle_connection(
             &openspec_collection,
             &system_collection,
             &docker_collection,
+            &workspace_metadata,
         ),
     )
     .await
@@ -575,6 +592,7 @@ async fn handle_connection_inner(
     openspec_collection: &OpenSpecCollectionConfig,
     system_collection: &SystemConfig,
     docker_collection: &DockerConfig,
+    workspace_metadata: &WorkspaceMetadataConfig,
 ) -> Result<(), ConnectionError> {
     let request_bytes = match read_bounded_line(stream, MAX_REQUEST_BYTES).await {
         Ok(bytes) => bytes,
@@ -596,13 +614,14 @@ async fn handle_connection_inner(
         Err(ReadLineError::Io(error)) => return Err(ConnectionError::Io(error)),
     };
 
-    let response = process_request_with_infrastructure(
+    let response = process_request_with_infrastructure_and_workspace(
         &request_bytes,
         project_discovery,
         agent_monitoring,
         openspec_collection,
         system_collection,
         docker_collection,
+        workspace_metadata,
     )
     .await;
     log_response(&response);

@@ -1,4 +1,5 @@
 import { PUBLIC_API_BASE_URL } from '$app/env/public';
+import { parseWorkspaceMetadata, type WorkspaceMetadataStatus } from './workspace-metadata';
 
 export type CollectionEnvironment = 'host' | 'container';
 export type SnapshotFreshness = 'fresh' | 'stale' | 'unavailable';
@@ -50,6 +51,7 @@ export interface OpenSpecStatusResponse {
 	freshness: SnapshotFreshness;
 	snapshot_age_seconds: number | null;
 	snapshot: OpenSpecSnapshot | null;
+	workspace_metadata?: WorkspaceMetadataStatus | null;
 }
 
 const REQUEST_TIMEOUT_MS = 5000;
@@ -207,7 +209,8 @@ function parseOpenSpecStatusResponse(value: unknown): OpenSpecStatusResponse | n
 		collector,
 		freshness: value.freshness as SnapshotFreshness,
 		snapshot_age_seconds: value.snapshot_age_seconds,
-		snapshot: value.snapshot === null ? null : sanitizeSnapshot(value.snapshot)
+		snapshot: value.snapshot === null ? null : sanitizeSnapshot(value.snapshot),
+		workspace_metadata: parseWorkspaceMetadata(value.workspace_metadata)
 	};
 }
 

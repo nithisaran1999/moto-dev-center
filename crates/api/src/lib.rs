@@ -811,3 +811,104 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod workspace_endpoint_tests {
+    use super::*;
+    use crate::collector::CollectorCache;
+    use crate::projects::ProjectCache;
+    use axum::body::to_bytes;
+    use axum::http::Request;
+    use moto_dev_center_core::{
+        CollectionEnvironment, ProjectDiscoverySnapshot, ProjectsStatusResponse, SnapshotFreshness,
+        WorkspaceDomainName, WorkspaceDomainState, WorkspaceDomainStatus, WorkspaceMetadataSource,
+        WorkspaceMetadataStatus,
+    };
+    use std::time::{Duration, SystemTime};
+    use tower::ServiceExt;
+
+    fn status(freshness: SnapshotFreshness) -> WorkspaceMetadataStatus {
+        WorkspaceMetadataStatus {
+            source: WorkspaceMetadataSource::Bridge,
+            freshness,
+            published_at_unix_ms: Some(1_000),
+            snapshot_age_seconds: Some(90),
+            sequence: Some(1),
+            publisher_version: Some("0.1.0".to_owned()),
+            partial: false,
+            truncated: false,
+            error: (freshness == SnapshotFreshness::Unavailable)
+                .then(|| "publisher unavailable".to_owned()),
+            domains: vec![WorkspaceDomainState {
+                domain: WorkspaceDomainName::Projects,
+                status: if freshness == SnapshotFreshness::Unavailable {
+                    WorkspaceDomainStatus::Unavailable
+                } else {
+                    WorkspaceDomainStatus::Available
+                },
+                truncated: false,
+                error: None,
+            }],
+        }
+    }
+
+    fn snapshot() -> ProjectDiscoverySnapshot {
+        ProjectDiscoverySnapshot {
+            collected_at_unix_ms: 1_000,
+            environment: CollectionEnvironment::Host,
+            projects: Vec::new(),
+            truncated: false,
+        }
+    }
+
+    async fn get_json(
+        router: axum::Router,
+        uri: &str,
+    ) -> (axum::http::StatusCode, serde_json::Value) {
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    #[tokio::test]
+    async fn projects_endpoint_preserves_additive_status_and_no_false_zero() {
+        let now = SystemTime::now();
+        let cache = ProjectCache::new(Duration::from_secs(30));
+        cache
+            .record_success_with_status_at(snapshot(), Some(status(SnapshotFreshness::Stale)), now)
+            .await;
+        let router = app_with_caches(CollectorCache::new(Duration::from_secs(30)), cache.clone());
+        let (code, body) = get_json(router, "/api/projects").await;
+        assert_eq!(code, axum::http::StatusCode::OK);
+        assert_eq!(body["freshness"], "fresh");
+        assert_eq!(body["snapshot"]["projects"], serde_json::json!([]));
+        assert_eq!(body["workspace_metadata"]["source"], "bridge");
+        assert_eq!(body["workspace_metadata"]["freshness"], "stale");
+        let parsed: ProjectsStatusResponse = serde_json::from_value(body).unwrap();
+        assert_eq!(
+            parsed.workspace_metadata.unwrap().freshness,
+            SnapshotFreshness::Stale
+        );
+
+        cache
+            .record_metadata_unavailable_at(
+                status(SnapshotFreshness::Unavailable),
+                now + Duration::from_secs(1),
+            )
+            .await;
+        let router = app_with_caches(CollectorCache::new(Duration::from_secs(30)), cache.clone());
+        let (_, body) = get_json(router, "/api/projects").await;
+        assert_eq!(body["workspace_metadata"]["freshness"], "unavailable");
+        assert_eq!(body["workspace_metadata"]["error"], "publisher unavailable");
+        assert!(body["snapshot"].is_object());
+    }
+}

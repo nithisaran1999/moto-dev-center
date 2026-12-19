@@ -16,6 +16,11 @@
 		CardTitle
 	} from '#lib/components/ui/card';
 	import { openspec, type OpenSpecChange, type OpenSpecChangeState } from '#lib/openspec.svelte';
+	import {
+		workspaceStateLabel,
+		workspaceStateMessage,
+		workspaceUiState
+	} from '#lib/workspace-metadata';
 
 	const snapshot = $derived(openspec.status?.snapshot ?? null);
 	const freshness = $derived(openspec.status?.freshness ?? 'unavailable');
@@ -26,6 +31,18 @@
 	const changeList = $derived(snapshot?.changes ?? []);
 	const activeCount = $derived(changeList.filter((change) => change.state !== 'archived').length);
 	const archivedCount = $derived(changeList.filter((change) => change.state === 'archived').length);
+	const workspace = $derived(openspec.status?.workspace_metadata ?? null);
+	const workspaceState = $derived(
+		workspace
+			? workspaceUiState(
+					workspace,
+					snapshot !== null,
+					changeList.length,
+					snapshot?.truncated ?? false
+				)
+			: null
+	);
+	const workspaceMessage = $derived(workspaceStateMessage(workspaceState, workspace));
 
 	onMount(() => {
 		openspec.start();
@@ -106,6 +123,15 @@
 					{snapshot.environment === 'container' ? 'Container data' : 'Host data'}
 				</Badge>
 			{/if}
+			{#if workspace && workspaceStateLabel(workspaceState)}
+				<Badge
+					variant={workspaceState === 'disabled' || workspaceState === 'unavailable'
+						? 'destructive'
+						: 'outline'}
+				>
+					{workspaceStateLabel(workspaceState)}
+				</Badge>
+			{/if}
 			{#if openspec.status}
 				<Badge
 					variant={freshness === 'stale' ? 'destructive' : 'secondary'}
@@ -125,6 +151,17 @@
 			</Button>
 		</div>
 	</div>
+
+	{#if workspaceMessage && workspaceState !== 'partial'}
+		<Card
+			class={workspaceState === 'disabled' ? 'border-muted-foreground/40' : 'border-amber-500/40'}
+		>
+			<CardContent class="py-4 text-sm">
+				<p class="font-medium">{workspaceStateLabel(workspaceState)}</p>
+				<p class="mt-1 text-muted-foreground">{workspaceMessage}</p>
+			</CardContent>
+		</Card>
+	{/if}
 
 	{#if openspec.error}
 		<Card class="border-destructive/40">
@@ -153,10 +190,16 @@
 					OpenSpec changes unavailable
 				</CardTitle>
 				<CardDescription>
-					No OpenSpec snapshot is available from the collector yet. Ensure the collector is running
-					and project roots are configured with <code class="font-mono text-xs">
-						MOTO_PROJECT_ROOTS
-					</code>.
+					{#if workspaceState === 'disabled'}
+						Workspace metadata bridge is not configured; OpenSpec visibility is unavailable rather
+						than an empty change list.
+					{:else if workspaceState === 'unavailable'}
+						The workspace publisher snapshot is unavailable or unsafe. No claim is made that zero
+						OpenSpec changes exist.
+					{:else}
+						No OpenSpec snapshot is available yet. Ensure the workspace publisher or collector is
+						running and configured workspaces are available.
+					{/if}
 				</CardDescription>
 			</CardHeader>
 			<CardContent class="space-y-3 text-sm">

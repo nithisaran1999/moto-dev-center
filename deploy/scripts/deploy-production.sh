@@ -10,12 +10,18 @@ API_USER="${MOTO_SERVICE_USER_API:-moto-dev-center-api}"
 COLLECTOR_USER="${MOTO_SERVICE_USER_COLLECTOR:-moto-dev-center-collector}"
 SOCKET_GROUP="${MOTO_SOCKET_GROUP:-moto-dev-center-collector}"
 AGENT_GROUP="${MOTO_AGENT_GROUP:-moto-dev-center-agent-status}"
+WORKSPACE_METADATA_GROUP="${MOTO_WORKSPACE_METADATA_GROUP:-moto-dev-center-workspace}"
 HUMAN_USER="${MOTO_HUMAN_USER:-${SUDO_USER:-$(id -un)}}"
+PUBLISHER_USER="${MOTO_SERVICE_USER_PUBLISHER:-$HUMAN_USER}"
+PUBLISHER_PROJECT_ROOT="${MOTO_PUBLISHER_PROJECT_ROOT:-/home/${HUMAN_USER}/projects}"
+WORKSPACE_METADATA_DIR="${MOTO_DEPLOY_WORKSPACE_METADATA_DIR:-$(dirname -- "$RUNTIME_DIR")/moto-dev-center-workspace}"
 SOCKET_PATH="$RUNTIME_DIR/collector.sock"
 API_ENV="$ETC_DIR/api.env"
 COLLECTOR_ENV="$ETC_DIR/collector.env"
+PUBLISHER_ENV="$ETC_DIR/publisher.env"
 UNIT_API="$SYSTEMD_DIR/moto-dev-center-api.service"
 UNIT_COLLECTOR="$SYSTEMD_DIR/moto-dev-center-collector.service"
+UNIT_PUBLISHER="$SYSTEMD_DIR/moto-dev-center-workspace-publisher.service"
 
 ACTION="${1:-}"
 [[ -n "$ACTION" ]] || { echo "usage: deploy-production.sh <package|validate|install|upgrade|status|verify|rollback|uninstall> [options]" >&2; exit 2; }
@@ -23,6 +29,7 @@ shift || true
 
 DRY_RUN=0
 NO_START=0
+ARTIFACT_ONLY=0
 RELEASE_ARG=""
 PURGE_RELEASE_ROOT=0
 REMOVE_ACCOUNTS=0
@@ -44,7 +51,9 @@ TX_PREVIOUS_CURRENT=""
 TX_NEW_RELEASE_DIR=""
 TX_CREATED_ENV_API=0
 TX_CREATED_ENV_COLLECTOR=0
+TX_CREATED_ENV_PUBLISHER=0
 TX_CREATED_RUNTIME_DIR=0
+TX_CREATED_WORKSPACE_METADATA_DIR=0
 TX_CREATED_DEPLOY_ROOT=0
 TX_CREATED_RELEASES_DIR=0
 TX_CREATED_ETC_DIR=0
@@ -54,7 +63,17 @@ TX_CREATED_USERS=()
 TX_CREATED_GROUPS=()
 TX_API_UNIT_EXISTED=0
 TX_COLLECTOR_UNIT_EXISTED=0
+TX_PUBLISHER_UNIT_EXISTED=0
 TX_UNIT_BACKUP_DIR=""
+TX_ENV_BACKUP_DIR=""
+TX_SERVICE_STATE_CAPTURED=0
+TX_SERVICE_STATE_MODIFIED=0
+TX_PREV_API_ENABLED=0
+TX_PREV_COLLECTOR_ENABLED=0
+TX_PREV_PUBLISHER_ENABLED=0
+TX_PREV_API_ACTIVE=0
+TX_PREV_COLLECTOR_ACTIVE=0
+TX_PREV_PUBLISHER_ACTIVE=0
 TX_API_USER_EXISTED=0
 TX_API_PREV_PRIMARY_GROUP=""
 TX_API_PREV_SUPP_GROUPS=""
@@ -79,6 +98,7 @@ Options:
   --source-root DIR    for install: packaged deployment root (with releases/<name>)
   --dry-run            print planned changes without modifying host
   --no-start           install/activate files without starting services
+  --artifact-only      validate packaged release artifacts only (with --source-root; no production env access)
   --purge-release-root explicitly remove deployment release root on uninstall
   --remove-accounts    explicitly remove service accounts/groups on uninstall
   --project-roots LIST Explicit colon-separated project roots opt-in (configure)
@@ -98,6 +118,7 @@ while [[ $# -gt 0 ]]; do
     --source-root) SOURCE_ROOT="$2"; SOURCE_ROOT_SET=1; shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
     --no-start) NO_START=1; shift ;;
+    --artifact-only) ARTIFACT_ONLY=1; shift ;;
     --purge-release-root) PURGE_RELEASE_ROOT=1; shift ;;
     --remove-accounts) REMOVE_ACCOUNTS=1; shift ;;
     --project-roots) CONFIG_PROJECT_ROOTS="$2"; CONFIG_PROJECT_ROOTS_SET=1; shift 2 ;;
@@ -140,12 +161,24 @@ begin_install_tx() {
   TX_NEW_RELEASE_DIR=""
   TX_CREATED_ENV_API=0
   TX_CREATED_ENV_COLLECTOR=0
+  TX_CREATED_ENV_PUBLISHER=0
   TX_CREATED_RUNTIME_DIR=0
+  TX_CREATED_WORKSPACE_METADATA_DIR=0
   TX_CREATED_USERS=()
   TX_CREATED_GROUPS=()
   TX_API_UNIT_EXISTED=0
   TX_COLLECTOR_UNIT_EXISTED=0
+  TX_PUBLISHER_UNIT_EXISTED=0
   TX_UNIT_BACKUP_DIR=""
+  TX_ENV_BACKUP_DIR=""
+  TX_SERVICE_STATE_CAPTURED=0
+  TX_SERVICE_STATE_MODIFIED=0
+  TX_PREV_API_ENABLED=0
+  TX_PREV_COLLECTOR_ENABLED=0
+  TX_PREV_PUBLISHER_ENABLED=0
+  TX_PREV_API_ACTIVE=0
+  TX_PREV_COLLECTOR_ACTIVE=0
+  TX_PREV_PUBLISHER_ACTIVE=0
   if [[ -L "$DEPLOY_ROOT/current" ]]; then
     TX_CURRENT_EXISTED=1
     TX_PREVIOUS_CURRENT="$(readlink -- "$DEPLOY_ROOT/current")"
@@ -160,10 +193,20 @@ begin_install_tx() {
   if [[ -f "$UNIT_COLLECTOR" && ! -L "$UNIT_COLLECTOR" ]]; then
     TX_COLLECTOR_UNIT_EXISTED=1
   fi
-  if [[ "$TX_API_UNIT_EXISTED" -eq 1 || "$TX_COLLECTOR_UNIT_EXISTED" -eq 1 ]]; then
+  if [[ -f "$UNIT_PUBLISHER" && ! -L "$UNIT_PUBLISHER" ]]; then
+    TX_PUBLISHER_UNIT_EXISTED=1
+  fi
+  if [[ "$TX_API_UNIT_EXISTED" -eq 1 || "$TX_COLLECTOR_UNIT_EXISTED" -eq 1 || "$TX_PUBLISHER_UNIT_EXISTED" -eq 1 ]]; then
     TX_UNIT_BACKUP_DIR="$(mktemp -d)"
     [[ "$TX_API_UNIT_EXISTED" -eq 1 ]] && cp -a "$UNIT_API" "$TX_UNIT_BACKUP_DIR/moto-dev-center-api.service"
     [[ "$TX_COLLECTOR_UNIT_EXISTED" -eq 1 ]] && cp -a "$UNIT_COLLECTOR" "$TX_UNIT_BACKUP_DIR/moto-dev-center-collector.service"
+    [[ "$TX_PUBLISHER_UNIT_EXISTED" -eq 1 ]] && cp -a "$UNIT_PUBLISHER" "$TX_UNIT_BACKUP_DIR/moto-dev-center-workspace-publisher.service"
+  fi
+  if [[ -f "$API_ENV" || -f "$COLLECTOR_ENV" || -f "$PUBLISHER_ENV" ]]; then
+    TX_ENV_BACKUP_DIR="$(mktemp -d)"
+    [[ -f "$API_ENV" && ! -L "$API_ENV" ]] && cp -a "$API_ENV" "$TX_ENV_BACKUP_DIR/api.env"
+    [[ -f "$COLLECTOR_ENV" && ! -L "$COLLECTOR_ENV" ]] && cp -a "$COLLECTOR_ENV" "$TX_ENV_BACKUP_DIR/collector.env"
+    [[ -f "$PUBLISHER_ENV" && ! -L "$PUBLISHER_ENV" ]] && cp -a "$PUBLISHER_ENV" "$TX_ENV_BACKUP_DIR/publisher.env"
   fi
   if id -u "$API_USER" >/dev/null 2>&1; then
     TX_API_USER_EXISTED=1
@@ -183,11 +226,90 @@ mark_install_tx_success() {
     rm -rf -- "$TX_UNIT_BACKUP_DIR"
   fi
   TX_UNIT_BACKUP_DIR=""
+  if [[ -n "${TX_ENV_BACKUP_DIR:-}" && -d "$TX_ENV_BACKUP_DIR" ]]; then
+    rm -rf -- "$TX_ENV_BACKUP_DIR"
+  fi
+  TX_ENV_BACKUP_DIR=""
+  TX_SERVICE_STATE_CAPTURED=0
+  TX_SERVICE_STATE_MODIFIED=0
+}
+
+service_is_enabled() {
+  command -v systemctl >/dev/null 2>&1 && systemctl is-enabled --quiet "$1" 2>/dev/null
+}
+
+service_is_active() {
+  command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet "$1" 2>/dev/null
+}
+
+capture_service_state_for_upgrade() {
+  command -v systemctl >/dev/null 2>&1 || fail "systemctl is required to manage production services"
+  TX_SERVICE_STATE_CAPTURED=1
+  TX_PREV_API_ENABLED=0
+  TX_PREV_COLLECTOR_ENABLED=0
+  TX_PREV_PUBLISHER_ENABLED=0
+  TX_PREV_API_ACTIVE=0
+  TX_PREV_COLLECTOR_ACTIVE=0
+  TX_PREV_PUBLISHER_ACTIVE=0
+  if service_is_enabled moto-dev-center-api.service; then TX_PREV_API_ENABLED=1; fi
+  if service_is_enabled moto-dev-center-collector.service; then TX_PREV_COLLECTOR_ENABLED=1; fi
+  if service_is_enabled moto-dev-center-workspace-publisher.service; then TX_PREV_PUBLISHER_ENABLED=1; fi
+  if service_is_active moto-dev-center-api.service; then TX_PREV_API_ACTIVE=1; fi
+  if service_is_active moto-dev-center-collector.service; then TX_PREV_COLLECTOR_ACTIVE=1; fi
+  if service_is_active moto-dev-center-workspace-publisher.service; then TX_PREV_PUBLISHER_ACTIVE=1; fi
+}
+
+restore_service_state_after_failed_upgrade() {
+  [[ "${TX_SERVICE_STATE_MODIFIED:-0}" -eq 1 ]] || return 0
+  command -v systemctl >/dev/null 2>&1 || return 0
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  if [[ "$TX_PREV_API_ENABLED" -eq 1 ]]; then
+    systemctl enable moto-dev-center-api.service >/dev/null 2>&1 || true
+  else
+    systemctl disable moto-dev-center-api.service >/dev/null 2>&1 || true
+    if [[ "$TX_PREV_API_ACTIVE" -eq 0 ]]; then systemctl stop moto-dev-center-api.service >/dev/null 2>&1 || true; fi
+  fi
+  if [[ "$TX_PREV_COLLECTOR_ENABLED" -eq 1 ]]; then
+    systemctl enable moto-dev-center-collector.service >/dev/null 2>&1 || true
+  else
+    systemctl disable moto-dev-center-collector.service >/dev/null 2>&1 || true
+    if [[ "$TX_PREV_COLLECTOR_ACTIVE" -eq 0 ]]; then systemctl stop moto-dev-center-collector.service >/dev/null 2>&1 || true; fi
+  fi
+  if [[ "$TX_PUBLISHER_UNIT_EXISTED" -eq 1 && "$TX_PREV_PUBLISHER_ENABLED" -eq 1 ]]; then
+    systemctl enable moto-dev-center-workspace-publisher.service >/dev/null 2>&1 || true
+  else
+    systemctl disable moto-dev-center-workspace-publisher.service >/dev/null 2>&1 || true
+    systemctl stop moto-dev-center-workspace-publisher.service >/dev/null 2>&1 || true
+  fi
+}
+
+restore_service_activity_after_rollback() {
+  [[ "${TX_SERVICE_STATE_MODIFIED:-0}" -eq 1 ]] || return 0
+  command -v systemctl >/dev/null 2>&1 || return 0
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  if [[ "$TX_PREV_API_ACTIVE" -eq 1 ]]; then
+    systemctl start moto-dev-center-api.service >/dev/null 2>&1 || true
+  else
+    systemctl stop moto-dev-center-api.service >/dev/null 2>&1 || true
+  fi
+  if [[ "$TX_PREV_COLLECTOR_ACTIVE" -eq 1 ]]; then
+    systemctl start moto-dev-center-collector.service >/dev/null 2>&1 || true
+  else
+    systemctl stop moto-dev-center-collector.service >/dev/null 2>&1 || true
+  fi
+  if [[ "$TX_PUBLISHER_UNIT_EXISTED" -eq 1 ]]; then
+    if [[ "$TX_PREV_PUBLISHER_ACTIVE" -eq 1 ]]; then
+      systemctl start moto-dev-center-workspace-publisher.service >/dev/null 2>&1 || true
+    else
+      systemctl stop moto-dev-center-workspace-publisher.service >/dev/null 2>&1 || true
+    fi
+  fi
 }
 
 rollback_failed_install() {
   local tmp_link dir user group
   echo "ERROR: installation failed; rolling back deployment changes" >&2
+  restore_service_state_after_failed_upgrade
   if [[ -f "$UNIT_API" && ! -L "$UNIT_API" ]]; then
     if [[ "$TX_API_UNIT_EXISTED" -eq 1 && -n "$TX_UNIT_BACKUP_DIR" && -f "$TX_UNIT_BACKUP_DIR/moto-dev-center-api.service" ]]; then
       install -m 0644 -o 0 -g 0 "$TX_UNIT_BACKUP_DIR/moto-dev-center-api.service" "$UNIT_API" || true
@@ -202,6 +324,13 @@ rollback_failed_install() {
       rm -f -- "$UNIT_COLLECTOR" || true
     fi
   fi
+  if [[ -f "$UNIT_PUBLISHER" && ! -L "$UNIT_PUBLISHER" ]]; then
+    if [[ "$TX_PUBLISHER_UNIT_EXISTED" -eq 1 && -n "$TX_UNIT_BACKUP_DIR" && -f "$TX_UNIT_BACKUP_DIR/moto-dev-center-workspace-publisher.service" ]]; then
+      install -m 0644 -o 0 -g 0 "$TX_UNIT_BACKUP_DIR/moto-dev-center-workspace-publisher.service" "$UNIT_PUBLISHER" || true
+    else
+      rm -f -- "$UNIT_PUBLISHER" || true
+    fi
+  fi
   if [[ "$TX_CURRENT_EXISTED" -eq 1 && -n "$TX_PREVIOUS_CURRENT" ]]; then
     tmp_link="$DEPLOY_ROOT/.current.rollback.$$"
     ln -s "$TX_PREVIOUS_CURRENT" "$tmp_link" || true
@@ -210,8 +339,27 @@ rollback_failed_install() {
   else
     rm -f -- "$DEPLOY_ROOT/current" || true
   fi
-  [[ "$TX_CREATED_ENV_API" -eq 1 ]] && rm -f -- "$API_ENV" || true
-  [[ "$TX_CREATED_ENV_COLLECTOR" -eq 1 ]] && rm -f -- "$COLLECTOR_ENV" || true
+  if [[ -n "${TX_ENV_BACKUP_DIR:-}" && -d "$TX_ENV_BACKUP_DIR" ]]; then
+    if [[ -f "$TX_ENV_BACKUP_DIR/api.env" ]]; then
+      install -m 0644 -o 0 -g 0 "$TX_ENV_BACKUP_DIR/api.env" "$API_ENV" || true
+    elif [[ "$TX_CREATED_ENV_API" -eq 1 ]]; then
+      rm -f -- "$API_ENV" || true
+    fi
+    if [[ -f "$TX_ENV_BACKUP_DIR/collector.env" ]]; then
+      install -m 0644 -o 0 -g 0 "$TX_ENV_BACKUP_DIR/collector.env" "$COLLECTOR_ENV" || true
+    elif [[ "$TX_CREATED_ENV_COLLECTOR" -eq 1 ]]; then
+      rm -f -- "$COLLECTOR_ENV" || true
+    fi
+    if [[ -f "$TX_ENV_BACKUP_DIR/publisher.env" ]]; then
+      install -m 0644 -o 0 -g 0 "$TX_ENV_BACKUP_DIR/publisher.env" "$PUBLISHER_ENV" || true
+    elif [[ "$TX_CREATED_ENV_PUBLISHER" -eq 1 ]]; then
+      rm -f -- "$PUBLISHER_ENV" || true
+    fi
+  else
+    [[ "$TX_CREATED_ENV_API" -eq 1 ]] && rm -f -- "$API_ENV" || true
+    [[ "$TX_CREATED_ENV_COLLECTOR" -eq 1 ]] && rm -f -- "$COLLECTOR_ENV" || true
+    [[ "$TX_CREATED_ENV_PUBLISHER" -eq 1 ]] && rm -f -- "$PUBLISHER_ENV" || true
+  fi
   if [[ "$TX_API_USER_EXISTED" -eq 1 ]]; then
     usermod -g "$TX_API_PREV_PRIMARY_GROUP" "$API_USER" >/dev/null 2>&1 || true
     usermod -G "$TX_API_PREV_SUPP_GROUPS" "$API_USER" >/dev/null 2>&1 || true
@@ -231,12 +379,19 @@ rollback_failed_install() {
   if [[ "$TX_CREATED_RUNTIME_DIR" -eq 1 ]]; then
     rmdir "$RUNTIME_DIR" >/dev/null 2>&1 || true
   fi
+  if [[ "$TX_CREATED_WORKSPACE_METADATA_DIR" -eq 1 ]]; then
+    rmdir "$WORKSPACE_METADATA_DIR" >/dev/null 2>&1 || true
+  fi
   if [[ -n "${TX_NEW_RELEASE_DIR:-}" && -d "$TX_NEW_RELEASE_DIR" && "$TX_NEW_RELEASE_DIR" == "$DEPLOY_ROOT/releases/"* ]]; then
     rm -rf -- "$TX_NEW_RELEASE_DIR" || true
   fi
+  restore_service_activity_after_rollback
   cleanup_staging
   if [[ -n "${TX_UNIT_BACKUP_DIR:-}" && -d "$TX_UNIT_BACKUP_DIR" ]]; then
     rm -rf -- "$TX_UNIT_BACKUP_DIR" || true
+  fi
+  if [[ -n "${TX_ENV_BACKUP_DIR:-}" && -d "$TX_ENV_BACKUP_DIR" ]]; then
+    rm -rf -- "$TX_ENV_BACKUP_DIR" || true
   fi
   rmdir "$DEPLOY_ROOT/releases" >/dev/null 2>&1 || true
   rmdir "$ETC_DIR" >/dev/null 2>&1 || true
@@ -265,7 +420,7 @@ require_root() {
     [[ "$test_root" == /* && "$test_root" != "/" ]] || fail "invalid non-root test root"
     canonical="$(readlink -f -- "$test_root")"
     [[ -d "$canonical" ]] || fail "non-root test root does not exist: $test_root"
-    for p in "$DEPLOY_ROOT" "$ETC_DIR" "$SYSTEMD_DIR" "$RUNTIME_DIR"; do
+    for p in "$DEPLOY_ROOT" "$ETC_DIR" "$SYSTEMD_DIR" "$RUNTIME_DIR" "$WORKSPACE_METADATA_DIR"; do
       [[ "$(readlink -m -- "$p")" == "$canonical/"* ]] || fail "non-root test mode paths must remain under $canonical"
     done
     return 0
@@ -298,7 +453,7 @@ validate_deploy_paths() {
     current_target="$(readlink -- "$DEPLOY_ROOT/current")"
     [[ "$current_target" == releases/* && "$current_target" != *..* ]] || fail "current release symlink must point inside releases/: $current_target"
   fi
-  for label_path in "DEPLOY_ROOT:$DEPLOY_ROOT" "ETC_DIR:$ETC_DIR" "SYSTEMD_DIR:$SYSTEMD_DIR" "RUNTIME_DIR:$RUNTIME_DIR"; do
+  for label_path in "DEPLOY_ROOT:$DEPLOY_ROOT" "ETC_DIR:$ETC_DIR" "SYSTEMD_DIR:$SYSTEMD_DIR" "RUNTIME_DIR:$RUNTIME_DIR" "WORKSPACE_METADATA_DIR:$WORKSPACE_METADATA_DIR"; do
     label="${label_path%%:*}"
     path="${label_path#*:}"
     [[ -n "$path" && "$path" == /* ]] || fail "$label must be an absolute path"
@@ -321,6 +476,9 @@ validate_deploy_paths() {
   case "$RUNTIME_DIR" in
     "/"|"/home"|"/root"|"/usr"|"/etc"|"/var"|"/opt"|"/run"|"/tmp") fail "refusing unsafe runtime directory: $RUNTIME_DIR" ;;
   esac
+  case "$WORKSPACE_METADATA_DIR" in
+    "/"|"/home"*|"/root"*|"/usr"*|"/etc"*|"/var"*|"/opt"*|"/run"|"/tmp") fail "refusing unsafe workspace bridge directory: $WORKSPACE_METADATA_DIR" ;;
+  esac
 }
 
 validate_service_config() {
@@ -331,11 +489,16 @@ validate_service_config() {
     [[ "$name" != "root" ]] || fail "service users must not be root"
   done
   [[ "$API_USER" != "$COLLECTOR_USER" ]] || fail "API and collector service users must be distinct"
-  for group in "$SOCKET_GROUP" "$AGENT_GROUP"; do
+  for group in "$SOCKET_GROUP" "$AGENT_GROUP" "$WORKSPACE_METADATA_GROUP"; do
     [[ "$group" =~ ^[a-z_][a-z0-9_-]*$ ]] || fail "invalid group name: $group"
+    [[ ${#group} -le 32 ]] || fail "group name must be at most 32 characters for portable Linux groupadd: $group"
     [[ "$group" != "docker" ]] || fail "production groups must not be docker"
   done
   [[ "$SOCKET_GROUP" != "$AGENT_GROUP" ]] || fail "socket and agent bridge groups must be distinct"
+  [[ "$WORKSPACE_METADATA_GROUP" != "$SOCKET_GROUP" && "$WORKSPACE_METADATA_GROUP" != "$AGENT_GROUP" ]] || fail "workspace metadata bridge group must be distinct"
+  [[ "$PUBLISHER_USER" == "$HUMAN_USER" ]] || fail "workspace publisher must run as the workspace owner ($HUMAN_USER)"
+  [[ "$PUBLISHER_PROJECT_ROOT" == /* && "$PUBLISHER_PROJECT_ROOT" != "/" && "$PUBLISHER_PROJECT_ROOT" != "/home" && "$PUBLISHER_PROJECT_ROOT" != "/home/"*"/../"* ]] || fail "invalid publisher project root: $PUBLISHER_PROJECT_ROOT"
+  [[ "$PUBLISHER_PROJECT_ROOT" != */../* && "$PUBLISHER_PROJECT_ROOT" != */.. ]] || fail "publisher project root must not contain .."
   [[ "$HUMAN_USER" != "root" ]] || fail "human Pi owner must not be root"
   id -u "$HUMAN_USER" >/dev/null 2>&1 || fail "human user does not exist: $HUMAN_USER"
   local home
@@ -382,11 +545,13 @@ ENV
 
 collector_env_content() {
   local mounts="${MOTO_SYSTEM_MOUNTS:-/}"
+  local publisher_uid
+  publisher_uid="$(id -u "$HUMAN_USER" 2>/dev/null || echo 1000)"
   require_single_line_value "MOTO_SYSTEM_MOUNTS" "$mounts"
   cat <<ENV
 # Generated by deploy/scripts/deploy-production.sh; root-owned, mode 0644.
-# Initial installation is system-monitoring-only: project roots and Pi bridge
-# are unconfigured and Docker remains disabled. Use "configure" for explicit opt-in.
+# The collector reads only validated workspace publisher snapshots from the
+# restricted bridge; direct project roots and raw Pi bridge stay unconfigured.
 MOTO_COLLECTOR_SOCKET=${SOCKET_PATH}
 MOTO_COLLECTOR_SOCKET_GROUP=${SOCKET_GROUP}
 MOTO_COLLECTOR_SOCKET_MODE=0660
@@ -394,10 +559,87 @@ MOTO_PROJECT_ROOTS=
 MOTO_GITLAB_HOSTS=
 MOTO_AGENT_STATUS_DIR=
 MOTO_AGENT_STATUS_GROUP=
+MOTO_WORKSPACE_METADATA_DIR=${WORKSPACE_METADATA_DIR}
+MOTO_WORKSPACE_METADATA_GROUP=${WORKSPACE_METADATA_GROUP}
+MOTO_WORKSPACE_METADATA_OWNER_UID=${publisher_uid}
+MOTO_WORKSPACE_METADATA_STALE_AFTER_SECS=30
+MOTO_WORKSPACE_METADATA_MAX_FILE_BYTES=262144
 MOTO_SYSTEM_MOUNTS=${mounts}
 MOTO_DOCKER_ENABLED=false
 RUST_LOG=moto_dev_center_collector=info,moto_collector=info
 ENV
+}
+
+publisher_env_content() {
+  local publisher_uid
+  publisher_uid="$(id -u "$HUMAN_USER" 2>/dev/null || echo 1000)"
+  cat <<ENV
+# Generated by deploy/scripts/deploy-production.sh; root-owned, mode 0644.
+# Publisher runs as the workspace owner and reads only explicitly configured roots.
+MOTO_PROJECT_ROOTS=${PUBLISHER_PROJECT_ROOT}
+MOTO_GITLAB_HOSTS=
+MOTO_WORKSPACE_METADATA_DIR=${WORKSPACE_METADATA_DIR}
+MOTO_WORKSPACE_METADATA_GROUP=${WORKSPACE_METADATA_GROUP}
+MOTO_WORKSPACE_REQUIRE_ISOLATION=true
+MOTO_WORKSPACE_PUBLISH_INTERVAL_SECS=5
+MOTO_WORKSPACE_METADATA_MAX_FILE_BYTES=262144
+MOTO_AGENT_STATUS_DIR=
+MOTO_AGENT_STATUS_GROUP=
+MOTO_AGENT_STALE_AFTER_SECS=30
+MOTO_AGENT_RETENTION_SECS=3600
+MOTO_AGENT_MAX_RECORDS=200
+MOTO_AGENT_MAX_FILE_BYTES=4096
+MOTO_AGENT_TIMEOUT_MS=250
+MOTO_PROJECT_DISCOVERY_MAX_DEPTH=4
+MOTO_PROJECT_DISCOVERY_MAX_ENTRIES=2000
+MOTO_PROJECT_DISCOVERY_MAX_PROJECTS=100
+MOTO_PROJECT_DISCOVERY_TIMEOUT_MS=750
+MOTO_OPENSPEC_MAX_CHANGES=200
+MOTO_OPENSPEC_MAX_FILE_BYTES=32768
+MOTO_OPENSPEC_TIMEOUT_MS=750
+# Publisher UID placeholder for reference: ${publisher_uid}
+RUST_LOG=moto_dev_center_publisher=info,moto_workspace_publisher=info
+ENV
+}
+
+migrate_collector_env_content() {
+  local content="$1" publisher_uid
+  publisher_uid="$(id -u "$HUMAN_USER" 2>/dev/null || echo 1000)"
+  if [[ -z "$(env_value "$content" MOTO_WORKSPACE_METADATA_DIR)" ]]; then
+    content="$(replace_env_key "$content" MOTO_WORKSPACE_METADATA_DIR "$WORKSPACE_METADATA_DIR")"
+  fi
+  if [[ -z "$(env_value "$content" MOTO_WORKSPACE_METADATA_GROUP)" ]]; then
+    content="$(replace_env_key "$content" MOTO_WORKSPACE_METADATA_GROUP "$WORKSPACE_METADATA_GROUP")"
+  fi
+  if [[ -z "$(env_value "$content" MOTO_WORKSPACE_METADATA_OWNER_UID)" ]]; then
+    content="$(replace_env_key "$content" MOTO_WORKSPACE_METADATA_OWNER_UID "$publisher_uid")"
+  fi
+  if [[ -z "$(env_value "$content" MOTO_WORKSPACE_METADATA_STALE_AFTER_SECS)" ]]; then
+    content="$(replace_env_key "$content" MOTO_WORKSPACE_METADATA_STALE_AFTER_SECS "30")"
+  fi
+  if [[ -z "$(env_value "$content" MOTO_WORKSPACE_METADATA_MAX_FILE_BYTES)" ]]; then
+    content="$(replace_env_key "$content" MOTO_WORKSPACE_METADATA_MAX_FILE_BYTES "262144")"
+  fi
+  printf '%s\n' "$content"
+}
+
+migrate_api_env_content() {
+  local content="$1"
+  printf '%s\n' "$content"
+}
+
+migrate_publisher_env_content() {
+  local content="$1"
+  if [[ -z "$(env_value "$content" MOTO_WORKSPACE_METADATA_DIR)" ]]; then
+    content="$(replace_env_key "$content" MOTO_WORKSPACE_METADATA_DIR "$WORKSPACE_METADATA_DIR")"
+  fi
+  if [[ -z "$(env_value "$content" MOTO_WORKSPACE_METADATA_GROUP)" ]]; then
+    content="$(replace_env_key "$content" MOTO_WORKSPACE_METADATA_GROUP "$WORKSPACE_METADATA_GROUP")"
+  fi
+  if [[ "$(env_value "$content" MOTO_WORKSPACE_REQUIRE_ISOLATION)" != "true" ]]; then
+    content="$(replace_env_key "$content" MOTO_WORKSPACE_REQUIRE_ISOLATION true)"
+  fi
+  printf '%s\n' "$content"
 }
 
 env_value() {
@@ -406,7 +648,7 @@ env_value() {
 }
 
 validate_release_structure() {
-  local release_dir="$1"
+  local release_dir="$1" allow_legacy="${2:-0}"
   [[ -d "$release_dir" ]] || fail "release directory missing: $release_dir"
   [[ ! -L "$release_dir" ]] || fail "release directory must not be a symlink: $release_dir"
   if [[ -n "$(find "$release_dir" -type l -print -quit)" ]]; then
@@ -419,14 +661,20 @@ validate_release_structure() {
   grep -q '"compatibility_verified": true' "$release_dir/release.json" || fail "release manifest lacks compatibility verification"
   [[ -x "$release_dir/bin/moto-dev-center-api" ]] || fail "missing executable API binary"
   [[ -x "$release_dir/bin/moto-collector" ]] || fail "missing executable collector binary"
+  if [[ "$allow_legacy" -ne 1 ]]; then
+    [[ -x "$release_dir/bin/moto-workspace-publisher" ]] || fail "missing executable workspace publisher binary"
+  fi
   [[ -f "$release_dir/share/web/index.html" ]] || fail "missing static SPA index.html"
 }
 
 validate_release_dir() {
-  local release_dir="$1"
-  validate_release_structure "$release_dir"
+  local release_dir="$1" allow_legacy="${2:-0}"
+  validate_release_structure "$release_dir" "$allow_legacy"
   "$SCRIPT_DIR/check-binary-compat.sh" "$release_dir/bin/moto-dev-center-api" >/dev/null || fail "API binary compatibility failed"
   "$SCRIPT_DIR/check-binary-compat.sh" "$release_dir/bin/moto-collector" >/dev/null || fail "collector binary compatibility failed"
+  if [[ -x "$release_dir/bin/moto-workspace-publisher" ]]; then
+    "$SCRIPT_DIR/check-binary-compat.sh" "$release_dir/bin/moto-workspace-publisher" >/dev/null || fail "workspace publisher binary compatibility failed"
+  fi
   if [[ "$(id -u)" -eq 0 || "$DEPLOY_ROOT" == "/opt/moto-dev-center" ]]; then
     if [[ -n "$(find "$release_dir" \( ! -uid 0 -o ! -gid 0 \) -print -quit)" ]]; then
       fail "production release must be entirely root-owned: $release_dir"
@@ -436,6 +684,15 @@ validate_release_dir() {
     fi
   fi
   info "release validation passed: $release_dir"
+}
+
+validate_artifact_release() {
+  local release_dir="$1"
+  validate_release_structure "$release_dir"
+  "$SCRIPT_DIR/check-binary-compat.sh" "$release_dir/bin/moto-dev-center-api" >/dev/null || fail "API binary compatibility failed"
+  "$SCRIPT_DIR/check-binary-compat.sh" "$release_dir/bin/moto-collector" >/dev/null || fail "collector binary compatibility failed"
+  "$SCRIPT_DIR/check-binary-compat.sh" "$release_dir/bin/moto-workspace-publisher" >/dev/null || fail "workspace publisher binary compatibility failed"
+  info "artifact validation passed: $release_dir"
 }
 
 resolve_source_release() {
@@ -514,6 +771,7 @@ validate_api_env_content() {
 validate_collector_env_content() {
   local content="$1" check_files="${2:-0}"
   local socket_path group mode docker_enabled roots agent_dir agent_group root_abs
+  local ws_dir ws_group ws_uid
   socket_path="$(env_value "$content" MOTO_COLLECTOR_SOCKET)"
   group="$(env_value "$content" MOTO_COLLECTOR_SOCKET_GROUP)"
   mode="$(env_value "$content" MOTO_COLLECTOR_SOCKET_MODE)"
@@ -521,8 +779,11 @@ validate_collector_env_content() {
   roots="$(env_value "$content" MOTO_PROJECT_ROOTS)"
   agent_dir="$(env_value "$content" MOTO_AGENT_STATUS_DIR)"
   agent_group="$(env_value "$content" MOTO_AGENT_STATUS_GROUP)"
+  ws_dir="$(env_value "$content" MOTO_WORKSPACE_METADATA_DIR)"
+  ws_group="$(env_value "$content" MOTO_WORKSPACE_METADATA_GROUP)"
+  ws_uid="$(env_value "$content" MOTO_WORKSPACE_METADATA_OWNER_UID)"
 
-  [[ "$socket_path" != *$'\n'* && "$group" != *$'\n'* && "$mode" != *$'\n'* && "$roots" != *$'\n'* && "$agent_dir" != *$'\n'* && "$agent_group" != *$'\n'* ]] || fail "collector environment values must be single-line"
+  [[ "$socket_path" != *$'\n'* && "$group" != *$'\n'* && "$mode" != *$'\n'* && "$roots" != *$'\n'* && "$agent_dir" != *$'\n'* && "$agent_group" != *$'\n'* && "$ws_dir" != *$'\n'* && "$ws_group" != *$'\n'* && "$ws_uid" != *$'\n'* ]] || fail "collector environment values must be single-line"
   [[ "$socket_path" == "$SOCKET_PATH" ]] || fail "collector socket must be $SOCKET_PATH, got: ${socket_path:-unset}"
   [[ "$group" == "$SOCKET_GROUP" ]] || fail "MOTO_COLLECTOR_SOCKET_GROUP must be $SOCKET_GROUP, got: ${group:-unset}"
   [[ "$group" != "docker" ]] || fail "socket group must not be docker"
@@ -562,6 +823,88 @@ validate_collector_env_content() {
       [[ "$(stat -c '%a' "$agent_dir")" == "750" ]] || fail "agent bridge directory must have mode 0750: $agent_dir"
       [[ "$(stat -c '%g' "$agent_dir")" == "$agent_group" ]] || fail "agent bridge directory group must be $agent_group: $agent_dir"
     fi
+  fi
+
+  if [[ -n "$ws_dir" ]]; then
+    [[ -n "$roots" || -n "$agent_dir" ]] && fail "collector cannot combine workspace metadata bridge with direct project roots or raw Pi status directory"
+    [[ "$ws_dir" == /* && "$ws_dir" != /home* && "$ws_dir" != /srv/pi* ]] || fail "workspace metadata bridge directory must be an absolute path outside home and /srv/pi: ${ws_dir:-unset}"
+    [[ "$ws_group" == "$WORKSPACE_METADATA_GROUP" && "$ws_group" != "docker" ]] || fail "MOTO_WORKSPACE_METADATA_GROUP must be $WORKSPACE_METADATA_GROUP"
+    [[ "$ws_uid" =~ ^[0-9]+$ && "$ws_uid" != "0" ]] || fail "MOTO_WORKSPACE_METADATA_OWNER_UID must be a numeric non-zero publisher UID"
+    if path_has_symlink_component "$ws_dir"; then
+      fail "workspace metadata bridge path must not contain symlink components: $ws_dir"
+    fi
+    if [[ "$check_files" -eq 1 ]]; then
+      [[ -d "$ws_dir" && ! -L "$ws_dir" ]] || fail "workspace metadata bridge directory is missing: $ws_dir"
+      [[ "$(stat -c '%a' "$ws_dir")" == "750" ]] || fail "workspace metadata bridge directory must have mode 0750: $ws_dir"
+      [[ "$(stat -c '%U' "$ws_dir")" == "$PUBLISHER_USER" && "$(stat -c '%G' "$ws_dir")" == "$WORKSPACE_METADATA_GROUP" ]] || fail "workspace metadata bridge directory must be owned by $PUBLISHER_USER:$WORKSPACE_METADATA_GROUP: $ws_dir"
+    fi
+  elif [[ "$check_files" -eq 1 && -z "$roots" && -z "$agent_dir" ]]; then
+    fail "collector must configure MOTO_WORKSPACE_METADATA_DIR for production workspace metadata isolation"
+  fi
+}
+
+validate_publisher_env_content() {
+  local content="$1" check_files="${2:-0}"
+  local roots gitlab bridge_dir bridge_group interval max_bytes agent_dir agent_group root_abs require_isolation
+  roots="$(env_value "$content" MOTO_PROJECT_ROOTS)"
+  gitlab="$(env_value "$content" MOTO_GITLAB_HOSTS)"
+  bridge_dir="$(env_value "$content" MOTO_WORKSPACE_METADATA_DIR)"
+  bridge_group="$(env_value "$content" MOTO_WORKSPACE_METADATA_GROUP)"
+  interval="$(env_value "$content" MOTO_WORKSPACE_PUBLISH_INTERVAL_SECS)"
+  max_bytes="$(env_value "$content" MOTO_WORKSPACE_METADATA_MAX_FILE_BYTES)"
+  agent_dir="$(env_value "$content" MOTO_AGENT_STATUS_DIR)"
+  agent_group="$(env_value "$content" MOTO_AGENT_STATUS_GROUP)"
+  require_isolation="$(env_value "$content" MOTO_WORKSPACE_REQUIRE_ISOLATION)"
+  [[ "$roots" != *$'\n'* && "$gitlab" != *$'\n'* && "$bridge_dir" != *$'\n'* && "$bridge_group" != *$'\n'* && "$interval" != *$'\n'* && "$max_bytes" != *$'\n'* && "$agent_dir" != *$'\n'* && "$agent_group" != *$'\n'* && "$require_isolation" != *$'\n'* ]] || fail "publisher environment values must be single-line"
+  [[ "$require_isolation" == "true" ]] || fail "publisher MOTO_WORKSPACE_REQUIRE_ISOLATION must be true in production"
+  [[ -n "$roots" ]] || fail "publisher MOTO_PROJECT_ROOTS must be explicitly configured"
+  IFS=':' read -r -a root_array <<<"$roots"
+  local expected_root
+  expected_root="${PUBLISHER_PROJECT_ROOT%/}"
+  for root_abs in "${root_array[@]}"; do
+    [[ "$root_abs" == /* ]] || fail "publisher project root must be absolute: $root_abs"
+    [[ "$root_abs" != "/" && "$root_abs" != "/home" && "$root_abs" != "/root" && "$root_abs" != "$expected_root" && "$root_abs" != "$expected_root/"* ]] && fail "publisher project root must stay within explicit production root $expected_root: $root_abs"
+    if path_has_symlink_component "$root_abs"; then
+      fail "publisher project root must not contain symlink components: $root_abs"
+    fi
+    if [[ "$check_files" -eq 1 && ! -d "$root_abs" ]]; then
+      fail "publisher project root is missing or not a directory: $root_abs"
+    fi
+  done
+  [[ "$bridge_dir" == "$WORKSPACE_METADATA_DIR" ]] || fail "publisher bridge directory must be $WORKSPACE_METADATA_DIR, got: ${bridge_dir:-unset}"
+  [[ "$bridge_group" == "$WORKSPACE_METADATA_GROUP" && "$bridge_group" != "docker" ]] || fail "publisher bridge group must be $WORKSPACE_METADATA_GROUP"
+  [[ "$interval" =~ ^[0-9]+$ && "$interval" -ge 1 && "$interval" -le 300 ]] || fail "publisher refresh interval must be between 1 and 300 seconds"
+  [[ "$max_bytes" =~ ^[0-9]+$ && "$max_bytes" -gt 0 && "$max_bytes" -le 1048576 ]] || fail "publisher max snapshot bytes must be between 1 and 1048576"
+  if [[ -n "$agent_dir" ]]; then
+    [[ "$agent_dir" == /* && "$agent_dir" != /srv/pi* ]] || fail "publisher MOTO_AGENT_STATUS_DIR must be absolute and outside /srv/pi"
+    if [[ "$agent_dir" == "$PUBLISHER_PROJECT_ROOT" || "$agent_dir" == "$PUBLISHER_PROJECT_ROOT"/* ]]; then
+      fail "publisher MOTO_AGENT_STATUS_DIR must be outside the configured project root: $agent_dir"
+    fi
+    if [[ -n "$agent_group" ]]; then
+      [[ "$agent_group" =~ ^[0-9]+$ && "$agent_group" != "0" ]] || fail "publisher MOTO_AGENT_STATUS_GROUP must be a numeric non-zero GID when configured"
+    fi
+    if path_has_symlink_component "$agent_dir"; then
+      fail "publisher agent status directory must not contain symlink components: $agent_dir"
+    fi
+    if [[ "$check_files" -eq 1 ]]; then
+      [[ -d "$agent_dir" && ! -L "$agent_dir" ]] || fail "publisher agent status directory is missing: $agent_dir"
+    fi
+    if [[ -d "$agent_dir" && ! -L "$agent_dir" ]]; then
+      [[ "$(stat -c '%U' "$agent_dir")" == "$PUBLISHER_USER" ]] || fail "publisher agent status directory must be owned by $PUBLISHER_USER: $agent_dir"
+      if [[ -z "$agent_group" ]]; then
+        [[ "$(stat -c '%a' "$agent_dir")" == "700" ]] || fail "publisher owner-only MOTO_AGENT_STATUS_DIR must have mode 0700: $agent_dir"
+      else
+        [[ "$(stat -c '%a' "$agent_dir")" == "750" ]] || fail "publisher group-mode MOTO_AGENT_STATUS_DIR must have mode 0750: $agent_dir"
+        [[ "$(stat -c '%g' "$agent_dir")" == "$agent_group" ]] || fail "publisher group-mode MOTO_AGENT_STATUS_DIR must belong to group $agent_group: $agent_dir"
+      fi
+    fi
+  elif [[ -n "$agent_group" ]]; then
+    fail "publisher MOTO_AGENT_STATUS_GROUP requires MOTO_AGENT_STATUS_DIR"
+  fi
+  if [[ "$check_files" -eq 1 ]]; then
+    [[ -d "$bridge_dir" && ! -L "$bridge_dir" ]] || fail "publisher workspace bridge directory is missing: $bridge_dir"
+    [[ "$(stat -c '%a' "$bridge_dir")" == "750" ]] || fail "publisher workspace bridge directory must have mode 0750: $bridge_dir"
+    [[ "$(stat -c '%U' "$bridge_dir")" == "$PUBLISHER_USER" && "$(stat -c '%G' "$bridge_dir")" == "$WORKSPACE_METADATA_GROUP" ]] || fail "publisher workspace bridge directory must be owned by $PUBLISHER_USER:$WORKSPACE_METADATA_GROUP: $bridge_dir"
   fi
 }
 
@@ -614,14 +957,25 @@ resolve_requested_release() {
 validate_installed_units() {
   [[ -f "$UNIT_API" && ! -L "$UNIT_API" ]] || fail "API unit not installed or is symlink: $UNIT_API"
   [[ -f "$UNIT_COLLECTOR" && ! -L "$UNIT_COLLECTOR" ]] || fail "collector unit not installed or is symlink: $UNIT_COLLECTOR"
+  [[ -f "$UNIT_PUBLISHER" && ! -L "$UNIT_PUBLISHER" ]] || fail "publisher unit not installed or is symlink: $UNIT_PUBLISHER"
   [[ "$(stat -c '%u:%g' "$UNIT_API")" == "0:0" ]] || fail "API unit must be root-owned"
   [[ "$(stat -c '%u:%g' "$UNIT_COLLECTOR")" == "0:0" ]] || fail "collector unit must be root-owned"
+  [[ "$(stat -c '%u:%g' "$UNIT_PUBLISHER")" == "0:0" ]] || fail "publisher unit must be root-owned"
   for directive in NoNewPrivileges=yes PrivateTmp=yes ProtectSystem=strict ProtectHome=; do
     grep -q "^${directive}" "$UNIT_API" || fail "API unit missing $directive"
     grep -q "^${directive}" "$UNIT_COLLECTOR" || fail "collector unit missing $directive"
+    grep -q "^${directive}" "$UNIT_PUBLISHER" || fail "publisher unit missing $directive"
   done
   grep -q '^ProtectHome=yes' "$UNIT_API" || fail "API unit must use ProtectHome=yes"
   grep -q '^ProtectHome=yes' "$UNIT_COLLECTOR" || fail "collector base unit must use ProtectHome=yes"
+  grep -q '^ProtectHome=read-only' "$UNIT_PUBLISHER" || fail "publisher unit must restrict home to read-only"
+  grep -q '^PrivateNetwork=yes' "$UNIT_PUBLISHER" || fail "publisher unit must disable network access"
+  grep -q '^Environment=MOTO_WORKSPACE_REQUIRE_ISOLATION=1$' "$UNIT_PUBLISHER" || fail "publisher unit must require startup isolation"
+  grep -q '^CapabilityBoundingSet=CAP_SETGID CAP_SETPCAP$' "$UNIT_PUBLISHER" || fail "publisher unit must bound capabilities to CAP_SETGID CAP_SETPCAP"
+  grep -q '^AmbientCapabilities=CAP_SETGID CAP_SETPCAP$' "$UNIT_PUBLISHER" || fail "publisher unit must grant only transient CAP_SETGID CAP_SETPCAP"
+  if grep -q '^SupplementaryGroups=' "$UNIT_PUBLISHER"; then
+    fail "publisher unit must not rely on SupplementaryGroups= to remove user groups"
+  fi
   grep -q '^RestrictAddressFamilies=AF_UNIX' "$UNIT_COLLECTOR" || fail "collector unit must restrict address families"
   grep -q '^RuntimeDirectory=moto-dev-center' "$UNIT_COLLECTOR" || fail "collector unit missing RuntimeDirectory"
   grep -q '^RuntimeDirectoryMode=0750' "$UNIT_COLLECTOR" || fail "collector unit missing 0750 runtime mode"
@@ -635,23 +989,29 @@ validate_installed_units() {
   grep -q "^SupplementaryGroups=${SOCKET_GROUP}$" "$UNIT_API" || fail "API unit socket group mismatch"
   grep -q "^User=${COLLECTOR_USER}$" "$UNIT_COLLECTOR" || fail "collector unit user mismatch"
   grep -q "^Group=${SOCKET_GROUP}$" "$UNIT_COLLECTOR" || fail "collector unit socket group mismatch"
-  grep -q "^SupplementaryGroups=${AGENT_GROUP}$" "$UNIT_COLLECTOR" || fail "collector unit bridge group mismatch"
+  grep -q "^SupplementaryGroups=${WORKSPACE_METADATA_GROUP}$" "$UNIT_COLLECTOR" || fail "collector unit workspace bridge group mismatch"
+  grep -q "^User=${PUBLISHER_USER}$" "$UNIT_PUBLISHER" || fail "publisher unit user mismatch"
+  grep -q "^Group=${WORKSPACE_METADATA_GROUP}$" "$UNIT_PUBLISHER" || fail "publisher unit group mismatch"
+  grep -q "^ExecStart=${DEPLOY_ROOT}/current/bin/moto-workspace-publisher$" "$UNIT_PUBLISHER" || fail "publisher unit ExecStart mismatch"
   grep -q "^ExecStart=${DEPLOY_ROOT}/current/bin/moto-dev-center-api$" "$UNIT_API" || fail "API unit ExecStart mismatch"
   grep -q "^ExecStart=${DEPLOY_ROOT}/current/bin/moto-collector$" "$UNIT_COLLECTOR" || fail "collector unit ExecStart mismatch"
-  if grep -Eq '^User=root|^Group=root' "$UNIT_API" "$UNIT_COLLECTOR"; then
+  if grep -Eq '^User=root|^Group=root' "$UNIT_API" "$UNIT_COLLECTOR" "$UNIT_PUBLISHER"; then
     fail "production units must not run as root"
   fi
-  if grep -q 'docker.sock' "$UNIT_API" "$UNIT_COLLECTOR"; then
+  if grep -q 'docker.sock' "$UNIT_API" "$UNIT_COLLECTOR" "$UNIT_PUBLISHER"; then
     fail "production units must not reference a Docker socket"
   fi
-  if grep -Eq '^SupplementaryGroups=.*\bdocker\b|^Group=docker' "$UNIT_API" "$UNIT_COLLECTOR"; then
+  if grep -Eq '^SupplementaryGroups=.*\bdocker\b|^Group=docker' "$UNIT_API" "$UNIT_COLLECTOR" "$UNIT_PUBLISHER"; then
     fail "production units must not grant docker group membership"
+  fi
+  if grep -q "$AGENT_GROUP" "$UNIT_COLLECTOR"; then
+    fail "collector unit must not use raw agent bridge group in bridge mode"
   fi
 }
 
 validate_installed_env_files() {
   local path label label_path
-  for label_path in "API_ENV:$API_ENV" "COLLECTOR_ENV:$COLLECTOR_ENV"; do
+  for label_path in "API_ENV:$API_ENV" "COLLECTOR_ENV:$COLLECTOR_ENV" "PUBLISHER_ENV:$PUBLISHER_ENV"; do
     label="${label_path%%:*}"
     path="${label_path#*:}"
     [[ -f "$path" && ! -L "$path" ]] || fail "$label missing or symlink: $path"
@@ -709,13 +1069,14 @@ validate_integration_dropin() {
 
 
 render_unit() {
-  local template="$1" output="$2"
+  local template="$1" output="$2" current_path="${3:-$DEPLOY_ROOT/current}"
   local home value
   home="$(human_home)"
-  for value in "$DEPLOY_ROOT" "$ETC_DIR" "$RUNTIME_DIR" "$COLLECTOR_USER" "$API_USER" "$SOCKET_GROUP" "$AGENT_GROUP" "${home:-/nonexistent}"; do
+  for value in "$DEPLOY_ROOT" "$ETC_DIR" "$RUNTIME_DIR" "$COLLECTOR_USER" "$API_USER" "$SOCKET_GROUP" "$AGENT_GROUP" "$WORKSPACE_METADATA_GROUP" "$PUBLISHER_USER" "$current_path" "${home:-/nonexistent}"; do
     [[ "$value" != *$'\n'* && "$value" != *$'\r'* && "$value" != *'|'* && "$value" != *'&'* ]] || fail "unsafe unit template substitution value: $value"
   done
   sed \
+    -e "s|@DEPLOY_ROOT@/current|${current_path}|g" \
     -e "s|@DEPLOY_ROOT@|${DEPLOY_ROOT}|g" \
     -e "s|@ETC_DIR@|${ETC_DIR}|g" \
     -e "s|@RUNTIME_DIR@|${RUNTIME_DIR}|g" \
@@ -723,6 +1084,8 @@ render_unit() {
     -e "s|@API_USER@|${API_USER}|g" \
     -e "s|@SOCKET_GROUP@|${SOCKET_GROUP}|g" \
     -e "s|@AGENT_GROUP@|${AGENT_GROUP}|g" \
+    -e "s|@WORKSPACE_METADATA_GROUP@|${WORKSPACE_METADATA_GROUP}|g" \
+    -e "s|@PUBLISHER_USER@|${PUBLISHER_USER}|g" \
     -e "s|@USER_HOME@|${home:-/nonexistent}|g" \
     "$template" > "$output"
 }
@@ -730,17 +1093,37 @@ render_unit() {
 validate_existing_unit_paths() {
   [[ ! -L "$UNIT_API" ]] || fail "existing API unit must not be a symlink: $UNIT_API"
   [[ ! -L "$UNIT_COLLECTOR" ]] || fail "existing collector unit must not be a symlink: $UNIT_COLLECTOR"
+  [[ ! -L "$UNIT_PUBLISHER" ]] || fail "existing publisher unit must not be a symlink: $UNIT_PUBLISHER"
 }
 
 validate_unit_templates() {
-  local tmp_dir api_tmp collector_tmp
+  local tmp_dir api_tmp collector_tmp publisher_tmp
   tmp_dir="$(mktemp -d)"
   api_tmp="$tmp_dir/moto-dev-center-api.service"
   collector_tmp="$tmp_dir/moto-dev-center-collector.service"
+  publisher_tmp="$tmp_dir/moto-dev-center-workspace-publisher.service"
   render_unit "$SCRIPT_DIR/../systemd/moto-dev-center-api.service" "$api_tmp"
   render_unit "$SCRIPT_DIR/../systemd/moto-dev-center-collector.service" "$collector_tmp"
+  render_unit "$SCRIPT_DIR/../systemd/moto-dev-center-workspace-publisher.service" "$publisher_tmp"
   # Full systemd-analyze verification requires the activated ExecStart path and
   # runs transactionally after release activation (with rollback on failure).
+  rm -rf -- "$tmp_dir"
+}
+
+validate_units_for_release() {
+  local release_dir="$1" tmp_dir api_tmp collector_tmp publisher_tmp
+  command -v systemd-analyze >/dev/null 2>&1 || return 0
+  tmp_dir="$(mktemp -d)"
+  api_tmp="$tmp_dir/moto-dev-center-api.service"
+  collector_tmp="$tmp_dir/moto-dev-center-collector.service"
+  publisher_tmp="$tmp_dir/moto-dev-center-workspace-publisher.service"
+  render_unit "$SCRIPT_DIR/../systemd/moto-dev-center-api.service" "$api_tmp" "$release_dir"
+  render_unit "$SCRIPT_DIR/../systemd/moto-dev-center-collector.service" "$collector_tmp" "$release_dir"
+  render_unit "$SCRIPT_DIR/../systemd/moto-dev-center-workspace-publisher.service" "$publisher_tmp" "$release_dir"
+  if ! systemd-analyze verify "$api_tmp" "$collector_tmp" "$publisher_tmp"; then
+    rm -rf -- "$tmp_dir"
+    fail "systemd unit verification failed before activation"
+  fi
   rm -rf -- "$tmp_dir"
 }
 
@@ -780,7 +1163,7 @@ install_env_file_if_missing() {
   local path="$1" content="$2"
   if [[ -e "$path" || -L "$path" ]]; then
     [[ ! -L "$path" && -f "$path" ]] || fail "existing environment path must be a regular non-symlink file: $path"
-    [[ "$(stat -c '%u:%g' "$path")" == "0:0" ]] || fail "existing environment file must be root-owned: $path"
+    [[ "$(stat -c '%u' "$path")" == "$(id -u)" ]] || fail "existing environment file must be owned by the deploying user: $path"
     local mode
     mode="$(stat -c '%a' -- "$path")"
     [[ $(( 8#$mode & 8#022 )) -eq 0 ]] || fail "existing environment file must not be group/world writable: $path"
@@ -795,34 +1178,68 @@ install_env_file_if_missing() {
   tmp="$(mktemp --tmpdir="$ETC_DIR" .env.XXXXXX)"
   printf '%s\n' "$content" > "$tmp"
   chmod 0600 "$tmp"
-  if [[ "$path" == "$API_ENV" ]]; then TX_CREATED_ENV_API=1; else TX_CREATED_ENV_COLLECTOR=1; fi
+  if [[ "$path" == "$API_ENV" ]]; then TX_CREATED_ENV_API=1
+  elif [[ "$path" == "$COLLECTOR_ENV" ]]; then TX_CREATED_ENV_COLLECTOR=1
+  elif [[ "$path" == "$PUBLISHER_ENV" ]]; then TX_CREATED_ENV_PUBLISHER=1
+  fi
+  install -m 0644 -o 0 -g 0 "$tmp" "$path"
+  rm -f -- "$tmp"
+}
+
+write_root_env_file() {
+  local path="$1" content="$2" label="$3" existed=0
+  if [[ -e "$path" || -L "$path" ]]; then
+    existed=1
+    [[ ! -L "$path" && -f "$path" ]] || fail "$label must be a regular non-symlink file: $path"
+    [[ "$(stat -c '%u' "$path")" == "$(id -u)" ]] || fail "$label must be owned by the deploying user: $path"
+    local mode
+    mode="$(stat -c '%a' -- "$path")"
+    [[ $(( 8#$mode & 8#022 )) -eq 0 ]] || fail "$label must not be group/world writable: $path"
+  fi
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    info "[dry-run] update $path ($label)"
+    return 0
+  fi
+  local tmp
+  tmp="$(mktemp --tmpdir="$ETC_DIR" .env.XXXXXX)"
+  printf '%s\n' "$content" > "$tmp"
+  chmod 0600 "$tmp"
+  if [[ "$existed" -eq 0 ]]; then
+    if [[ "$path" == "$API_ENV" ]]; then TX_CREATED_ENV_API=1
+    elif [[ "$path" == "$COLLECTOR_ENV" ]]; then TX_CREATED_ENV_COLLECTOR=1
+    elif [[ "$path" == "$PUBLISHER_ENV" ]]; then TX_CREATED_ENV_PUBLISHER=1
+    fi
+  fi
   install -m 0644 -o 0 -g 0 "$tmp" "$path"
   rm -f -- "$tmp"
 }
 
 install_units() {
-  local tmp_dir api_tmp collector_tmp
+  local skip_verify="${1:-0}" tmp_dir api_tmp collector_tmp publisher_tmp
   tmp_dir="$(mktemp -d)"
   api_tmp="$tmp_dir/moto-dev-center-api.service"
   collector_tmp="$tmp_dir/moto-dev-center-collector.service"
+  publisher_tmp="$tmp_dir/moto-dev-center-workspace-publisher.service"
   render_unit "$SCRIPT_DIR/../systemd/moto-dev-center-api.service" "$api_tmp"
   render_unit "$SCRIPT_DIR/../systemd/moto-dev-center-collector.service" "$collector_tmp"
-  if command -v systemd-analyze >/dev/null 2>&1; then
+  render_unit "$SCRIPT_DIR/../systemd/moto-dev-center-workspace-publisher.service" "$publisher_tmp"
+  if [[ "$skip_verify" -ne 1 ]] && command -v systemd-analyze >/dev/null 2>&1; then
     # Keep all diagnostics/warnings visible; never suppress verification output.
-    if ! systemd-analyze verify "$api_tmp" "$collector_tmp"; then
+    if ! systemd-analyze verify "$api_tmp" "$collector_tmp" "$publisher_tmp"; then
       rm -rf -- "$tmp_dir"
       fail "systemd unit verification failed"
     fi
   fi
-  if [[ -L "$UNIT_API" || -L "$UNIT_COLLECTOR" ]]; then
+  if [[ -L "$UNIT_API" || -L "$UNIT_COLLECTOR" || -L "$UNIT_PUBLISHER" ]]; then
     rm -rf -- "$tmp_dir"
     fail "existing unit paths must not be symlinks"
   fi
   if [[ "$DRY_RUN" -eq 1 ]]; then
-    info "[dry-run] install $UNIT_API and $UNIT_COLLECTOR"
+    info "[dry-run] install $UNIT_API and $UNIT_COLLECTOR and $UNIT_PUBLISHER"
   else
     install -m 0644 -o 0 -g 0 "$api_tmp" "$UNIT_API"
     install -m 0644 -o 0 -g 0 "$collector_tmp" "$UNIT_COLLECTOR"
+    install -m 0644 -o 0 -g 0 "$publisher_tmp" "$UNIT_PUBLISHER"
   fi
   rm -rf -- "$tmp_dir"
 }
@@ -845,6 +1262,14 @@ status_summary() {
     echo "docker_enabled=$(env_value "$(cat "$COLLECTOR_ENV")" MOTO_DOCKER_ENABLED)"
     echo "project_roots=$(env_value "$(cat "$COLLECTOR_ENV")" MOTO_PROJECT_ROOTS)"
     echo "agent_status_dir=$(env_value "$(cat "$COLLECTOR_ENV")" MOTO_AGENT_STATUS_DIR)"
+    echo "workspace_metadata_dir=$(env_value "$(cat "$COLLECTOR_ENV")" MOTO_WORKSPACE_METADATA_DIR)"
+    echo "workspace_metadata_group=$(env_value "$(cat "$COLLECTOR_ENV")" MOTO_WORKSPACE_METADATA_GROUP)"
+    echo "workspace_metadata_owner_uid=$(env_value "$(cat "$COLLECTOR_ENV")" MOTO_WORKSPACE_METADATA_OWNER_UID)"
+  fi
+  if [[ -f "$PUBLISHER_ENV" ]]; then
+    echo "publisher_project_roots=$(env_value "$(cat "$PUBLISHER_ENV")" MOTO_PROJECT_ROOTS)"
+    echo "publisher_metadata_dir=$(env_value "$(cat "$PUBLISHER_ENV")" MOTO_WORKSPACE_METADATA_DIR)"
+    echo "publisher_agent_status_dir=$(env_value "$(cat "$PUBLISHER_ENV")" MOTO_AGENT_STATUS_DIR)"
   fi
   if [[ -e "$RUNTIME_DIR" ]]; then
     echo "runtime_dir_mode=$(stat -c '%a' "$RUNTIME_DIR") owner=$(stat -c '%U:%G' "$RUNTIME_DIR")"
@@ -852,7 +1277,10 @@ status_summary() {
   if [[ -S "$SOCKET_PATH" ]]; then
     echo "socket_mode=$(stat -c '%a' "$SOCKET_PATH") owner=$(stat -c '%U:%G' "$SOCKET_PATH")"
   fi
-  for unit in moto-dev-center-collector.service moto-dev-center-api.service; do
+  if [[ -e "$WORKSPACE_METADATA_DIR" ]]; then
+    echo "workspace_metadata_dir_mode=$(stat -c '%a' "$WORKSPACE_METADATA_DIR") owner=$(stat -c '%U:%G' "$WORKSPACE_METADATA_DIR")"
+  fi
+  for unit in moto-dev-center-collector.service moto-dev-center-api.service moto-dev-center-workspace-publisher.service; do
     if command -v systemctl >/dev/null 2>&1; then
       echo "unit_${unit}_enabled=$(systemctl is-enabled "$unit" 2>/dev/null || echo unknown)"
       echo "unit_${unit}_active=$(systemctl is-active "$unit" 2>/dev/null || echo unknown)"
@@ -864,7 +1292,7 @@ status_summary() {
 }
 
 verify_production() {
-  local release_dir api_content collector_content failures=0
+  local release_dir api_content collector_content publisher_content failures=0
   release_dir="$(resolve_requested_release)"
   validate_deploy_paths || failures=$((failures + 1))
   validate_service_config || failures=$((failures + 1))
@@ -872,17 +1300,21 @@ verify_production() {
   validate_installed_env_files || failures=$((failures + 1))
   [[ -f "$API_ENV" ]] || fail "missing installed API env: $API_ENV"
   [[ -f "$COLLECTOR_ENV" ]] || fail "missing installed collector env: $COLLECTOR_ENV"
+  [[ -f "$PUBLISHER_ENV" ]] || fail "missing installed publisher env: $PUBLISHER_ENV"
   api_content="$(cat "$API_ENV")"
   collector_content="$(cat "$COLLECTOR_ENV")"
+  publisher_content="$(cat "$PUBLISHER_ENV")"
   validate_api_env_content "$api_content" 1 || failures=$((failures + 1))
   validate_collector_env_content "$collector_content" 1 || failures=$((failures + 1))
+  validate_publisher_env_content "$publisher_content" 1 || failures=$((failures + 1))
   validate_integration_dropin "$collector_content" || failures=$((failures + 1))
   validate_installed_units || failures=$((failures + 1))
 
-  local api_bin collector_bin port
+  local api_bin collector_bin publisher_bin port
   api_bin="$DEPLOY_ROOT/current/bin/moto-dev-center-api"
   collector_bin="$DEPLOY_ROOT/current/bin/moto-collector"
-  [[ -x "$api_bin" && -x "$collector_bin" ]] || { echo "current release binaries missing" >&2; failures=$((failures + 1)); }
+  publisher_bin="$DEPLOY_ROOT/current/bin/moto-workspace-publisher"
+  [[ -x "$api_bin" && -x "$collector_bin" && -x "$publisher_bin" ]] || { echo "current release binaries missing" >&2; failures=$((failures + 1)); }
   port="$(env_value "$api_content" MOTO_DEV_CENTER_PORT)"
 
   local user
@@ -897,8 +1329,13 @@ verify_production() {
       echo "service user has forbidden docker group membership: $user" >&2; failures=$((failures + 1))
     fi
   done
-  if [[ "$API_USER" == "$COLLECTOR_USER" ]]; then
-    echo "API and collector must use distinct service users" >&2; failures=$((failures + 1))
+  if ! id -u "$PUBLISHER_USER" >/dev/null 2>&1; then
+    echo "missing workspace publisher user: $PUBLISHER_USER" >&2; failures=$((failures + 1))
+  elif [[ "$(id -u "$PUBLISHER_USER")" -eq 0 ]]; then
+    echo "workspace publisher must not be root: $PUBLISHER_USER" >&2; failures=$((failures + 1))
+  fi
+  if [[ "$API_USER" == "$COLLECTOR_USER" || "$PUBLISHER_USER" == "$API_USER" || "$PUBLISHER_USER" == "$COLLECTOR_USER" ]]; then
+    echo "API, collector, and publisher must use distinct running identities" >&2; failures=$((failures + 1))
   fi
   local socket_members agent_members
   socket_members="$(getent group "$SOCKET_GROUP" 2>/dev/null | cut -d: -f4 || true)"
@@ -947,8 +1384,29 @@ verify_production() {
     fi
   fi
 
+  if [[ ! -d "$WORKSPACE_METADATA_DIR" ]]; then
+    echo "workspace metadata bridge directory missing: $WORKSPACE_METADATA_DIR" >&2; failures=$((failures + 1))
+  else
+    [[ "$(stat -c '%a' "$WORKSPACE_METADATA_DIR")" == "750" ]] || { echo "workspace bridge directory must be 0750" >&2; failures=$((failures + 1)); }
+    [[ "$(stat -c '%U' "$WORKSPACE_METADATA_DIR")" == "$PUBLISHER_USER" ]] || { echo "workspace bridge owner must be $PUBLISHER_USER" >&2; failures=$((failures + 1)); }
+    [[ "$(stat -c '%G' "$WORKSPACE_METADATA_DIR")" == "$WORKSPACE_METADATA_GROUP" ]] || { echo "workspace bridge group must be $WORKSPACE_METADATA_GROUP" >&2; failures=$((failures + 1)); }
+    if [[ -e "$WORKSPACE_METADATA_DIR/snapshot.json" || -L "$WORKSPACE_METADATA_DIR/snapshot.json" ]]; then
+      [[ -f "$WORKSPACE_METADATA_DIR/snapshot.json" && ! -L "$WORKSPACE_METADATA_DIR/snapshot.json" ]] || { echo "workspace bridge snapshot must be a regular non-symlink file" >&2; failures=$((failures + 1)); }
+      if [[ -f "$WORKSPACE_METADATA_DIR/snapshot.json" && ! -L "$WORKSPACE_METADATA_DIR/snapshot.json" ]]; then
+        [[ "$(stat -c '%a' "$WORKSPACE_METADATA_DIR/snapshot.json")" == "640" ]] || { echo "workspace bridge snapshot must have mode 0640" >&2; failures=$((failures + 1)); }
+        [[ "$(stat -c '%U' "$WORKSPACE_METADATA_DIR/snapshot.json")" == "$PUBLISHER_USER" ]] || { echo "workspace bridge snapshot owner must be $PUBLISHER_USER" >&2; failures=$((failures + 1)); }
+        [[ "$(stat -c '%G' "$WORKSPACE_METADATA_DIR/snapshot.json")" == "$WORKSPACE_METADATA_GROUP" ]] || { echo "workspace bridge snapshot group must be $WORKSPACE_METADATA_GROUP" >&2; failures=$((failures + 1)); }
+      fi
+    fi
+  fi
+  if ! id -nG "$COLLECTOR_USER" 2>/dev/null | tr ' ' '\n' | grep -Fxq "$WORKSPACE_METADATA_GROUP"; then
+    echo "collector must be in workspace metadata bridge group $WORKSPACE_METADATA_GROUP" >&2; failures=$((failures + 1))
+  fi
+  if id -nG "$COLLECTOR_USER" 2>/dev/null | tr ' ' '\n' | grep -Fxq "$AGENT_GROUP"; then
+    echo "collector must not retain raw agent bridge group $AGENT_GROUP in workspace bridge mode" >&2; failures=$((failures + 1))
+  fi
   if command -v systemctl >/dev/null 2>&1; then
-    for unit in moto-dev-center-collector.service moto-dev-center-api.service; do
+    for unit in moto-dev-center-collector.service moto-dev-center-api.service moto-dev-center-workspace-publisher.service; do
       systemctl is-enabled --quiet "$unit" || { echo "unit is not enabled: $unit" >&2; failures=$((failures + 1)); }
       systemctl is-active --quiet "$unit" || { echo "unit is not active: $unit" >&2; failures=$((failures + 1)); }
     done
@@ -1012,6 +1470,10 @@ verify_production() {
   fi
   "$SCRIPT_DIR/access-manage.sh" verify --collector-user "$COLLECTOR_USER" --human-user "$HUMAN_USER" --bridge-group "$AGENT_GROUP" "${access_args[@]}" || failures=$((failures + 1))
 
+  bash "$SCRIPT_DIR/verify-publisher-isolation.sh" \
+    --publisher-user "$PUBLISHER_USER" \
+    --bridge-group "$WORKSPACE_METADATA_GROUP" || failures=$((failures + 1))
+
   if [[ "$failures" -ne 0 ]]; then
     fail "production verification failed with $failures issue(s)"
   fi
@@ -1019,23 +1481,33 @@ verify_production() {
 }
 
 do_validate() {
-  [[ "$SOURCE_ROOT_SET" -eq 0 ]] || fail "--source-root is only supported by install"
+  if [[ "$SOURCE_ROOT_SET" -eq 1 || "$ARTIFACT_ONLY" -eq 1 ]]; then
+    [[ "$SOURCE_ROOT_SET" -eq 1 ]] || fail "--artifact-only requires --source-root"
+    local source_release
+    source_release="$(resolve_source_release "$SOURCE_ROOT")"
+    validate_artifact_release "$source_release"
+    return 0
+  fi
   local release_dir api_content collector_content
   validate_deploy_paths
   validate_service_config
   release_dir="$(resolve_requested_release)"
   validate_env_path_existing "$API_ENV" "API environment file"
   validate_env_path_existing "$COLLECTOR_ENV" "collector environment file"
+  validate_env_path_existing "$PUBLISHER_ENV" "publisher environment file"
   if [[ -f "$API_ENV" ]]; then api_content="$(cat "$API_ENV")"; else api_content="$(api_env_content)"; fi
   if [[ -f "$COLLECTOR_ENV" ]]; then collector_content="$(cat "$COLLECTOR_ENV")"; else collector_content="$(collector_env_content)"; fi
+  local publisher_content
+  if [[ -f "$PUBLISHER_ENV" ]]; then publisher_content="$(migrate_publisher_env_content "$(cat "$PUBLISHER_ENV")")"; else publisher_content="$(publisher_env_content)"; fi
   validate_release_dir "$release_dir"
   validate_api_env_content "$api_content" 0
   validate_collector_env_content "$collector_content" 0
+  validate_publisher_env_content "$publisher_content" 0
   validate_integration_dropin "$collector_content"
   info "configuration validation passed"
 }
-
 do_install() {
+  [[ "$ARTIFACT_ONLY" -eq 0 ]] || fail "--artifact-only is only valid with validate"
   require_root
   validate_deploy_paths
   validate_service_config
@@ -1053,15 +1525,19 @@ do_install() {
   fi
   validate_env_path_existing "$API_ENV" "API environment file"
   validate_env_path_existing "$COLLECTOR_ENV" "collector environment file"
+  validate_env_path_existing "$PUBLISHER_ENV" "publisher environment file"
   if [[ -f "$API_ENV" ]]; then api_content="$(cat "$API_ENV")"; else api_content="$(api_env_content)"; fi
   if [[ -f "$COLLECTOR_ENV" ]]; then collector_content="$(cat "$COLLECTOR_ENV")"; else collector_content="$(collector_env_content)"; fi
+  local publisher_content
+  if [[ -f "$PUBLISHER_ENV" ]]; then publisher_content="$(migrate_publisher_env_content "$(cat "$PUBLISHER_ENV")")"; else publisher_content="$(publisher_env_content)"; fi
   validate_api_env_content "$api_content" 0
   validate_collector_env_content "$collector_content" 0
+  validate_publisher_env_content "$publisher_content" 0
   validate_integration_dropin "$collector_content"
   validate_existing_unit_paths
   validate_unit_templates
   if [[ ! -f "$COLLECTOR_ENV" ]]; then
-    info "initial collector configuration is system-monitoring-only (project roots and Pi bridge unconfigured, Docker disabled)"
+    info "collector direct workspace sources remain system-monitoring-only (blank roots/Pi); publisher bridge configured"
   fi
 
   if [[ "$DRY_RUN" -eq 1 ]]; then
@@ -1084,26 +1560,32 @@ do_install() {
   fi
   ensure_group "$SOCKET_GROUP"
   ensure_group "$AGENT_GROUP"
+  ensure_group "$WORKSPACE_METADATA_GROUP"
   ensure_group "$API_USER"
   ensure_user "$COLLECTOR_USER" "$SOCKET_GROUP"
   ensure_user "$API_USER" "$API_USER"
   run_or_print usermod -g "$SOCKET_GROUP" "$COLLECTOR_USER"
   run_or_print usermod -aG "$SOCKET_GROUP" "$API_USER"
-  run_or_print usermod -aG "$AGENT_GROUP" "$COLLECTOR_USER"
+  run_or_print usermod -aG "$WORKSPACE_METADATA_GROUP" "$COLLECTOR_USER"
   run_or_print install -d -m 0750 -o "$COLLECTOR_USER" -g "$SOCKET_GROUP" "$RUNTIME_DIR"
+  if [[ ! -e "$WORKSPACE_METADATA_DIR" && ! -L "$WORKSPACE_METADATA_DIR" ]]; then
+    TX_CREATED_WORKSPACE_METADATA_DIR=1
+  fi
+  run_or_print install -d -m 0750 -o "$PUBLISHER_USER" -g "$WORKSPACE_METADATA_GROUP" "$WORKSPACE_METADATA_DIR"
   install_env_file_if_missing "$API_ENV" "$api_content"
   install_env_file_if_missing "$COLLECTOR_ENV" "$collector_content"
+  install_env_file_if_missing "$PUBLISHER_ENV" "$publisher_content"
   activate_release "$release_dir"
   install_units
   if [[ "$NO_START" -ne 1 && "$DRY_RUN" -ne 1 ]]; then
     command -v systemctl >/dev/null 2>&1 || fail "systemctl is required to enable services"
     systemctl daemon-reload
-    systemctl enable --now moto-dev-center-collector.service moto-dev-center-api.service
+    systemctl enable --now moto-dev-center-collector.service moto-dev-center-api.service moto-dev-center-workspace-publisher.service
   elif [[ "$DRY_RUN" -eq 1 ]]; then
     if [[ "$NO_START" -eq 1 ]]; then
       info "[dry-run] --no-start: skip systemctl daemon-reload/enable/start"
     else
-      info "[dry-run] systemctl daemon-reload; systemctl enable --now moto-dev-center-collector.service moto-dev-center-api.service"
+      info "[dry-run] systemctl daemon-reload; systemctl enable --now moto-dev-center-collector.service moto-dev-center-api.service moto-dev-center-workspace-publisher.service"
     fi
   fi
   if [[ "$DRY_RUN" -eq 1 ]]; then
@@ -1115,41 +1597,91 @@ do_install() {
 }
 
 do_upgrade() {
-  [[ "$SOURCE_ROOT_SET" -eq 0 ]] || fail "--source-root is only supported by install"
+  [[ "$ARTIFACT_ONLY" -eq 0 ]] || fail "--artifact-only is only valid with validate"
   require_root
   validate_deploy_paths
   validate_service_config
-  local release_dir api_content collector_content
-  release_dir="$(resolve_requested_release)"
+  local release_dir source_release="" api_content collector_content publisher_content
   [[ -f "$API_ENV" ]] || fail "not installed: missing $API_ENV"
   [[ -f "$COLLECTOR_ENV" ]] || fail "not installed: missing $COLLECTOR_ENV"
   validate_env_path_existing "$API_ENV" "API environment file"
   validate_env_path_existing "$COLLECTOR_ENV" "collector environment file"
+  validate_env_path_existing "$PUBLISHER_ENV" "publisher environment file"
+  if [[ "$SOURCE_ROOT_SET" -eq 1 ]]; then
+    source_release="$(resolve_source_release "$SOURCE_ROOT")"
+    validate_release_structure "$source_release"
+    release_dir="$DEPLOY_ROOT/releases/$(basename -- "$source_release")"
+    if [[ -e "$release_dir" || -L "$release_dir" ]]; then
+      fail "release already installed at $release_dir; use rollback or a distinct new release"
+    fi
+  else
+    release_dir="$(resolve_requested_release)"
+    validate_release_dir "$release_dir"
+  fi
   api_content="$(cat "$API_ENV")"
-  collector_content="$(cat "$COLLECTOR_ENV")"
-  validate_release_dir "$release_dir"
+  collector_content="$(migrate_collector_env_content "$(cat "$COLLECTOR_ENV")")"
+  if [[ -f "$PUBLISHER_ENV" ]]; then publisher_content="$(migrate_publisher_env_content "$(cat "$PUBLISHER_ENV")")"; else publisher_content="$(publisher_env_content)"; fi
   validate_api_env_content "$api_content" 0
   validate_collector_env_content "$collector_content" 0
+  validate_publisher_env_content "$publisher_content" 0
   validate_integration_dropin "$collector_content"
   validate_existing_unit_paths
   validate_unit_templates
-  if [[ "$DRY_RUN" -ne 1 ]]; then begin_install_tx; fi
-  activate_release "$release_dir"
-  install_units
-  if [[ "$NO_START" -ne 1 ]]; then
-    if [[ "$DRY_RUN" -eq 1 ]]; then
-      info "[dry-run] systemctl daemon-reload; systemctl restart moto-dev-center-collector.service moto-dev-center-api.service"
+
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    if [[ "$SOURCE_ROOT_SET" -eq 1 ]]; then
+      info "[dry-run] stage unprivileged packaged release $source_release root-owned into $release_dir"
+      info "[dry-run] validate staged release assets/checksums/binary compatibility before activation"
     else
-      systemctl daemon-reload
-      systemctl restart moto-dev-center-collector.service moto-dev-center-api.service
+      info "[dry-run] validate release $release_dir before activation"
     fi
+    info "[dry-run] migrate collector/publisher env with managed bridge/isolation keys (preserve existing keys)"
+    info "[dry-run] verify rendered units for $release_dir with systemd-analyze before activation"
+    info "[dry-run] atomically activate $(basename -- "$release_dir") only after validation passes"
+    if [[ "$NO_START" -ne 1 ]]; then
+      info "[dry-run] systemctl daemon-reload; systemctl restart moto-dev-center-collector.service moto-dev-center-api.service moto-dev-center-workspace-publisher.service"
+    fi
+    info "dry-run upgrade complete for $(basename -- "$release_dir")"
+    return 0
   fi
-  if [[ "$DRY_RUN" -ne 1 ]]; then mark_install_tx_success; fi
+
+  begin_install_tx
+  if [[ "$SOURCE_ROOT_SET" -eq 1 ]]; then
+    stage_source_release "$source_release"
+    release_dir="$STAGED_RELEASE_DIR"
+  fi
+  validate_release_dir "$release_dir"
+  ensure_group "$WORKSPACE_METADATA_GROUP"
+  run_or_print usermod -aG "$WORKSPACE_METADATA_GROUP" "$COLLECTOR_USER"
+  if id -nG "$COLLECTOR_USER" 2>/dev/null | tr ' ' '\n' | grep -Fxq "$AGENT_GROUP"; then
+    run_or_print usermod -rG "$AGENT_GROUP" "$COLLECTOR_USER" || true
+  fi
+  if [[ ! -e "$WORKSPACE_METADATA_DIR" && ! -L "$WORKSPACE_METADATA_DIR" ]]; then
+    TX_CREATED_WORKSPACE_METADATA_DIR=1
+  fi
+  install -d -m 0750 -o "$PUBLISHER_USER" -g "$WORKSPACE_METADATA_GROUP" "$WORKSPACE_METADATA_DIR"
+  # Bridge/isolation keys are added additively while preserving existing operator keys.
+  write_root_env_file "$COLLECTOR_ENV" "$collector_content" "collector environment file"
+  write_root_env_file "$PUBLISHER_ENV" "$publisher_content" "publisher environment file"
+  # Validate all rendered units against the staged release before touching current.
+  validate_units_for_release "$release_dir"
+  activate_release "$release_dir"
+  install_units 1
+  if [[ "$NO_START" -ne 1 ]]; then
+    capture_service_state_for_upgrade
+    TX_SERVICE_STATE_MODIFIED=1
+    systemctl daemon-reload
+    if [[ "$TX_PREV_COLLECTOR_ENABLED" -eq 1 && "$TX_PREV_API_ENABLED" -eq 1 ]]; then
+      systemctl enable moto-dev-center-workspace-publisher.service
+    fi
+    systemctl restart moto-dev-center-collector.service moto-dev-center-api.service moto-dev-center-workspace-publisher.service
+  fi
+  mark_install_tx_success
   info "upgrade complete to $(basename -- "$release_dir"); previous releases retained"
 }
-
 do_rollback() {
-  [[ "$SOURCE_ROOT_SET" -eq 0 ]] || fail "--source-root is only supported by install"
+  [[ "$ARTIFACT_ONLY" -eq 0 ]] || fail "--artifact-only is only valid with validate"
+  [[ "$SOURCE_ROOT_SET" -eq 0 ]] || fail "--source-root is not supported by rollback"
   require_root
   validate_deploy_paths
   validate_service_config
@@ -1167,24 +1699,61 @@ do_rollback() {
     done < <(find "$DEPLOY_ROOT/releases" -mindepth 1 -maxdepth 1 -type d ! -name '.*' -printf '%T@ %f\n' 2>/dev/null | sort -rn | awk '{print $2}')
   fi
   [[ -n "$target" && -d "$target" ]] || fail "no retained rollback release found"
-  validate_release_dir "$target"
-  local api_content collector_content
+  local target_has_publisher=0
+  if [[ -x "$target/bin/moto-workspace-publisher" ]]; then target_has_publisher=1; fi
+  if [[ "$target_has_publisher" -eq 1 ]]; then
+    validate_release_dir "$target"
+  else
+    validate_release_dir "$target" 1
+  fi
+  local api_content collector_content publisher_content collector_validation_content
   [[ -f "$API_ENV" ]] && api_content="$(cat "$API_ENV")" || api_content="$(api_env_content)"
   [[ -f "$COLLECTOR_ENV" ]] && collector_content="$(cat "$COLLECTOR_ENV")" || collector_content="$(collector_env_content)"
+  collector_validation_content="$collector_content"
+  if [[ "$target_has_publisher" -eq 1 ]]; then
+    collector_validation_content="$(migrate_collector_env_content "$collector_content")"
+  elif [[ -z "$(env_value "$collector_content" MOTO_WORKSPACE_METADATA_DIR)" ]]; then
+    collector_validation_content="$(migrate_collector_env_content "$collector_content")"
+  fi
+  if [[ -f "$PUBLISHER_ENV" ]]; then publisher_content="$(cat "$PUBLISHER_ENV")"; else publisher_content="$(publisher_env_content)"; fi
   validate_api_env_content "$api_content" 0
-  validate_collector_env_content "$collector_content" 0
+  validate_collector_env_content "$collector_validation_content" 0
+  if [[ "$target_has_publisher" -eq 1 ]]; then
+    validate_publisher_env_content "$publisher_content" 0
+  fi
+  if [[ "$target_has_publisher" -eq 0 ]]; then
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+      info "[dry-run] stop and disable moto-dev-center-workspace-publisher.service for legacy system-only release"
+    elif [[ "$NO_START" -eq 1 ]]; then
+      info "no-start: skipping publisher stop/disable for legacy system-only rollback"
+    else
+      if command -v systemctl >/dev/null 2>&1; then
+        systemctl disable --now moto-dev-center-workspace-publisher.service 2>/dev/null || true
+      fi
+    fi
+  fi
   activate_release "$target"
   if [[ "$NO_START" -ne 1 ]]; then
     if [[ "$DRY_RUN" -eq 1 ]]; then
-      info "[dry-run] systemctl restart moto-dev-center-collector.service moto-dev-center-api.service"
+      if [[ "$target_has_publisher" -eq 1 ]]; then
+        info "[dry-run] systemctl daemon-reload; systemctl restart moto-dev-center-collector.service moto-dev-center-api.service moto-dev-center-workspace-publisher.service"
+      else
+        info "[dry-run] systemctl daemon-reload; systemctl restart moto-dev-center-collector.service moto-dev-center-api.service"
+      fi
     else
       systemctl daemon-reload
       systemctl restart moto-dev-center-collector.service moto-dev-center-api.service
+      if [[ "$target_has_publisher" -eq 1 ]]; then
+        systemctl restart moto-dev-center-workspace-publisher.service
+      fi
     fi
   fi
-  info "rollback complete to $(basename -- "$target")"
+  if [[ "$target_has_publisher" -eq 0 ]]; then
+    info "rollback complete to $(basename -- "$target") (legacy system-only release; workspace publisher disabled, workspace metadata unavailable)"
+  else
+    info "rollback complete to $(basename -- "$target")"
+  fi
 }
-
 replace_env_key() {
   local content="$1" key="$2" value="$3"
   if grep -q "^${key}=" <<<"$content"; then
@@ -1298,9 +1867,10 @@ do_uninstall() {
     info "[dry-run] stop/disable and remove deployment units only; preserve releases/env/accounts unless explicitly requested"
   else
     if command -v systemctl >/dev/null 2>&1; then
-      systemctl disable --now moto-dev-center-api.service moto-dev-center-collector.service 2>/dev/null || true
+      systemctl disable --now moto-dev-center-workspace-publisher.service moto-dev-center-api.service moto-dev-center-collector.service 2>/dev/null || true
     fi
-    rm -f -- "$UNIT_API" "$UNIT_COLLECTOR"
+    rm -f -- "$UNIT_API" "$UNIT_COLLECTOR" "$UNIT_PUBLISHER"
+    rmdir "$WORKSPACE_METADATA_DIR" >/dev/null 2>&1 || true
     if command -v systemctl >/dev/null 2>&1; then systemctl daemon-reload || true; fi
   fi
   if [[ "$PURGE_RELEASE_ROOT" -eq 1 ]]; then
@@ -1316,6 +1886,7 @@ do_uninstall() {
     run_or_print groupdel "$API_USER"
     run_or_print groupdel "$SOCKET_GROUP"
     run_or_print groupdel "$AGENT_GROUP"
+    run_or_print groupdel "$WORKSPACE_METADATA_GROUP"
   fi
   info "uninstall complete; repositories, DevContainers, /srv/pi, ACLs, and Tailscale config were not modified"
 }

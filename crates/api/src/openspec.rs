@@ -5,6 +5,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use moto_dev_center_core::{
     CollectorConnectivity, OpenSpecSnapshot, OpenSpecStatusResponse, SnapshotFreshness,
+    WorkspaceMetadataStatus,
 };
 use tokio::sync::RwLock;
 use tokio::task::JoinHandle;
@@ -18,6 +19,7 @@ struct OpenSpecCacheState {
     last_success_at: Option<SystemTime>,
     last_error: Option<String>,
     snapshot: Option<OpenSpecSnapshot>,
+    workspace_metadata: Option<WorkspaceMetadataStatus>,
 }
 
 /// Shared in-memory cache of the latest collector OpenSpec snapshot.
@@ -74,6 +76,7 @@ impl OpenSpecCache {
             freshness,
             snapshot_age_seconds,
             snapshot: state.snapshot.clone(),
+            workspace_metadata: state.workspace_metadata.clone(),
         }
     }
 
@@ -90,6 +93,36 @@ impl OpenSpecCache {
         state.last_success_at = Some(now);
         state.last_error = None;
         state.snapshot = Some(snapshot);
+        state.workspace_metadata = None;
+    }
+
+    /// Record a successful refresh with additive workspace publisher status.
+    pub async fn record_success_with_status_at(
+        &self,
+        snapshot: OpenSpecSnapshot,
+        workspace_metadata: Option<WorkspaceMetadataStatus>,
+        now: SystemTime,
+    ) {
+        let mut state = self.inner.write().await;
+        state.connected = true;
+        state.last_attempt_at = Some(now);
+        state.last_success_at = Some(now);
+        state.last_error = None;
+        state.snapshot = Some(snapshot);
+        state.workspace_metadata = workspace_metadata;
+    }
+
+    /// Record a connected collector reporting workspace metadata unavailable.
+    pub async fn record_metadata_unavailable_at(
+        &self,
+        workspace_metadata: WorkspaceMetadataStatus,
+        now: SystemTime,
+    ) {
+        let mut state = self.inner.write().await;
+        state.connected = true;
+        state.last_attempt_at = Some(now);
+        state.last_error = None;
+        state.workspace_metadata = Some(workspace_metadata);
     }
 
     /// Record a failed OpenSpec refresh using the current system time.
@@ -108,17 +141,31 @@ impl OpenSpecCache {
 
 /// Perform one OpenSpec refresh attempt and update the cache and logs.
 pub async fn refresh_openspec_once(client: &CollectorClient, cache: &OpenSpecCache) {
-    let result = client.fetch_openspec().await;
+    let result = client.fetch_openspec_with_status().await;
     let now = SystemTime::now();
     match result {
-        Ok(snapshot) => {
+        Ok(domain) => {
+            let Some(snapshot) = domain.snapshot else {
+                if let Some(workspace_metadata) = domain.workspace_metadata {
+                    cache
+                        .record_metadata_unavailable_at(workspace_metadata, now)
+                        .await;
+                    return;
+                }
+                cache
+                    .record_failure_at("workspace metadata unavailable", now)
+                    .await;
+                return;
+            };
             tracing::info!(
                 environment = ?snapshot.environment,
                 changes = snapshot.changes.len(),
                 truncated = snapshot.truncated,
                 "collector OpenSpec snapshot refreshed"
             );
-            cache.record_success_at(snapshot, now).await;
+            cache
+                .record_success_with_status_at(snapshot, domain.workspace_metadata, now)
+                .await;
         }
         Err(error) => {
             let message = error.to_string();
@@ -262,5 +309,71 @@ mod tests {
         assert_eq!(status.freshness, SnapshotFreshness::Stale);
         assert_eq!(status.snapshot_age_seconds, Some(6));
         assert!(status.snapshot.is_some());
+    }
+}
+
+#[cfg(test)]
+mod additive_workspace_metadata_tests {
+    use super::*;
+    use moto_dev_center_core::{
+        CollectionEnvironment, SnapshotFreshness, WorkspaceDomainName, WorkspaceDomainState,
+        WorkspaceDomainStatus, WorkspaceMetadataSource, WorkspaceMetadataStatus,
+    };
+    use std::time::{Duration, UNIX_EPOCH};
+
+    fn sample() -> OpenSpecSnapshot {
+        OpenSpecSnapshot {
+            collected_at_unix_ms: 1_000,
+            environment: CollectionEnvironment::Host,
+            changes: Vec::new(),
+            truncated: false,
+        }
+    }
+
+    fn status(freshness: SnapshotFreshness, error: Option<&str>) -> WorkspaceMetadataStatus {
+        WorkspaceMetadataStatus {
+            source: WorkspaceMetadataSource::Bridge,
+            freshness,
+            published_at_unix_ms: Some(1_000),
+            snapshot_age_seconds: Some(1),
+            sequence: Some(1),
+            publisher_version: Some("0.1.0".to_owned()),
+            partial: false,
+            truncated: false,
+            error: error.map(str::to_owned),
+            domains: vec![WorkspaceDomainState {
+                domain: WorkspaceDomainName::Projects,
+                status: WorkspaceDomainStatus::Available,
+                truncated: false,
+                error: None,
+            }],
+        }
+    }
+
+    #[tokio::test]
+    async fn preserves_additive_status_and_unavailable_without_replacing_snapshot() {
+        let cache = OpenSpecCache::new(Duration::from_secs(30));
+        let now = UNIX_EPOCH + Duration::from_secs(1_000);
+        let healthy = status(SnapshotFreshness::Fresh, None);
+        cache
+            .record_success_with_status_at(sample(), Some(healthy.clone()), now)
+            .await;
+        let response = cache.status_at(now).await;
+        assert_eq!(response.workspace_metadata, Some(healthy));
+        assert!(response.snapshot.is_some());
+
+        let unavailable = status(
+            SnapshotFreshness::Unavailable,
+            Some("publisher unavailable"),
+        );
+        cache
+            .record_metadata_unavailable_at(unavailable.clone(), now + Duration::from_secs(1))
+            .await;
+        let response = cache.status_at(now + Duration::from_secs(2)).await;
+        assert!(response.collector.connected);
+        assert!(response.snapshot.is_some());
+        assert_eq!(response.workspace_metadata, Some(unavailable));
+        let _: Option<OpenSpecSnapshot> = response.snapshot;
+        let _: OpenSpecStatusResponse = response;
     }
 }

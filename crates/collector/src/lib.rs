@@ -22,13 +22,17 @@ pub mod protocol;
 pub mod server;
 pub mod system;
 
-pub use agents::{AgentMonitoringConfig, AgentMonitoringError, collect_agents, collect_agents_at};
+pub use agents::{
+    AgentMonitoringConfig, AgentMonitoringError, collect_agents, collect_agents_at,
+    collect_agents_outcome, collect_agents_outcome_at,
+};
 pub use config::{
     Config, ConfigError, DiscoveryLimits, DockerConfig, SharedServiceMapping, SocketAccessConfig,
-    SystemConfig, SystemSourcePaths,
+    SystemConfig, SystemSourcePaths, WorkspaceMetadataConfig,
 };
 pub use discovery::{
     DiscoveryError, ProjectDiscoveryConfig, classify_remote_url, collect_projects,
+    collect_projects_outcome, collect_projects_outcome_at,
 };
 pub use docker::{collect_containers, collect_containers_at};
 pub use host::{
@@ -38,6 +42,7 @@ pub use host::{
 pub use logging::init_tracing;
 pub use openspec::{
     OpenSpecCollectionConfig, OpenSpecCollectionError, collect_openspec, collect_openspec_at,
+    collect_openspec_outcome, collect_openspec_outcome_at,
 };
 pub use server::{CollectorServer, ServerConfig, ServerError};
 pub use system::collect_system;
