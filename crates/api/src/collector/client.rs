@@ -7,10 +7,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use moto_dev_center_core::{
-    AgentMonitoringSnapshot, ContainerSnapshot, HostSnapshot, MAX_REQUEST_BYTES,
-    MAX_RESPONSE_BYTES, OpenSpecSnapshot, PROTOCOL_VERSION, ProjectDiscoverySnapshot,
-    ProtocolErrorCode, ProtocolMethod, ProtocolRequest, ProtocolResponse, ProtocolResult,
-    SystemSnapshot, WorkspaceMetadataStatus,
+    AgentMonitoringSnapshot, ContainerSnapshot, DockerMetadataStatus, HostSnapshot,
+    MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, OpenSpecSnapshot, PROTOCOL_VERSION,
+    ProjectDiscoverySnapshot, ProtocolErrorCode, ProtocolMethod, ProtocolRequest, ProtocolResponse,
+    ProtocolResult, SystemSnapshot, WorkspaceMetadataStatus,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
@@ -75,6 +75,15 @@ pub struct WorkspaceDomainResponse<T> {
     pub workspace_metadata: Option<WorkspaceMetadataStatus>,
 }
 
+/// Container fetch result including additive Docker metadata bridge status.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContainerDomainResponse {
+    /// Container snapshot when available.
+    pub snapshot: Option<ContainerSnapshot>,
+    /// Additive Docker metadata source/freshness status.
+    pub docker_metadata: Option<DockerMetadataStatus>,
+}
+
 /// Client that requests host snapshots from the collector over a Unix socket.
 #[derive(Clone)]
 pub struct CollectorClient {
@@ -135,6 +144,21 @@ impl CollectorClient {
     /// Fetch one Docker container snapshot using protocol version 1.
     pub async fn fetch_containers(&self) -> Result<ContainerSnapshot, CollectorClientError> {
         match tokio::time::timeout(self.request_timeout, self.fetch_containers_inner()).await {
+            Ok(result) => result,
+            Err(_) => Err(CollectorClientError::Timeout),
+        }
+    }
+
+    /// Fetch one Docker container snapshot with additive bridge metadata status.
+    pub async fn fetch_containers_with_status(
+        &self,
+    ) -> Result<ContainerDomainResponse, CollectorClientError> {
+        match tokio::time::timeout(
+            self.request_timeout,
+            self.fetch_containers_with_status_inner(),
+        )
+        .await
+        {
             Ok(result) => result,
             Err(_) => Err(CollectorClientError::Timeout),
         }
@@ -297,15 +321,36 @@ impl CollectorClient {
     }
 
     async fn fetch_containers_inner(&self) -> Result<ContainerSnapshot, CollectorClientError> {
+        self.fetch_containers_with_status_inner()
+            .await?
+            .snapshot
+            .ok_or_else(|| {
+                CollectorClientError::InvalidResponse(
+                    "protocol response did not include a container snapshot".to_owned(),
+                )
+            })
+    }
+
+    async fn fetch_containers_with_status_inner(
+        &self,
+    ) -> Result<ContainerDomainResponse, CollectorClientError> {
         let response = self.request(ProtocolMethod::GetContainers).await?;
         match response.result {
             ProtocolResult::Ok {
-                containers: Some(containers),
+                containers,
+                docker_metadata,
                 ..
-            } => Ok(*containers),
-            ProtocolResult::Ok { .. } => Err(CollectorClientError::InvalidResponse(
-                "protocol response did not include a container snapshot".to_owned(),
-            )),
+            } => {
+                if containers.is_none() && docker_metadata.is_none() {
+                    return Err(CollectorClientError::InvalidResponse(
+                        "protocol response did not include a container snapshot".to_owned(),
+                    ));
+                }
+                Ok(ContainerDomainResponse {
+                    snapshot: containers.map(|value| *value),
+                    docker_metadata,
+                })
+            }
             ProtocolResult::Error { code, message } => {
                 Err(CollectorClientError::Protocol { code, message })
             }

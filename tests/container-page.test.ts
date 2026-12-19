@@ -22,6 +22,12 @@ describe("Containers page degraded states", () => {
     expect(source).toContain("Collector disconnected");
     expect(source).toContain("Stale Docker snapshot");
     expect(source).toContain("truncated");
+    expect(source).toContain("Docker metadata stale");
+    expect(source).toContain("Docker metadata partial");
+    expect(source).toContain("Running containers");
+    expect(source).toContain("Stopped containers");
+    expect(source).toContain("Port data not reported");
+    expect(source).toContain("Collected lower bound");
   });
 });
 
@@ -43,6 +49,7 @@ describe("Containers page read-only controls", () => {
       "View environment",
       "View mounts",
       "View secrets",
+      "Bind address",
     ]) {
       expect(source).not.toContain(forbidden);
     }

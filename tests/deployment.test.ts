@@ -235,6 +235,8 @@ function packageRelease(root: string, version: string, commit: string, activate 
     compatibleStub(),
     "--publisher-bin",
     compatibleStub(),
+    "--docker-publisher-bin",
+    compatibleStub(),
     "--static-dir",
     path.join(root, "web-build"),
     "--version",
@@ -315,6 +317,8 @@ describe("production packaging and compatibility", () => {
       compatibleStub(),
       "--publisher-bin",
       compatibleStub(),
+      "--docker-publisher-bin",
+      compatibleStub(),
       "--static-dir",
       path.join(root, "web-build"),
       "--version",
@@ -352,6 +356,8 @@ describe("production packaging and compatibility", () => {
       "--collector-bin",
       compatibleStub(),
       "--publisher-bin",
+      compatibleStub(),
+      "--docker-publisher-bin",
       compatibleStub(),
       "--static-dir",
       path.join(root, "web-build"),
@@ -980,6 +986,14 @@ describe("systemd and Docker isolation assets", () => {
       path.join(REPO_ROOT, "deploy/systemd/api.env.example"),
       "utf8"
     );
+    const dockerUnit = fs.readFileSync(
+      path.join(REPO_ROOT, "deploy/systemd/moto-dev-center-docker-publisher.service"),
+      "utf8"
+    );
+    const dockerEnv = fs.readFileSync(
+      path.join(REPO_ROOT, "deploy/systemd/docker-publisher.env.example"),
+      "utf8"
+    );
 
     for (const unit of [collectorUnit, apiUnit]) {
       expect(unit).toContain("NoNewPrivileges=yes");
@@ -1012,6 +1026,27 @@ describe("systemd and Docker isolation assets", () => {
     expect(collectorEnv).toContain("MOTO_COLLECTOR_SOCKET_MODE=0660");
     expect(collectorEnv).toContain("MOTO_DOCKER_ENABLED=false");
     expect(collectorEnv).toContain("MOTO_PROJECT_ROOTS=\n");
+    expect(dockerUnit).toContain("User=@DOCKER_PUBLISHER_USER@");
+    expect(dockerUnit).toContain("Group=@DOCKER_BRIDGE_GROUP@");
+    expect(dockerUnit).toContain("SupplementaryGroups=docker");
+    expect(dockerUnit).toContain("ExecStart=@DEPLOY_ROOT@/current/bin/moto-docker-publisher");
+    expect(dockerUnit).toContain("Environment=MOTO_DOCKER_REQUIRE_ISOLATION=1");
+    expect(dockerUnit).toContain("ProtectHome=yes");
+    expect(dockerUnit).toContain("ProtectSystem=strict");
+    expect(dockerUnit).toContain("PrivateNetwork=yes");
+    expect(dockerUnit).toContain("RestrictAddressFamilies=AF_UNIX");
+    expect(dockerUnit).toContain("NoNewPrivileges=yes");
+    expect(dockerUnit).toContain("CapabilityBoundingSet=");
+    expect(dockerUnit).toContain("AmbientCapabilities=");
+    expect(dockerUnit).toContain("RuntimeDirectory=moto-dev-center-docker");
+    expect(dockerUnit).toContain("RuntimeDirectoryMode=0750");
+    expect(dockerUnit).toContain("ReadWritePaths=/run/moto-dev-center-docker");
+    expect(dockerUnit).toContain("-/run/moto-dev-center-workspace");
+    expect(dockerUnit).toContain("-/run/moto-dev-center");
+    expect(dockerUnit).not.toContain("/var/run/docker.sock");
+    expect(dockerEnv).toContain("root-equivalent");
+    expect(dockerEnv).toContain("MOTO_DOCKER_REQUIRE_ISOLATION=true");
+    expect(dockerEnv).toContain("MOTO_DOCKER_PUBLISH_INTERVAL_SECS=5");
   });
 
   test("Tailscale policy example contains no credentials and docs forbid Funnel", () => {
@@ -1061,6 +1096,8 @@ describe("workspace metadata publisher deployment", () => {
       compatibleStub(),
       "--publisher-bin",
       symlinkPublisher,
+      "--docker-publisher-bin",
+      compatibleStub(),
       "--static-dir",
       path.join(root, "web-build"),
       "--version",
@@ -1819,8 +1856,23 @@ for arg in "$@"; do
     exit 0
   fi
 done
+if [[ "\${FAKE_NSENTER_PROBE_EXIT:-}" =~ ^[0-9]+$ ]]; then
+  exit "$FAKE_NSENTER_PROBE_EXIT"
+fi
+if [[ -n "\${FAKE_NSENTER_INCONCLUSIVE:-}" ]]; then
+  echo "PROBE_INCONCLUSIVE \${FAKE_NSENTER_INCONCLUSIVE}"
+  exit 0
+fi
 rc="\${FAKE_NSENTER_PROBE_RC:-7}"
-exit "$rc"
+if [[ "$rc" == "0" ]]; then
+  echo "PROBE_ACCESSIBLE /var/run/docker.sock"
+  exit 0
+fi
+if [[ "$rc" == "126" || "$rc" == "127" ]]; then
+  exit "$rc"
+fi
+echo "PROBE_CONFIRMED_DENIED"
+exit 0
 `
     );
     return bin;
@@ -1888,7 +1940,10 @@ exit "$rc"
     expect(accessible.stderr).toContain("publisher can access Docker socket");
     const probeFailure = runVerifier({ FAKE_NSENTER_PROBE_RC: "126" });
     expect(probeFailure.code).not.toBe(0);
-    expect(probeFailure.stderr).toContain("could not execute Docker socket probe");
+    expect(probeFailure.stderr).toContain("probe execution failure");
+    const inconclusive = runVerifier({ FAKE_NSENTER_INCONCLUSIVE: "credential_gid_mismatch" });
+    expect(inconclusive.code).not.toBe(0);
+    expect(inconclusive.stderr).toContain("inconclusive publisher Docker socket probe result");
     const namespaceFailure = runVerifier({ FAKE_NSENTER_PREFLIGHT_FAIL: "1" });
     expect(namespaceFailure.code).not.toBe(0);
     expect(namespaceFailure.stderr).toContain("cannot enter publisher mount namespace");
@@ -1989,5 +2044,747 @@ describe("publisher Pi agent opt-in validation", () => {
     const malformed = runScript("deploy-production.sh", ["validate"], env);
     expect(malformed.code).not.toBe(0);
     expect(malformed.stderr).toContain("publisher group-mode MOTO_AGENT_STATUS_DIR must have mode 0750");
+  });
+});
+
+describe("secure Docker metadata publisher deployment and rollback", () => {
+  function installWithAdmin(label: string, version = "1.0.0", commit = "dok111") {
+    const root = makeTemp(label);
+    const sourceRoot = makeTemp(`${label}-source`);
+    const admin = makeFakeAdmin(root);
+    makeStaticDir(sourceRoot);
+    expect(packageRelease(sourceRoot, version, commit).code).toBe(0);
+    const env = admin.env(root);
+    const install = runScript(
+      "deploy-production.sh",
+      [
+        "install",
+        "--source-root",
+        path.join(root, "unused"),
+        "--release",
+        version + "-" + commit,
+        "--no-start",
+      ],
+      env
+    );
+    return { root, admin, env, sourceRoot, install };
+  }
+
+  test("default install leaves Docker monitoring disabled and installs isolated unit", () => {
+    const root = makeTemp("docker-default-install");
+    const sourceRoot = makeTemp("docker-default-source");
+    const admin = makeFakeAdmin(root);
+    makeStaticDir(sourceRoot);
+    expect(packageRelease(sourceRoot, "1.0.0", "def111").code).toBe(0);
+    const env = admin.env(root);
+    const result = runScript(
+      "deploy-production.sh",
+      [
+        "install",
+        "--source-root",
+        path.join(sourceRoot, "opt"),
+        "--release",
+        "1.0.0-def111",
+        "--no-start",
+      ],
+      env
+    );
+    expect(result.code).toBe(0);
+    const collectorEnv = fs.readFileSync(
+      path.join(env.MOTO_DEPLOY_ETC_DIR, "collector.env"),
+      "utf8"
+    );
+    expect(collectorEnv).toContain("MOTO_DOCKER_ENABLED=false");
+    expect(collectorEnv).toMatch(/MOTO_DOCKER_METADATA_DIR=\n/);
+    const dockerEnv = fs.readFileSync(
+      path.join(env.MOTO_DEPLOY_ETC_DIR, "docker-publisher.env"),
+      "utf8"
+    );
+    expect(dockerEnv).toContain("MOTO_DOCKER_REQUIRE_ISOLATION=true");
+    const dockerUnit = fs.readFileSync(
+      path.join(env.MOTO_DEPLOY_SYSTEMD_DIR, "moto-dev-center-docker-publisher.service"),
+      "utf8"
+    );
+    expect(dockerUnit).toContain("SupplementaryGroups=docker");
+    const collectorUnit = fs.readFileSync(
+      path.join(env.MOTO_DEPLOY_SYSTEMD_DIR, "moto-dev-center-collector.service"),
+      "utf8"
+    );
+    expect(collectorUnit).toContain("SupplementaryGroups=moto-dev-center-workspace\n");
+    expect(collectorUnit).not.toContain("moto-dev-center-docker");
+    const log = fakeLog(root);
+    expect(log).not.toMatch(/systemctl enable[^\n]*moto-dev-center-docker-publisher/);
+    expect(log).toContain("groupadd --system moto-dev-center-docker");
+    expect(log).toContain("useradd --system --no-create-home --home-dir /nonexistent");
+  });
+
+  test("explicit activation requires risk acceptance, applies bridge, and disablement removes it", () => {
+    const root = makeTemp("docker-activation");
+    const sourceRoot = makeTemp("docker-activation-source");
+    const admin = makeFakeAdmin(root);
+    makeStaticDir(sourceRoot);
+    expect(packageRelease(sourceRoot, "1.0.0", "act111").code).toBe(0);
+    const env = admin.env(root);
+    const install = runScript(
+      "deploy-production.sh",
+      [
+        "install",
+        "--source-root",
+        path.join(sourceRoot, "opt"),
+        "--release",
+        "1.0.0-act111",
+        "--no-start",
+      ],
+      env
+    );
+    expect(install.code).toBe(0);
+
+    const missingRisk = runScript(
+      "deploy-production.sh",
+      ["configure", "--enable-docker-monitoring", "--no-start"],
+      env
+    );
+    expect(missingRisk.code).not.toBe(0);
+    expect(missingRisk.stderr).toContain("--accept-docker-socket-risk");
+    const missingEnable = runScript(
+      "deploy-production.sh",
+      ["configure", "--accept-docker-socket-risk", "--no-start"],
+      env
+    );
+    expect(missingEnable.code).not.toBe(0);
+    expect(missingEnable.stderr).toContain("--enable-docker-monitoring");
+    const legacyFlag = runScript(
+      "deploy-production.sh",
+      ["configure", "--enable-docker", "--no-start"],
+      env
+    );
+    expect(legacyFlag.code).not.toBe(0);
+    expect(legacyFlag.stderr).toContain("Docker opt-in is not supported");
+
+    const activate = runScript(
+      "deploy-production.sh",
+      [
+        "configure",
+        "--enable-docker-monitoring",
+        "--accept-docker-socket-risk",
+        "--no-start",
+      ],
+      env
+    );
+    expect(activate.code).toBe(0);
+    expect(activate.stdout).toContain("root-equivalent");
+    const collectorEnvPath = path.join(env.MOTO_DEPLOY_ETC_DIR, "collector.env");
+    const activatedEnv = fs.readFileSync(collectorEnvPath, "utf8");
+    expect(activatedEnv).toContain("MOTO_DOCKER_METADATA_DIR=" + path.join(root, "moto-dev-center-docker"));
+    expect(activatedEnv).toContain("MOTO_DOCKER_METADATA_GROUP=moto-dev-center-docker");
+    expect(activatedEnv).toContain("MOTO_DOCKER_METADATA_OWNER_UID=");
+    expect(activatedEnv).toContain("MOTO_DOCKER_ENABLED=false");
+    const collectorUnit = fs.readFileSync(
+      path.join(env.MOTO_DEPLOY_SYSTEMD_DIR, "moto-dev-center-collector.service"),
+      "utf8"
+    );
+    expect(collectorUnit).toContain(
+      "SupplementaryGroups=moto-dev-center-workspace moto-dev-center-docker"
+    );
+    expect(collectorUnit).toContain(
+      "ReadOnlyPaths=" + path.join(root, "opt") + " /run/moto-dev-center-workspace " + path.join(root, "moto-dev-center-docker")
+    );
+    const log = fakeLog(root);
+    expect(log).toContain("usermod -aG moto-dev-center-docker moto-dev-center-collector");
+    expect(log).not.toMatch(/usermod[^\n]*\sdocker(\s|$)/);
+
+    const disable = runScript(
+      "deploy-production.sh",
+      ["configure", "--disable-docker-monitoring", "--no-start"],
+      env
+    );
+    expect(disable.code).toBe(0);
+    const disabledEnv = fs.readFileSync(collectorEnvPath, "utf8");
+    expect(disabledEnv).toMatch(/MOTO_DOCKER_METADATA_DIR=\n/);
+    expect(disabledEnv).toContain("MOTO_DOCKER_ENABLED=false");
+    const disabledUnit = fs.readFileSync(
+      path.join(env.MOTO_DEPLOY_SYSTEMD_DIR, "moto-dev-center-collector.service"),
+      "utf8"
+    );
+    expect(disabledUnit).not.toContain("moto-dev-center-docker");
+  });
+
+  test("upgrade preserves explicitly activated Docker configuration but never enables it automatically", () => {
+    const root = makeTemp("docker-upgrade");
+    const sourceRoot = makeTemp("docker-upgrade-source");
+    const admin = makeFakeAdmin(root);
+    makeStaticDir(sourceRoot);
+    makeStaticDir(root);
+    expect(packageRelease(sourceRoot, "1.0.0", "upg111").code).toBe(0);
+    const env = admin.env(root);
+    expect(
+      runScript(
+        "deploy-production.sh",
+        [
+          "install",
+          "--source-root",
+          path.join(sourceRoot, "opt"),
+          "--release",
+          "1.0.0-upg111",
+          "--no-start",
+        ],
+        env
+      ).code
+    ).toBe(0);
+    expect(
+      runScript(
+        "deploy-production.sh",
+        ["configure", "--enable-docker-monitoring", "--accept-docker-socket-risk", "--no-start"],
+        env
+      ).code
+    ).toBe(0);
+    expect(packageRelease(root, "2.0.0", "upg222").code).toBe(0);
+    const upgrade = runScript(
+      "deploy-production.sh",
+      ["upgrade", "--release", "2.0.0-upg222", "--no-start"],
+      env
+    );
+    expect(upgrade.code).toBe(0);
+    const envAfter = fs.readFileSync(path.join(env.MOTO_DEPLOY_ETC_DIR, "collector.env"), "utf8");
+    expect(envAfter).toContain("MOTO_DOCKER_METADATA_DIR=" + path.join(root, "moto-dev-center-docker"));
+    expect(fs.readFileSync(path.join(env.MOTO_DEPLOY_SYSTEMD_DIR, "moto-dev-center-collector.service"), "utf8")).toContain(
+      "SupplementaryGroups=moto-dev-center-workspace moto-dev-center-docker"
+    );
+  });
+
+  test("rollback to retained release without Docker publisher disables Docker bridge safely", () => {
+    const artifact = makeTemp("docker-legacy-artifact");
+    const artifactEnv = testEnv(artifact);
+    makeStaticDir(artifact);
+    expect(packageRelease(artifact, "1.0.0", "dleg11").code).toBe(0);
+    const legacyDir = path.join(artifactEnv.MOTO_DEPLOY_ROOT, "releases", "1.0.0-dleg11");
+    fs.rmSync(path.join(legacyDir, "bin", "moto-docker-publisher"));
+    const sumsPath = path.join(legacyDir, "SHA256SUMS");
+    fs.writeFileSync(
+      sumsPath,
+      fs.readFileSync(sumsPath, "utf8").split("\n").filter((line) => !line.includes("bin/moto-docker-publisher")).join("\n")
+    );
+    expect(packageRelease(artifact, "2.0.0", "dnew22").code).toBe(0);
+    const root = makeTemp("docker-legacy-rollback");
+    const admin = makeFakeAdmin(root);
+    const env = admin.env(root);
+    expect(
+      runScript(
+        "deploy-production.sh",
+        [
+          "install",
+          "--source-root",
+          path.join(artifact, "opt"),
+          "--release",
+          "2.0.0-dnew22",
+          "--no-start",
+        ],
+        env
+      ).code
+    ).toBe(0);
+    expect(
+      runScript(
+        "deploy-production.sh",
+        ["configure", "--enable-docker-monitoring", "--accept-docker-socket-risk", "--no-start"],
+        env
+      ).code
+    ).toBe(0);
+    fs.cpSync(legacyDir, path.join(env.MOTO_DEPLOY_ROOT, "releases", "1.0.0-dleg11"), { recursive: true });
+    const rollback = runScript(
+      "deploy-production.sh",
+      ["rollback", "--release", "1.0.0-dleg11", "--no-start"],
+      env
+    );
+    expect(rollback.code).toBe(0);
+    expect(rollback.stdout).toContain("Docker publisher disabled");
+    const envAfter = fs.readFileSync(path.join(env.MOTO_DEPLOY_ETC_DIR, "collector.env"), "utf8");
+    expect(envAfter).toMatch(/MOTO_DOCKER_METADATA_DIR=\n/);
+    const unitAfter = fs.readFileSync(
+      path.join(env.MOTO_DEPLOY_SYSTEMD_DIR, "moto-dev-center-collector.service"),
+      "utf8"
+    );
+    expect(unitAfter).not.toContain("moto-dev-center-docker");
+  });
+});
+
+describe("access probe permission semantics", () => {
+  const probeScript = path.join(SCRIPTS, "access-probe.sh");
+
+  function currentIdentity() {
+    const status = fs.readFileSync("/proc/self/status", "utf8");
+    const value = (key: string) =>
+      status
+        .split("\n")
+        .find((line) => line.startsWith(`${key}:`))
+        ?.slice(key.length + 1)
+        .trim() ?? "";
+    return {
+      uid: value("Uid").split(/\s+/)[1] ?? "",
+      gid: value("Gid").split(/\s+/)[1] ?? "",
+      groups: value("Groups").split(/\s+/).filter(Boolean).join(","),
+    };
+  }
+
+  function runProbe(
+    mode: "denied-path" | "socket-denied",
+    paths: string[],
+    identity = currentIdentity()
+  ) {
+    const result = run("bash", [
+      probeScript,
+      mode,
+      identity.uid,
+      identity.gid,
+      identity.groups,
+      ...paths,
+    ]);
+    return { ...result, output: result.stdout.trim() };
+  }
+
+  test("denied paths check actual read, write, and traverse permissions instead of existence", () => {
+    const root = makeTemp("access-probe-perms");
+    const noAccess = path.join(root, "no-access");
+    fs.writeFileSync(noAccess, "secret");
+    fs.chmodSync(noAccess, 0o000);
+    expect(runProbe("denied-path", [noAccess]).output).toBe("PROBE_CONFIRMED_DENIED");
+
+    const readable = path.join(root, "readable");
+    fs.writeFileSync(readable, "data");
+    fs.chmodSync(readable, 0o400);
+    expect(runProbe("denied-path", [readable]).output).toContain(`PROBE_ACCESSIBLE ${readable}`);
+
+    const writable = path.join(root, "writable");
+    fs.writeFileSync(writable, "data");
+    fs.chmodSync(writable, 0o200);
+    expect(runProbe("denied-path", [writable]).output).toContain(`PROBE_ACCESSIBLE ${writable}`);
+
+    const executable = path.join(root, "executable");
+    fs.writeFileSync(executable, "data");
+    fs.chmodSync(executable, 0o100);
+    expect(runProbe("denied-path", [executable]).output).toContain(
+      `PROBE_ACCESSIBLE ${executable}`
+    );
+
+    const directory = path.join(root, "dir");
+    fs.mkdirSync(directory);
+    fs.chmodSync(directory, 0o000);
+    expect(runProbe("denied-path", [directory]).output).toBe("PROBE_CONFIRMED_DENIED");
+    fs.chmodSync(directory, 0o700);
+
+    expect(runProbe("denied-path", [noAccess, readable]).output).toContain(
+      `PROBE_ACCESSIBLE ${readable}`
+    );
+  });
+
+  test("socket probes distinguish denied, absent, non-socket, and credential failures", () => {
+    const root = makeTemp("access-probe-socket");
+    const missing = path.join(root, "missing.sock");
+    expect(runProbe("socket-denied", [missing]).output).toBe("PROBE_CONFIRMED_DENIED");
+
+    const notSocket = path.join(root, "not-a-socket");
+    fs.writeFileSync(notSocket, "regular");
+    const nonSocket = runProbe("socket-denied", [notSocket]);
+    expect(nonSocket.output).toContain("PROBE_INCONCLUSIVE unexpected_non_socket");
+
+    const identity = currentIdentity();
+    const wrongUid = runProbe("denied-path", [missing], {
+      ...identity,
+      uid: String(Number(identity.uid) + 1),
+    });
+    expect(wrongUid.output).toContain("PROBE_INCONCLUSIVE credential_uid_mismatch");
+
+    const wrongGid = runProbe("denied-path", [missing], {
+      ...identity,
+      gid: String(Number(identity.gid) + 1),
+    });
+    expect(wrongGid.output).toContain("PROBE_INCONCLUSIVE credential_gid_mismatch");
+
+    const wrongGroups = runProbe("denied-path", [missing], {
+      ...identity,
+      groups: identity.groups === "1234,5678" ? "999" : "1234,5678",
+    });
+    expect(wrongGroups.output).toContain("PROBE_INCONCLUSIVE credential_groups_mismatch");
+  });
+});
+
+describe("Docker publisher runtime isolation verifier", () => {
+  function makeFakeDockerVerifyBin(root: string) {
+    const bin = path.join(root, "docker-verify-bin");
+    fs.mkdirSync(bin, { recursive: true });
+    const write = (name: string, body: string) => {
+      const file = path.join(bin, name);
+      fs.writeFileSync(file, body);
+      fs.chmodSync(file, 0o755);
+    };
+    write(
+      "id",
+      `#!/usr/bin/env bash
+set -euo pipefail
+case "\${1:-}" in
+  -u)
+    case "\${2:-}" in
+      docker-publisher) echo 1001 ;;
+      api-user) echo 2001 ;;
+      collector-user) echo 3001 ;;
+      workspace-publisher) echo 4001 ;;
+      *) echo 1099 ;;
+    esac
+    ;;
+  -g)
+    case "\${2:-}" in
+      docker-publisher) echo 1003 ;;
+      api-user) echo 2003 ;;
+      collector-user) echo 3003 ;;
+      workspace-publisher) echo 4003 ;;
+      *) echo 1099 ;;
+    esac
+    ;;
+  -nG)
+    if [[ "\${2:-}" == "workspace-publisher" && "\${FAKE_WORKSPACE_USER_HAS_DOCKER_GROUP:-0}" == "1" ]]; then
+      echo "workspace-user docker"
+      exit 0
+    fi
+    if [[ "\${2:-}" == "api-user" && "\${FAKE_API_USER_HAS_DOCKER_GROUP:-0}" == "1" ]]; then
+      echo "api-user docker"
+      exit 0
+    fi
+    echo "fixture-groups"
+    ;;
+  *) echo 1001 ;;
+esac
+`
+    );
+    write(
+      "getent",
+      `#!/usr/bin/env bash
+if [[ "\${1:-}" == "group" ]]; then
+  case "\${2:-}" in
+    docker-bridge) echo "docker-bridge:x:1234:" ;;
+    docker) echo "docker:x:999:" ;;
+  esac
+fi
+`
+    );
+    write(
+      "nsenter",
+      `#!/usr/bin/env bash
+set -euo pipefail
+if [[ -n "\${FAKE_NSENTER_LOG:-}" ]]; then
+  printf 'nsenter' >> "$FAKE_NSENTER_LOG"
+  printf ' %s' "$@" >> "$FAKE_NSENTER_LOG"
+  printf '\\n' >> "$FAKE_NSENTER_LOG"
+fi
+mode=""
+for arg in "$@"; do
+  if [[ "$arg" == "true" ]]; then
+    [[ "\${FAKE_NSENTER_PREFLIGHT_FAIL:-0}" == "1" ]] && exit 1
+    exit 0
+  fi
+  case "$arg" in
+    denied-path) mode="denied" ;;
+    socket-denied) mode="socket" ;;
+  esac
+done
+if [[ -n "\${FAKE_NSENTER_PROBE_EXIT:-}" ]]; then
+  exit "$FAKE_NSENTER_PROBE_EXIT"
+fi
+if [[ -n "\${FAKE_PROBE_INCONCLUSIVE:-}" ]]; then
+  echo "PROBE_INCONCLUSIVE \${FAKE_PROBE_INCONCLUSIVE}"
+  exit 0
+fi
+if [[ "$mode" == "denied" ]]; then
+  if [[ "\${FAKE_DENIED_PATH_ACCESSIBLE:-0}" == "1" ]]; then
+    echo "PROBE_ACCESSIBLE /srv/pi"
+    exit 0
+  fi
+  echo "PROBE_CONFIRMED_DENIED"
+  exit 0
+fi
+if [[ "$mode" == "socket" ]]; then
+  if [[ "\${FAKE_SOCKET_ACCESSIBLE:-0}" == "1" ]]; then
+    echo "PROBE_ACCESSIBLE /var/run/docker.sock"
+    exit 0
+  fi
+  echo "PROBE_CONFIRMED_DENIED"
+  exit 0
+fi
+echo "PROBE_INCONCLUSIVE unknown_mode"
+exit 0
+`
+    );
+    write(
+      "setpriv",
+      `#!/usr/bin/env bash
+exit "\${FAKE_SETPRIV_PROBE_RC:-7}"
+`
+    );
+    write("curl", "#!/usr/bin/env bash\nexit 7\n");
+    return bin;
+  }
+
+  function statusText(overrides: Record<string, string> = {}) {
+    const fields: Record<string, string> = {
+      Uid: "1001\t1001\t1001\t1001",
+      Gid: "1234\t1234\t1234\t1234",
+      Groups: "999",
+      CapInh: "0000000000000000",
+      CapPrm: "0000000000000000",
+      CapEff: "0000000000000000",
+      CapBnd: "0000000000000000",
+      CapAmb: "0000000000000000",
+      NoNewPrivs: "1",
+      ...overrides,
+    };
+    return Object.entries(fields)
+      .map(([key, value]) => `${key}:\t${value}`)
+      .join("\n") + "\n";
+  }
+
+  function serviceStatusText(
+    uid: string,
+    gid: string,
+    groups: string,
+    overrides: Record<string, string> = {}
+  ) {
+    return statusText({
+      Uid: `${uid}\t${uid}\t${uid}\t${uid}`,
+      Gid: `${gid}\t${gid}\t${gid}\t${gid}`,
+      Groups: groups,
+      CapInh: "0000000000000000",
+      CapPrm: "0000000000000000",
+      CapEff: "0000000000000000",
+      CapBnd: "0000000000000000",
+      CapAmb: "0000000000000000",
+      NoNewPrivs: "1",
+      ...overrides,
+    });
+  }
+
+  function runDockerVerifier(
+    envOverrides: Record<string, string> = {},
+    statusOverrides: Record<string, string> = {},
+    serviceOverrides: Partial<Record<"api" | "collector" | "workspace", Record<string, string>>> = {}
+  ) {
+    const root = makeTemp("docker-verifier");
+    const procRoot = path.join(root, "proc");
+    const writeStatus = (pid: string, content: string) => {
+      const pidDir = path.join(procRoot, pid);
+      fs.mkdirSync(pidDir, { recursive: true });
+      fs.writeFileSync(path.join(pidDir, "status"), content);
+    };
+    writeStatus("5151", statusText(statusOverrides));
+    writeStatus(
+      "5152",
+      serviceStatusText("2001", "2003", "5001 5002", serviceOverrides.api ?? {})
+    );
+    writeStatus(
+      "5153",
+      serviceStatusText("3001", "3003", "6001", serviceOverrides.collector ?? {})
+    );
+    writeStatus(
+      "5154",
+      serviceStatusText("4001", "4003", "", serviceOverrides.workspace ?? {})
+    );
+    const bin = makeFakeDockerVerifyBin(root);
+    return runScript(
+      "verify-docker-publisher-isolation.sh",
+      [
+        "--pid",
+        "5151",
+        "--api-pid",
+        "5152",
+        "--collector-pid",
+        "5153",
+        "--workspace-publisher-pid",
+        "5154",
+        "--proc-root",
+        procRoot,
+        "--publisher-user",
+        "docker-publisher",
+        "--bridge-group",
+        "docker-bridge",
+        "--collector-user",
+        "collector-user",
+        "--api-user",
+        "api-user",
+        "--workspace-publisher-user",
+        "workspace-publisher",
+        "--human-home",
+        "/home/moto",
+      ],
+      { PATH: `${bin}:${process.env.PATH ?? ""}`, ...envOverrides }
+    );
+  }
+
+  test("accepts isolated Docker publisher with only docker supplementary group", () => {
+    const result = runDockerVerifier();
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain("Docker publisher isolation verification passed");
+    expect(result.stdout).toContain("docker_group_only=yes");
+    expect(result.stdout).toContain("unauthorized_socket_access=denied");
+  });
+
+  test("rejects accessible denied paths and unauthorized Docker socket access", () => {
+    const pathAccessible = runDockerVerifier({ FAKE_DENIED_PATH_ACCESSIBLE: "1" });
+    expect(pathAccessible.code).not.toBe(0);
+    expect(pathAccessible.stderr).toContain("denied path");
+    const socketAccessible = runDockerVerifier({ FAKE_SOCKET_ACCESSIBLE: "1" });
+    expect(socketAccessible.code).not.toBe(0);
+    expect(socketAccessible.stderr).toContain("can access Docker socket");
+    const namespaceFailure = runDockerVerifier({ FAKE_NSENTER_PREFLIGHT_FAIL: "1" });
+    expect(namespaceFailure.code).not.toBe(0);
+    expect(namespaceFailure.stderr).toContain("cannot enter Docker publisher mount namespace");
+    const probeFailure = runDockerVerifier({ FAKE_NSENTER_PROBE_EXIT: "125" });
+    expect(probeFailure.code).not.toBe(0);
+    expect(probeFailure.stderr).toContain("probe execution failure");
+    const inconclusive = runDockerVerifier({
+      FAKE_PROBE_INCONCLUSIVE: "credential_gid_mismatch expected=1234 observed=9999",
+    });
+    expect(inconclusive.code).not.toBe(0);
+    expect(inconclusive.stderr).toContain("inconclusive Docker publisher denied path probe result");
+  });
+
+  test("runs probes with verified credentials, actual groups, and service namespaces", () => {
+    const root = makeTemp("docker-verifier-log");
+    const log = path.join(root, "nsenter.log");
+    const result = runDockerVerifier({ FAKE_NSENTER_LOG: log });
+    expect(result.code).toBe(0);
+    const lines = fs.readFileSync(log, "utf8").trim().split("\n");
+    const probeLines = lines.filter((line) => line.includes("bash -s --"));
+    const publisherProbe = probeLines.find((line) => line.includes("--target 5151"));
+    expect(publisherProbe).toBeDefined();
+    expect(publisherProbe).toContain("--reuid 1001 --regid 1234 --groups 999");
+    expect(publisherProbe).not.toContain("--clear-groups");
+    expect(publisherProbe).toContain("denied-path");
+
+    const apiProbe = probeLines.find((line) => line.includes("--target 5152"));
+    expect(apiProbe).toContain("--reuid 2001 --regid 2003 --groups 5001,5002");
+    expect(apiProbe).toContain("socket-denied");
+
+    const collectorProbe = probeLines.find((line) => line.includes("--target 5153"));
+    expect(collectorProbe).toContain("--reuid 3001 --regid 3003 --groups 6001");
+
+    const workspaceProbe = probeLines.find((line) => line.includes("--target 5154"));
+    expect(workspaceProbe).toContain("--reuid 4001 --regid 4003 --clear-groups");
+    expect(workspaceProbe).not.toContain("--groups");
+  });
+
+  test("preserves publisher bridge group while passing actual Docker group to probes", () => {
+    const root = makeTemp("docker-verifier-groups-log");
+    const log = path.join(root, "nsenter.log");
+    const result = runDockerVerifier(
+      { FAKE_NSENTER_LOG: log },
+      { Groups: "999\t1234" }
+    );
+    expect(result.code).toBe(0);
+    const lines = fs.readFileSync(log, "utf8").trim().split("\n");
+    const publisherProbe = lines.find(
+      (line) => line.includes("--target 5151") && line.includes("bash -s --")
+    );
+    expect(publisherProbe).toContain("--groups 999,1234");
+    expect(publisherProbe).not.toContain("--clear-groups");
+  });
+
+  test("does not reject workspace owner for configured Docker group but rejects runtime/API privilege", () => {
+    const workspaceOwner = runDockerVerifier({ FAKE_WORKSPACE_USER_HAS_DOCKER_GROUP: "1" });
+    expect(workspaceOwner.code).toBe(0);
+
+    const apiUser = runDockerVerifier({ FAKE_API_USER_HAS_DOCKER_GROUP: "1" });
+    expect(apiUser.code).not.toBe(0);
+    expect(apiUser.stderr).toContain("api user has forbidden docker group membership");
+
+    const liveApiDocker = runDockerVerifier({}, {}, { api: { Groups: "999" } });
+    expect(liveApiDocker.code).not.toBe(0);
+    expect(liveApiDocker.stderr).toContain("api runtime process has forbidden Docker GID 999");
+  });
+
+  test("parses realistic procfs Groups whitespace into separate numeric GID tokens", () => {
+    const variants = [
+      "999",
+      "999\t1234",
+      "999 1234",
+      "\t999\t 1234 \t",
+      "   999   1234   ",
+      "1234\t999",
+    ];
+    for (const groups of variants) {
+      const result = runDockerVerifier({}, { Groups: groups });
+      expect(result.code, `Groups=${JSON.stringify(groups)}: ${result.stderr}`).toBe(0);
+    }
+  });
+
+  test("rejects missing, unexpected, concatenated, and non-numeric Groups tokens", () => {
+    const cases: [string, string][] = [
+      ["", "has no supplementary GIDs"],
+      ["1234", "expected Docker GID 999"],
+      ["999\t1234\t2000", "unexpected supplementary GID 2000"],
+      ["999 963969", "unexpected supplementary GID 963969"],
+      ["999\tnot-a-gid", "non-numeric supplementary GID token"],
+    ];
+    for (const [groups, expected] of cases) {
+      const result = runDockerVerifier({}, { Groups: groups });
+      expect(result.code).not.toBe(0);
+      expect(result.stderr).toContain(expected);
+    }
+  });
+
+  test("fails closed on unexpected groups, capabilities, NoNewPrivs, or wrong identity", () => {
+    const cases: [Record<string, string>, string][] = [
+      [{ Groups: "999 1234 2000" }, "unexpected supplementary GID"],
+      [{ Groups: "" }, "no supplementary GIDs"],
+      [{ CapEff: "0000000000000001" }, "CapEff"],
+      [{ NoNewPrivs: "0" }, "NoNewPrivs"],
+      [{ Gid: "0\t0\t0\t0" }, "Gid"],
+    ];
+    for (const [overrides, expected] of cases) {
+      const result = runDockerVerifier({}, overrides);
+      expect(result.code).not.toBe(0);
+      expect(result.stderr).toContain(expected);
+    }
+  });
+});
+
+describe("production unit Docker group policy helper", () => {
+  test("matches only exact docker group tokens and ignores bridge group names", () => {
+    const root = makeTemp("unit-docker-group-policy");
+    const writeUnit = (name: string, content: string) => {
+      const file = path.join(root, name);
+      fs.writeFileSync(file, content);
+      return file;
+    };
+    const helper = path.join(SCRIPTS, "unit-grants-docker-group.sh");
+    const allowedBridge = writeUnit(
+      "bridge.conf",
+      "[Service]\nSupplementaryGroups=moto-dev-center-workspace moto-dev-center-docker\n"
+    );
+    expect(run("bash", [helper, allowedBridge]).code).toBe(1);
+
+    const exactSupplementary = writeUnit(
+      "exact-supp.conf",
+      "[Service]\nSupplementaryGroups=moto-dev-center-workspace docker\n"
+    );
+    expect(run("bash", [helper, exactSupplementary]).code).toBe(0);
+
+    const exactDockerOnly = writeUnit("exact-only.conf", "[Service]\nSupplementaryGroups=docker\n");
+    expect(run("bash", [helper, exactDockerOnly]).code).toBe(0);
+
+    const exactGroup = writeUnit("group.conf", "[Service]\nGroup=docker\n");
+    expect(run("bash", [helper, exactGroup]).code).toBe(0);
+
+    const prefixGroup = writeUnit("prefix.conf", "[Service]\nGroup=moto-dev-center-docker\n");
+    expect(run("bash", [helper, prefixGroup]).code).toBe(1);
+
+    const secondLine = writeUnit(
+      "second-line.conf",
+      "[Service]\nSupplementaryGroups=moto-dev-center-workspace\nSupplementaryGroups=docker\n"
+    );
+    expect(run("bash", [helper, secondLine]).code).toBe(0);
+  });
+
+  test("production verifier allows Docker group only for dedicated Docker publisher", () => {
+    const deploySource = fs.readFileSync(path.join(SCRIPTS, "deploy-production.sh"), "utf8");
+    expect(deploySource).toContain("unit-grants-docker-group.sh");
+    expect(deploySource).toContain('for protected_unit in "$UNIT_API" "$UNIT_COLLECTOR" "$UNIT_PUBLISHER"');
+    expect(deploySource).not.toContain("grep -Eq '^SupplementaryGroups=.*\\bdocker\\b|^Group=docker'");
   });
 });

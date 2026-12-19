@@ -1510,6 +1510,7 @@ dependencies = [
  "hyper-util",
  "libc",
  "moto-dev-center-core",
+ "moto-dev-center-docker",
  "moto-dev-center-workspace",
  "serde",
  "serde_json",
@@ -1526,6 +1527,39 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "moto-dev-center-docker"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "futures-util",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "libc",
+ "moto-dev-center-core",
+ "serde",
+ "serde_json",
+ "time",
+ "tokio",
+ "tower",
+ "tracing",
+]
+
+[[package]]
+name = "moto-dev-center-docker-publisher"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "moto-dev-center-core",
+ "moto-dev-center-docker",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

@@ -1,673 +1,42 @@
-//! Bounded, read-only Docker API v1.41 access over a local Unix socket.
+//! Collector-facing wrapper around the shared fixed read-only Docker client.
 
-use std::collections::BTreeMap;
-use std::fmt;
-use std::future::Future;
-use std::io;
-use std::path::PathBuf;
-use std::pin::Pin;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use moto_dev_center_core::ContainerSnapshot;
 
-use bytes::Bytes;
-use futures_util::StreamExt;
-use http_body_util::{BodyExt, Full, Limited};
-use hyper::{Method, Request, StatusCode, Uri};
-use hyper_util::client::legacy::Client;
-use hyper_util::rt::{TokioExecutor, TokioIo};
-use moto_dev_center_core::{
-    CollectionEnvironment, ContainerHealth, ContainerRecord, ContainerSnapshot, ContainerState,
-    ContainerStatistics, DockerAvailability, DockerStatus, MetricStatus, MetricValue,
+use crate::config::DockerConfig;
+
+pub use moto_dev_center_docker::{
+    DOCKER_REQUEST_CONCURRENCY, DOCKER_SOCKET_PATH, DockerClient, DockerClientError,
+    MAX_DOCKER_CONTAINERS, MAX_DOCKER_RESPONSE_BYTES, apply_inspect_projection, apply_statistics,
+    apply_statistics_two_samples, empty_statistics, parse_inventory, parse_inventory_outcome,
+    running_stopped_counts, unavailable_statistics, validate_container_id,
 };
-use serde::Deserialize;
-use time::OffsetDateTime;
-use time::format_description::well_known::Rfc3339;
-use tokio::net::UnixStream;
-use tokio::time::{Instant, timeout};
-use tower::Service;
-
-use crate::config::{DockerConfig, SharedServiceMapping};
-use crate::host::detect_current_environment;
-
-/// Maximum accepted body from any single Docker API operation.
-pub const MAX_DOCKER_RESPONSE_BYTES: usize = 1024 * 1024;
-/// Maximum containers returned before optional enrichment and protocol trimming.
-pub const MAX_DOCKER_CONTAINERS: usize = 100;
-/// Maximum concurrent inspect/statistics requests.
-pub const DOCKER_REQUEST_CONCURRENCY: usize = 4;
-const DOCKER_API_PREFIX: &str = "/v1.41";
-
-/// Sanitized error from the fixed Docker API boundary.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DockerClientError {
-    message: String,
-}
-
-impl DockerClientError {
-    pub(crate) fn new(message: impl Into<String>) -> Self {
-        Self {
-            message: message.into(),
-        }
-    }
-}
-
-impl fmt::Display for DockerClientError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.message)
-    }
-}
-
-impl std::error::Error for DockerClientError {}
-
-#[derive(Clone, Debug)]
-struct UnixConnector {
-    socket_path: PathBuf,
-}
-
-impl Service<Uri> for UnixConnector {
-    type Response = TokioIo<UnixStream>;
-    type Error = io::Error;
-    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
-
-    fn poll_ready(
-        &mut self,
-        _context: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Result<(), Self::Error>> {
-        std::task::Poll::Ready(Ok(()))
-    }
-
-    fn call(&mut self, _request: Uri) -> Self::Future {
-        let socket_path = self.socket_path.clone();
-        Box::pin(async move { UnixStream::connect(socket_path).await.map(TokioIo::new) })
-    }
-}
-
-/// Fixed Docker operations; no arbitrary request path or method is accepted.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum DockerOperation {
-    Ping,
-    List,
-    Inspect(String),
-    Stats(String),
-}
-
-impl DockerOperation {
-    fn path(&self) -> String {
-        match self {
-            Self::Ping => format!("{DOCKER_API_PREFIX}/_ping"),
-            Self::List => format!("{DOCKER_API_PREFIX}/containers/json?all=1"),
-            Self::Inspect(id) => format!("{DOCKER_API_PREFIX}/containers/{id}/json"),
-            Self::Stats(id) => {
-                format!("{DOCKER_API_PREFIX}/containers/{id}/stats?stream=false&one-shot=true")
-            }
-        }
-    }
-}
-
-/// Minimal Docker API client supporting only the approved read-only methods.
-pub struct DockerClient {
-    client: Client<UnixConnector, Full<Bytes>>,
-    request_timeout: Duration,
-}
-
-impl DockerClient {
-    /// Build a client for the fixed production path or a directly injected test mock.
-    pub fn new(socket_path: PathBuf, request_timeout: Duration) -> Self {
-        let connector = UnixConnector { socket_path };
-        Self {
-            client: Client::builder(TokioExecutor::new()).build(connector),
-            request_timeout,
-        }
-    }
-
-    /// Check Docker availability with `GET /v1.41/_ping`.
-    pub async fn ping(&self) -> Result<(), DockerClientError> {
-        self.get_bytes(DockerOperation::Ping).await.map(|_| ())
-    }
-
-    /// Fetch the syntactically valid JSON complete container list.
-    pub async fn list(&self) -> Result<Vec<u8>, DockerClientError> {
-        self.get_json(DockerOperation::List).await
-    }
-
-    /// Fetch state for one validated container ID.
-    pub async fn inspect(&self, id: &str) -> Result<Vec<u8>, DockerClientError> {
-        validate_container_id(id)?;
-        self.get_json(DockerOperation::Inspect(id.to_owned())).await
-    }
-
-    /// Fetch one-shot statistics for one validated running container ID.
-    pub async fn stats(&self, id: &str) -> Result<Vec<u8>, DockerClientError> {
-        validate_container_id(id)?;
-        self.get_json(DockerOperation::Stats(id.to_owned())).await
-    }
-
-    async fn get_json(&self, operation: DockerOperation) -> Result<Vec<u8>, DockerClientError> {
-        let bytes = self.get_bytes(operation).await?;
-        serde_json::from_slice::<serde_json::Value>(&bytes)
-            .map_err(|_| DockerClientError::new("Docker returned malformed JSON"))?;
-        Ok(bytes)
-    }
-
-    async fn get_bytes(&self, operation: DockerOperation) -> Result<Vec<u8>, DockerClientError> {
-        let path = operation.path();
-        let request = Request::builder()
-            .method(Method::GET)
-            .uri(format!("http://localhost{path}"))
-            .header(hyper::header::HOST, "localhost")
-            .body(Full::new(Bytes::new()))
-            .map_err(|_| DockerClientError::new("failed to construct Docker GET request"))?;
-        let response = timeout(self.request_timeout, self.client.request(request))
-            .await
-            .map_err(|_| DockerClientError::new("Docker request timed out"))?
-            .map_err(|_| DockerClientError::new("Docker request failed"))?;
-        if response.status() != StatusCode::OK {
-            return Err(DockerClientError::new(format!(
-                "Docker returned HTTP {}",
-                response.status().as_u16()
-            )));
-        }
-        let body = timeout(
-            self.request_timeout,
-            Limited::new(response.into_body(), MAX_DOCKER_RESPONSE_BYTES).collect(),
-        )
-        .await
-        .map_err(|_| DockerClientError::new("Docker response timed out"))?
-        .map_err(|_| DockerClientError::new("Docker response body was invalid or too large"))?;
-        Ok(body.to_bytes().to_vec())
-    }
-}
 
 /// Collect Docker inventory using the current process provenance.
 pub async fn collect_containers(config: &DockerConfig) -> ContainerSnapshot {
-    let environment = detect_current_environment();
-    let mut snapshot = collect_containers_at(config, environment, 0).await;
-    snapshot.collected_at_unix_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as u64)
-        .unwrap_or(0);
-    snapshot
+    moto_dev_center_docker::collect_containers(&config.to_settings()).await
 }
 
 /// Collect Docker inventory with explicit provenance and clock for deterministic tests.
 pub async fn collect_containers_at(
     config: &DockerConfig,
-    environment: CollectionEnvironment,
+    environment: moto_dev_center_core::CollectionEnvironment,
     now_unix_ms: u64,
 ) -> ContainerSnapshot {
-    if !config.enabled {
-        return empty_snapshot(
-            environment,
-            now_unix_ms,
-            DockerStatus::Disabled,
-            "Docker monitoring is disabled",
-        );
-    }
-    if environment == CollectionEnvironment::Container {
-        return empty_snapshot(
-            environment,
-            now_unix_ms,
-            DockerStatus::Unsupported,
-            "Docker monitoring is supported only by the native host collector",
-        );
-    }
-
-    let started = Instant::now();
-    let client = DockerClient::new(config.socket_path.clone(), config.timeout);
-    match timeout(config.timeout, client.ping()).await {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => return unavailable_snapshot(environment, now_unix_ms, error),
-        Err(_) => {
-            return unavailable_snapshot(
-                environment,
-                now_unix_ms,
-                DockerClientError::new("Docker availability check timed out"),
-            );
-        }
-    }
-    let remaining = config.timeout.saturating_sub(started.elapsed());
-    let listed = match timeout(remaining, client.list()).await {
-        Ok(Ok(bytes)) => bytes,
-        Ok(Err(error)) => return unavailable_snapshot(environment, now_unix_ms, error),
-        Err(_) => {
-            return unavailable_snapshot(
-                environment,
-                now_unix_ms,
-                DockerClientError::new("Docker inventory request timed out"),
-            );
-        }
-    };
-    let mut containers = match parse_inventory(&listed, &config.shared_services) {
-        Ok(containers) => containers,
-        Err(error) => return unavailable_snapshot(environment, now_unix_ms, error),
-    };
-    containers.sort_by(|left, right| (&left.name, &left.id).cmp(&(&right.name, &right.id)));
-    let mut truncated = containers.len() > MAX_DOCKER_CONTAINERS;
-    containers.truncate(MAX_DOCKER_CONTAINERS);
-
-    let remaining = config.timeout.saturating_sub(started.elapsed());
-    let enrichment = futures_util::stream::iter(containers.iter_mut()).for_each_concurrent(
-        DOCKER_REQUEST_CONCURRENCY,
-        |container| async {
-            if let Ok(bytes) = client.inspect(&container.id).await {
-                let _ = apply_inspect_projection(container, &bytes, now_unix_ms);
-            }
-            if container.state == ContainerState::Running {
-                match client.stats(&container.id).await {
-                    Ok(bytes) => apply_statistics(container, &bytes),
-                    Err(_) => {
-                        container.statistics = unavailable_statistics(
-                            container.state,
-                            "container statistics request failed",
-                        );
-                    }
-                }
-            }
-        },
-    );
-    if timeout(remaining, enrichment).await.is_err() {
-        truncated = true;
-    }
-
-    ContainerSnapshot {
-        collected_at_unix_ms: now_unix_ms,
-        environment,
-        docker: DockerAvailability {
-            status: DockerStatus::Available,
-            reason: None,
-        },
-        containers,
-        truncated,
-    }
-}
-
-fn empty_snapshot(
-    environment: CollectionEnvironment,
-    now_unix_ms: u64,
-    status: DockerStatus,
-    reason: &str,
-) -> ContainerSnapshot {
-    ContainerSnapshot {
-        collected_at_unix_ms: now_unix_ms,
-        environment,
-        docker: DockerAvailability {
-            status,
-            reason: Some(reason.to_owned()),
-        },
-        containers: Vec::new(),
-        truncated: false,
-    }
-}
-
-fn unavailable_snapshot(
-    environment: CollectionEnvironment,
-    now_unix_ms: u64,
-    error: DockerClientError,
-) -> ContainerSnapshot {
-    ContainerSnapshot {
-        collected_at_unix_ms: now_unix_ms,
-        environment,
-        docker: DockerAvailability {
-            status: DockerStatus::Unavailable,
-            reason: Some(error.to_string()),
-        },
-        containers: Vec::new(),
-        truncated: false,
-    }
-}
-
-#[derive(Debug, Deserialize)]
-struct DockerListEntry {
-    #[serde(rename = "Id")]
-    id: String,
-    #[serde(rename = "Names", default)]
-    names: Vec<String>,
-    #[serde(rename = "Image", default)]
-    image: String,
-    #[serde(rename = "Created", default)]
-    created: i64,
-    #[serde(rename = "State", default)]
-    state: String,
-    #[serde(rename = "Labels", default)]
-    labels: BTreeMap<String, String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct InspectProjection {
-    #[serde(rename = "State")]
-    state: InspectState,
-}
-
-#[derive(Debug, Deserialize)]
-struct InspectState {
-    #[serde(rename = "StartedAt", default)]
-    started_at: Option<String>,
-    #[serde(rename = "Health", default)]
-    health: Option<InspectHealth>,
-}
-
-#[derive(Debug, Deserialize)]
-struct InspectHealth {
-    #[serde(rename = "Status")]
-    status: String,
-}
-
-/// Reduce a Docker list response to bounded, allowlisted inventory records.
-pub fn parse_inventory(
-    bytes: &[u8],
-    shared_services: &[SharedServiceMapping],
-) -> Result<Vec<ContainerRecord>, DockerClientError> {
-    let entries: Vec<DockerListEntry> = serde_json::from_slice(bytes)
-        .map_err(|_| DockerClientError::new("Docker inventory has an invalid shape"))?;
-    entries
-        .into_iter()
-        .map(|entry| {
-            validate_container_id(&entry.id)?;
-            let name = entry
-                .names
-                .first()
-                .map(|name| name.strip_prefix('/').unwrap_or(name).to_owned())
-                .filter(|name| !name.is_empty())
-                .unwrap_or_else(|| entry.id[..12].to_owned());
-            let state = parse_container_state(&entry.state);
-            let devcontainer = entry.labels.contains_key("devcontainer.local_folder")
-                || entry.labels.contains_key("devcontainer.config_file");
-            let shared_service = shared_services
-                .iter()
-                .find(|mapping| mapping.name == name)
-                .map(|mapping| mapping.kind);
-            let created_at_unix_ms = u64::try_from(entry.created)
-                .ok()
-                .and_then(|seconds| seconds.checked_mul(1000));
-            Ok(ContainerRecord {
-                id: entry.id,
-                name,
-                image: entry.image,
-                state,
-                health: ContainerHealth::Unknown,
-                created_at_unix_ms,
-                uptime_seconds: None,
-                devcontainer,
-                shared_service,
-                statistics: empty_statistics(state),
-            })
-        })
-        .collect()
-}
-
-fn parse_container_state(value: &str) -> ContainerState {
-    match value {
-        "created" => ContainerState::Created,
-        "restarting" => ContainerState::Restarting,
-        "running" => ContainerState::Running,
-        "removing" => ContainerState::Removing,
-        "paused" => ContainerState::Paused,
-        "exited" => ContainerState::Exited,
-        "dead" => ContainerState::Dead,
-        _ => ContainerState::Unknown,
-    }
-}
-
-pub(crate) fn empty_statistics(state: ContainerState) -> ContainerStatistics {
-    let reason = if state == ContainerState::Running {
-        "container statistics were not collected"
-    } else {
-        "container is not running"
-    };
-    unavailable_statistics(state, reason)
-}
-
-pub(crate) fn unavailable_statistics(
-    state: ContainerState,
-    reason: impl Into<String>,
-) -> ContainerStatistics {
-    let status = if state == ContainerState::Running {
-        MetricStatus::Unavailable
-    } else {
-        MetricStatus::NotApplicable
-    };
-    let reason = reason.into();
-    ContainerStatistics {
-        sampled_at_unix_ms: None,
-        cpu_percent: MetricValue::unavailable(status, reason.clone()),
-        memory_used_bytes: MetricValue::unavailable(status, reason.clone()),
-        memory_limit_bytes: MetricValue::unavailable(status, reason.clone()),
-        memory_usage_percent: MetricValue::unavailable(status, reason),
-    }
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct StatsProjection {
-    #[serde(default)]
-    read: Option<String>,
-    #[serde(default)]
-    cpu_stats: CpuStats,
-    #[serde(default)]
-    precpu_stats: CpuStats,
-    #[serde(default)]
-    memory_stats: MemoryStats,
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct CpuStats {
-    #[serde(default)]
-    cpu_usage: CpuUsage,
-    #[serde(default)]
-    system_cpu_usage: Option<u64>,
-    #[serde(default)]
-    online_cpus: Option<u32>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct CpuUsage {
-    #[serde(default)]
-    total_usage: Option<u64>,
-    #[serde(default)]
-    percpu_usage: Option<Vec<u64>>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct MemoryStats {
-    #[serde(default)]
-    usage: Option<u64>,
-    #[serde(default)]
-    limit: Option<u64>,
-    #[serde(default)]
-    stats: BTreeMap<String, u64>,
-}
-
-/// Apply one-shot Docker statistics without affecting other inventory fields.
-pub fn apply_statistics(container: &mut ContainerRecord, bytes: &[u8]) {
-    if container.state != ContainerState::Running {
-        container.statistics = empty_statistics(container.state);
-        return;
-    }
-    let projection: StatsProjection = match serde_json::from_slice(bytes) {
-        Ok(projection) => projection,
-        Err(_) => {
-            container.statistics =
-                unavailable_statistics(container.state, "Docker statistics have an invalid shape");
-            return;
-        }
-    };
-    let sampled_at_unix_ms = projection.read.as_deref().and_then(|value| {
-        OffsetDateTime::parse(value, &Rfc3339)
-            .ok()
-            .and_then(|time| u64::try_from(time.unix_timestamp()).ok())
-            .and_then(|seconds| seconds.checked_mul(1000))
-    });
-    let cpu_percent = calculate_container_cpu(&projection).map_or_else(
-        |error| MetricValue::unavailable(MetricStatus::Unavailable, error),
-        MetricValue::available,
-    );
-    let (memory_used_bytes, memory_limit_bytes, memory_usage_percent) =
-        calculate_container_memory(&projection.memory_stats);
-    container.statistics = ContainerStatistics {
-        sampled_at_unix_ms,
-        cpu_percent,
-        memory_used_bytes,
-        memory_limit_bytes,
-        memory_usage_percent,
-    };
-}
-
-fn calculate_container_cpu(projection: &StatsProjection) -> Result<f64, String> {
-    let current_total = projection
-        .cpu_stats
-        .cpu_usage
-        .total_usage
-        .ok_or_else(|| "current container CPU total is missing".to_owned())?;
-    let previous_total = projection
-        .precpu_stats
-        .cpu_usage
-        .total_usage
-        .ok_or_else(|| "previous container CPU total is missing".to_owned())?;
-    let current_system = projection
-        .cpu_stats
-        .system_cpu_usage
-        .ok_or_else(|| "current system CPU total is missing".to_owned())?;
-    let previous_system = projection
-        .precpu_stats
-        .system_cpu_usage
-        .ok_or_else(|| "previous system CPU total is missing".to_owned())?;
-    let cpu_delta = current_total
-        .checked_sub(previous_total)
-        .filter(|delta| *delta > 0)
-        .ok_or_else(|| "container CPU counters did not advance".to_owned())?;
-    let system_delta = current_system
-        .checked_sub(previous_system)
-        .filter(|delta| *delta > 0)
-        .ok_or_else(|| "system CPU counters did not advance".to_owned())?;
-    let online_cpus = projection
-        .cpu_stats
-        .online_cpus
-        .filter(|count| *count > 0)
-        .or_else(|| {
-            projection
-                .cpu_stats
-                .cpu_usage
-                .percpu_usage
-                .as_ref()
-                .and_then(|values| u32::try_from(values.len()).ok())
-                .filter(|count| *count > 0)
-        })
-        .or_else(|| {
-            projection
-                .precpu_stats
-                .cpu_usage
-                .percpu_usage
-                .as_ref()
-                .and_then(|values| u32::try_from(values.len()).ok())
-                .filter(|count| *count > 0)
-        })
-        .ok_or_else(|| "container online CPU count is missing".to_owned())?;
-    let percent = 100.0 * cpu_delta as f64 / system_delta as f64 * f64::from(online_cpus);
-    if !percent.is_finite() || percent < 0.0 {
-        return Err("container CPU utilization is invalid".to_owned());
-    }
-    Ok(percent)
-}
-
-fn calculate_container_memory(
-    stats: &MemoryStats,
-) -> (MetricValue<u64>, MetricValue<u64>, MetricValue<f64>) {
-    let used = stats.usage.map(|usage| {
-        let cache = stats
-            .stats
-            .get("total_inactive_file")
-            .or_else(|| stats.stats.get("inactive_file"))
-            .or_else(|| stats.stats.get("cache"))
-            .copied()
-            .unwrap_or(0);
-        usage.saturating_sub(cache.min(usage))
-    });
-    let used_metric = used.map_or_else(
-        || {
-            MetricValue::unavailable(
-                MetricStatus::Unavailable,
-                "container memory usage is missing",
-            )
-        },
-        MetricValue::available,
-    );
-    let limit = stats.limit.filter(|limit| *limit > 0);
-    let limit_metric = limit.map_or_else(
-        || {
-            MetricValue::unavailable(
-                MetricStatus::Unavailable,
-                "container memory limit is missing or zero",
-            )
-        },
-        MetricValue::available,
-    );
-    let percent_metric = match (used, limit) {
-        (Some(used), Some(limit)) => MetricValue::available(100.0 * used as f64 / limit as f64),
-        _ => MetricValue::unavailable(
-            MetricStatus::Unavailable,
-            "container memory percentage requires usage and a positive limit",
-        ),
-    };
-    (used_metric, limit_metric, percent_metric)
-}
-
-/// Apply only health and start timing from a rich inspect response.
-pub fn apply_inspect_projection(
-    container: &mut ContainerRecord,
-    bytes: &[u8],
-    now_unix_ms: u64,
-) -> Result<(), DockerClientError> {
-    let projection: InspectProjection = serde_json::from_slice(bytes)
-        .map_err(|_| DockerClientError::new("Docker inspect response has an invalid shape"))?;
-    container.health = projection
-        .state
-        .health
-        .map_or(ContainerHealth::None, |health| {
-            match health.status.as_str() {
-                "starting" => ContainerHealth::Starting,
-                "healthy" => ContainerHealth::Healthy,
-                "unhealthy" => ContainerHealth::Unhealthy,
-                _ => ContainerHealth::Unknown,
-            }
-        });
-    container.uptime_seconds = projection
-        .state
-        .started_at
-        .as_deref()
-        .and_then(|value| OffsetDateTime::parse(value, &Rfc3339).ok())
-        .and_then(|started| {
-            let started_ms = started.unix_timestamp_nanos() / 1_000_000;
-            let now_ms = i128::from(now_unix_ms);
-            if started_ms <= 0 || started_ms > now_ms + 5_000 {
-                return None;
-            }
-            let uptime_ms = (now_ms - started_ms).max(0);
-            u64::try_from(uptime_ms / 1000).ok()
-        })
-        .filter(|_| {
-            matches!(
-                container.state,
-                ContainerState::Running | ContainerState::Paused | ContainerState::Restarting
-            )
-        });
-    Ok(())
-}
-
-/// Validate IDs before they can be inserted into a fixed Docker path.
-pub fn validate_container_id(id: &str) -> Result<(), DockerClientError> {
-    if !(12..=64).contains(&id.len())
-        || !id.chars().all(|ch| ch.is_ascii_hexdigit())
-        || id.chars().any(|ch| ch.is_ascii_uppercase())
-    {
-        return Err(DockerClientError::new(
-            "invalid Docker container identifier",
-        ));
-    }
-    Ok(())
+    moto_dev_center_docker::collect_containers_at(&config.to_settings(), environment, now_unix_ms)
+        .await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{DockerConfig, SharedServiceMapping};
+    use moto_dev_center_core::{
+        CollectionEnvironment, ContainerHealth, ContainerRecord, ContainerState, DockerStatus,
+        MetricStatus,
+    };
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::UnixListener;
     use tokio::task::JoinHandle;
@@ -918,6 +287,34 @@ mod tests {
             "Mounts": [{ "Source": "/secret/mount" }]
         })
         .to_string();
+        let first_stats = serde_json::to_vec(&serde_json::json!({
+            "read": "2023-05-18T14:00:00Z",
+            "cpu_stats": {
+                "cpu_usage": { "total_usage": 1000, "percpu_usage": [1, 1] },
+                "system_cpu_usage": 10000,
+                "online_cpus": 16
+            },
+            "memory_stats": {
+                "usage": 1000,
+                "limit": 2000,
+                "stats": { "total_inactive_file": 250 }
+            }
+        }))
+        .unwrap();
+        let second_stats = serde_json::to_vec(&serde_json::json!({
+            "read": "2023-05-18T14:00:00.100000000Z",
+            "cpu_stats": {
+                "cpu_usage": { "total_usage": 2000, "percpu_usage": [2, 2] },
+                "system_cpu_usage": 20000,
+                "online_cpus": 16
+            },
+            "memory_stats": {
+                "usage": 1000,
+                "limit": 2000,
+                "stats": { "total_inactive_file": 250 }
+            }
+        }))
+        .unwrap();
         let (socket, server) = mock_sequence(
             "full-inventory",
             vec![
@@ -929,7 +326,11 @@ mod tests {
                 ),
                 (
                     "GET /v1.41/containers/0123456789abcdef/stats?stream=false&one-shot=true HTTP/1.1",
-                    String::from_utf8(valid_stats()).unwrap(),
+                    String::from_utf8(first_stats).unwrap(),
+                ),
+                (
+                    "GET /v1.41/containers/0123456789abcdef/stats?stream=false&one-shot=true HTTP/1.1",
+                    String::from_utf8(second_stats).unwrap(),
                 ),
             ],
         )
@@ -952,7 +353,7 @@ mod tests {
         assert_eq!(container.statistics.cpu_percent.value, Some(160.0));
         assert!(container.devcontainer);
         let requests = server.await.unwrap();
-        assert_eq!(requests.len(), 4);
+        assert_eq!(requests.len(), 5);
         let encoded = serde_json::to_string(&snapshot).unwrap();
         assert!(!encoded.contains("DO-NOT-EXPOSE"));
         assert!(!encoded.contains("/secret/mount"));
@@ -1063,6 +464,92 @@ mod tests {
     }
 
     #[test]
+    fn two_sample_stats_without_precpu_stats_compute_cpu_and_memory() {
+        let mut container = running_record();
+        let first = serde_json::json!({
+            "read": "2026-12-19T15:00:00.000000000Z",
+            "cpu_stats": {
+                "cpu_usage": { "total_usage": 1000, "percpu_usage": [1, 1] },
+                "system_cpu_usage": 10000,
+                "online_cpus": 16
+            },
+            "memory_stats": { "usage": 900, "limit": 2000, "stats": { "inactive_file": 100 } }
+        });
+        let second = serde_json::json!({
+            "read": "2026-12-19T15:00:00.100000000Z",
+            "cpu_stats": {
+                "cpu_usage": { "total_usage": 2000, "percpu_usage": [2, 2] },
+                "system_cpu_usage": 20000,
+                "online_cpus": 16
+            },
+            "memory_stats": { "usage": 1000, "limit": 2000, "stats": { "inactive_file": 250 } }
+        });
+        apply_statistics_two_samples(
+            &mut container,
+            &serde_json::to_vec(&first).unwrap(),
+            &serde_json::to_vec(&second).unwrap(),
+        );
+        assert_eq!(container.statistics.cpu_percent.value, Some(160.0));
+        assert_eq!(container.statistics.memory_used_bytes.value, Some(750));
+        assert_eq!(container.statistics.memory_limit_bytes.value, Some(2000));
+        assert_eq!(container.statistics.memory_usage_percent.value, Some(37.5));
+        assert!(container.statistics.sampled_at_unix_ms.is_some());
+    }
+
+    #[test]
+    fn zero_cpu_delta_is_available_zero_not_unavailable() {
+        let mut container = running_record();
+        let first = serde_json::json!({
+            "read": "2026-12-19T15:00:00Z",
+            "cpu_stats": { "cpu_usage": { "total_usage": 1000 }, "system_cpu_usage": 10000, "online_cpus": 8 },
+            "memory_stats": { "usage": 0, "limit": 1000, "stats": {} }
+        });
+        let second = serde_json::json!({
+            "read": "2026-12-19T15:00:00.100000000Z",
+            "cpu_stats": { "cpu_usage": { "total_usage": 1000 }, "system_cpu_usage": 20000, "online_cpus": 8 },
+            "memory_stats": { "usage": 0, "limit": 1000, "stats": {} }
+        });
+        apply_statistics_two_samples(
+            &mut container,
+            &serde_json::to_vec(&first).unwrap(),
+            &serde_json::to_vec(&second).unwrap(),
+        );
+        assert_eq!(
+            container.statistics.cpu_percent.status,
+            MetricStatus::Available
+        );
+        assert_eq!(container.statistics.cpu_percent.value, Some(0.0));
+        assert_eq!(
+            container.statistics.memory_used_bytes.status,
+            MetricStatus::Available
+        );
+        assert_eq!(container.statistics.memory_used_bytes.value, Some(0));
+        assert_eq!(container.statistics.memory_usage_percent.value, Some(0.0));
+    }
+
+    #[test]
+    fn cgroup_v2_inactive_file_and_multicore_cpu_are_supported() {
+        let mut container = running_record();
+        let first = serde_json::json!({
+            "cpu_stats": { "cpu_usage": { "total_usage": 1000 }, "system_cpu_usage": 10000, "online_cpus": 8 },
+            "memory_stats": { "usage": 1000, "limit": 4000, "stats": { "inactive_file": 500 } }
+        });
+        let second = serde_json::json!({
+            "cpu_stats": { "cpu_usage": { "total_usage": 1500 }, "system_cpu_usage": 20000, "online_cpus": 8 },
+            "memory_stats": { "usage": 2000, "limit": 4000, "stats": { "inactive_file": 500 } }
+        });
+        apply_statistics_two_samples(
+            &mut container,
+            &serde_json::to_vec(&first).unwrap(),
+            &serde_json::to_vec(&second).unwrap(),
+        );
+        // (500/10000) * 8 * 100 = 40%
+        assert_eq!(container.statistics.cpu_percent.value, Some(40.0));
+        assert_eq!(container.statistics.memory_used_bytes.value, Some(1500));
+        assert_eq!(container.statistics.memory_usage_percent.value, Some(37.5));
+    }
+
+    #[test]
     fn stats_fail_independently_and_preserve_memory_when_cpu_is_invalid() {
         let mut first = running_record();
         apply_statistics(&mut first, &valid_stats());
@@ -1080,7 +567,7 @@ mod tests {
 
         let invalid_cpu: serde_json::Value = serde_json::from_slice(&valid_stats()).unwrap();
         let mut value = invalid_cpu;
-        value["cpu_stats"]["cpu_usage"]["total_usage"] = serde_json::json!(1000);
+        value["cpu_stats"]["cpu_usage"]["total_usage"] = serde_json::json!(500);
         value["memory_stats"]["limit"] = serde_json::json!(0);
         value["memory_stats"]["stats"] = serde_json::json!({ "inactive_file": 5000 });
         apply_statistics(&mut second, &serde_json::to_vec(&value).unwrap());

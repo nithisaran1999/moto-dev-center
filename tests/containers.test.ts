@@ -23,6 +23,10 @@ function containerRecord() {
     uptime_seconds: 42,
     devcontainer: true,
     shared_service: "postgresql",
+    ports: [
+      { container_port: 5432, protocol: "tcp", host_port: 15432 },
+      { container_port: 5432, protocol: "tcp", host_port: null },
+    ],
     statistics: {
       sampled_at_unix_ms: 1000,
       cpu_percent: available(160),
@@ -43,6 +47,17 @@ function response(status = "available") {
     },
     freshness: "fresh",
     snapshot_age_seconds: 0,
+    docker_metadata: {
+      source: "bridge",
+      freshness: "fresh",
+      published_at_unix_ms: 1000,
+      snapshot_age_seconds: 0,
+      sequence: 1,
+      publisher_version: "0.1.0",
+      partial: false,
+      truncated: false,
+      error: null,
+    },
     snapshot: {
       collected_at_unix_ms: 1000,
       environment: "host",
@@ -51,6 +66,8 @@ function response(status = "available") {
         reason: status === "available" ? null : "fixture reason",
       },
       containers: status === "available" ? [containerRecord()] : [],
+      running_count: status === "available" ? 1 : null,
+      stopped_count: status === "available" ? 0 : null,
       truncated: false,
     },
   };
@@ -152,5 +169,65 @@ describe("container response validation", () => {
     expect(() =>
       parseContainersStatusResponse({ freshness: "fresh" }),
     ).toThrow();
+  });
+
+  test("preserves additive ports, counts, and bridge metadata safely", () => {
+    const parsed = parseContainersStatusResponse(response());
+    expect(parsed.snapshot?.running_count).toBe(1);
+    expect(parsed.snapshot?.stopped_count).toBe(0);
+    expect(parsed.snapshot?.containers[0].ports).toEqual([
+      { container_port: 5432, protocol: "tcp", host_port: 15432 },
+      { container_port: 5432, protocol: "tcp", host_port: null },
+    ]);
+    expect(parsed.docker_metadata?.source).toBe("bridge");
+    expect(parsed.docker_metadata?.freshness).toBe("fresh");
+  });
+
+  test("accepts legacy snapshots without additive fields as null", () => {
+    const legacy = response();
+    delete (legacy as Record<string, unknown>).docker_metadata;
+    delete (legacy.snapshot as Record<string, unknown>).running_count;
+    delete (legacy.snapshot as Record<string, unknown>).stopped_count;
+    delete (legacy.snapshot.containers[0] as Record<string, unknown>).ports;
+    const parsed = parseContainersStatusResponse(legacy);
+    expect(parsed.docker_metadata).toBeNull();
+    expect(parsed.snapshot?.running_count).toBeNull();
+    expect(parsed.snapshot?.stopped_count).toBeNull();
+    expect(parsed.snapshot?.containers[0].ports).toBeNull();
+  });
+
+  test("discards host bind addresses and preserves invalid port rejection", () => {
+    const input = response();
+    (input.snapshot.containers[0].ports as unknown[])[0] = {
+      container_port: 5432,
+      protocol: "tcp",
+      host_port: 15432,
+      ip: "0.0.0.0",
+    };
+    const parsed = parseContainersStatusResponse(input);
+    expect(JSON.stringify(parsed)).not.toContain("0.0.0.0");
+    const invalid = response();
+    (invalid.snapshot.containers[0].ports as unknown[])[0] = {
+      container_port: 70000,
+      protocol: "tcp",
+      host_port: null,
+    };
+    expect(() => parseContainersStatusResponse(invalid)).toThrow();
+  });
+
+  test("preserves stale, partial, and unavailable bridge states", () => {
+    const stale = response();
+    stale.docker_metadata = {
+      ...stale.docker_metadata,
+      freshness: "stale",
+      snapshot_age_seconds: 42,
+      partial: true,
+      error: "daemon unavailable",
+    };
+    const parsed = parseContainersStatusResponse(stale);
+    expect(parsed.docker_metadata?.freshness).toBe("stale");
+    expect(parsed.docker_metadata?.snapshot_age_seconds).toBe(42);
+    expect(parsed.docker_metadata?.partial).toBeTrue();
+    expect(parsed.docker_metadata?.error).toBe("daemon unavailable");
   });
 });

@@ -83,6 +83,24 @@ export type ContainerState =
 	'created' | 'restarting' | 'running' | 'removing' | 'paused' | 'exited' | 'dead' | 'unknown';
 export type ContainerHealth = 'none' | 'starting' | 'healthy' | 'unhealthy' | 'unknown';
 export type SharedServiceKind = 'postgresql' | 'redis' | 'other';
+export type PortProtocol = 'tcp' | 'udp' | 'sctp';
+export interface ContainerPort {
+	container_port: number;
+	protocol: PortProtocol;
+	host_port: number | null;
+}
+export type DockerMetadataSource = 'disabled' | 'direct_development' | 'bridge';
+export interface DockerMetadataStatus {
+	source: DockerMetadataSource;
+	freshness: SnapshotFreshness;
+	published_at_unix_ms: number | null;
+	snapshot_age_seconds: number | null;
+	sequence: number | null;
+	publisher_version: string | null;
+	partial: boolean;
+	truncated: boolean;
+	error: string | null;
+}
 
 export interface DockerAvailability {
 	status: DockerStatus;
@@ -107,6 +125,7 @@ export interface ContainerRecord {
 	uptime_seconds: number | null;
 	devcontainer: boolean;
 	shared_service: SharedServiceKind | null;
+	ports: ContainerPort[] | null;
 	statistics: ContainerStatistics;
 }
 
@@ -115,6 +134,8 @@ export interface ContainerSnapshot {
 	environment: CollectionEnvironment;
 	docker: DockerAvailability;
 	containers: ContainerRecord[];
+	running_count: number | null;
+	stopped_count: number | null;
 	truncated: boolean;
 }
 
@@ -123,6 +144,7 @@ export interface ContainersStatusResponse {
 	freshness: SnapshotFreshness;
 	snapshot_age_seconds: number | null;
 	snapshot: ContainerSnapshot | null;
+	docker_metadata: DockerMetadataStatus | null;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -318,6 +340,68 @@ export function parseSystemStatusResponse(value: unknown): SystemStatusResponse 
 	};
 }
 
+function nonNegativeInteger(value: unknown, label: string): number {
+	const parsed = finiteNumber(value, label);
+	if (!Number.isInteger(parsed) || parsed < 0) {
+		throw new Error(`${label} must be a non-negative integer`);
+	}
+	return parsed;
+}
+
+function optionalNonNegativeInteger(value: unknown, label: string): number | null {
+	return value === null || value === undefined ? null : nonNegativeInteger(value, label);
+}
+
+function portEntry(value: unknown, label: string): ContainerPort {
+	const source = record(value, label);
+	const containerPort = nonNegativeInteger(source.container_port, `${label}.container_port`);
+	if (containerPort < 1 || containerPort > 65535) {
+		throw new Error(`${label}.container_port must be between 1 and 65535`);
+	}
+	const hostPort = optionalNonNegativeInteger(source.host_port, `${label}.host_port`);
+	if (hostPort !== null && (hostPort < 1 || hostPort > 65535)) {
+		throw new Error(`${label}.host_port must be between 1 and 65535`);
+	}
+	return {
+		container_port: containerPort,
+		protocol: oneOf(source.protocol, ['tcp', 'udp', 'sctp'] as const, `${label}.protocol`),
+		host_port: hostPort
+	};
+}
+
+function dockerMetadataStatus(value: unknown): DockerMetadataStatus | null {
+	if (value === null || value === undefined) return null;
+	const source = record(value, 'docker_metadata');
+	return {
+		source: oneOf(
+			source.source,
+			['disabled', 'direct_development', 'bridge'] as const,
+			'docker_metadata.source'
+		),
+		freshness: oneOf(
+			source.freshness,
+			['fresh', 'stale', 'unavailable'] as const,
+			'docker_metadata.freshness'
+		),
+		published_at_unix_ms: optionalNumber(
+			source.published_at_unix_ms ?? null,
+			'docker_metadata.published_at_unix_ms'
+		),
+		snapshot_age_seconds: optionalNumber(
+			source.snapshot_age_seconds ?? null,
+			'docker_metadata.snapshot_age_seconds'
+		),
+		sequence: optionalNumber(source.sequence ?? null, 'docker_metadata.sequence'),
+		publisher_version: optionalText(
+			source.publisher_version ?? null,
+			'docker_metadata.publisher_version'
+		),
+		partial: boolean(source.partial, 'docker_metadata.partial'),
+		truncated: boolean(source.truncated, 'docker_metadata.truncated'),
+		error: optionalText(source.error ?? null, 'docker_metadata.error')
+	};
+}
+
 function containerRecord(value: unknown, label: string): ContainerRecord {
 	const source = record(value, label);
 	const statistics = record(source.statistics, `${label}.statistics`);
@@ -354,6 +438,12 @@ function containerRecord(value: unknown, label: string): ContainerRecord {
 						source.shared_service,
 						['postgresql', 'redis', 'other'] as const,
 						`${label}.shared_service`
+					),
+		ports:
+			source.ports === null || source.ports === undefined
+				? null
+				: list(source.ports, `${label}.ports`).map((port, index) =>
+						portEntry(port, `${label}.ports[${index}]`)
 					),
 		statistics: {
 			sampled_at_unix_ms: optionalNumber(
@@ -397,6 +487,8 @@ function containerSnapshot(value: unknown): ContainerSnapshot {
 		containers: list(source.containers, 'containers').map((entry, index) =>
 			containerRecord(entry, `containers[${index}]`)
 		),
+		running_count: optionalNonNegativeInteger(source.running_count, 'containers.running_count'),
+		stopped_count: optionalNonNegativeInteger(source.stopped_count, 'containers.stopped_count'),
 		truncated: boolean(source.truncated, 'containers.truncated')
 	};
 }
@@ -407,7 +499,8 @@ export function parseContainersStatusResponse(value: unknown): ContainersStatusR
 		collector: connectivity(source.collector),
 		freshness: oneOf(source.freshness, ['fresh', 'stale', 'unavailable'] as const, 'freshness'),
 		snapshot_age_seconds: optionalNumber(source.snapshot_age_seconds, 'snapshot_age_seconds'),
-		snapshot: source.snapshot === null ? null : containerSnapshot(source.snapshot)
+		snapshot: source.snapshot === null ? null : containerSnapshot(source.snapshot),
+		docker_metadata: dockerMetadataStatus(source.docker_metadata)
 	};
 }
 
@@ -460,6 +553,22 @@ export function metricStatusLabel(status: MetricStatus): string {
 
 export function formatTimestamp(unixMs: number): string {
 	return new Date(unixMs).toLocaleString();
+}
+
+export function dockerMetadataSourceLabel(source: DockerMetadataSource): string {
+	switch (source) {
+		case 'bridge':
+			return 'Docker bridge';
+		case 'direct_development':
+			return 'Direct development collector';
+		default:
+			return 'Docker disabled';
+	}
+}
+
+export function portLabel(port: ContainerPort): string {
+	const host = port.host_port !== null ? ` -> published ${port.host_port}` : '';
+	return `${port.container_port}/${port.protocol}${host}`;
 }
 
 export function environmentLabel(environment: CollectionEnvironment): string {

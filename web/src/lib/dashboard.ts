@@ -9,6 +9,8 @@ import {
 	type CollectionEnvironment,
 	type ContainersStatusResponse,
 	type DiskUsage,
+	type DockerMetadataSource,
+	type DockerMetadataStatus,
 	type DockerStatus,
 	type LoadAverages,
 	type MemoryUsage,
@@ -83,6 +85,7 @@ interface StatusLike<S extends SnapshotLike> {
 	snapshot_age_seconds: number | null;
 	snapshot: S | null;
 	workspace_metadata?: WorkspaceMetadataStatus | null;
+	docker_metadata?: DockerMetadataStatus | null;
 }
 
 export type SourceKey = 'system' | 'containers' | 'projects' | 'agents' | 'openspec';
@@ -150,9 +153,13 @@ export interface ContainerSummary {
 	availability: AvailabilityKind;
 	loading: boolean;
 	running: number | null;
+	stopped: number | null;
 	unhealthy: number | null;
 	total: number | null;
 	dockerStatus: DockerStatus | null;
+	dockerMetadataSource: DockerMetadataSource | null;
+	dockerMetadataFreshness: SnapshotFreshness | null;
+	dockerMetadataPartial: boolean;
 	truncated: boolean;
 	detail: string;
 	provenance: CollectionEnvironment | null;
@@ -678,14 +685,19 @@ function buildOpenSpecSummary(source: SourceState<OpenSpecStatusResponse>): Open
 function buildContainerSummary(source: SourceState<ContainersStatusResponse>): ContainerSummary {
 	const status = source.status;
 	const snapshot = status?.snapshot ?? null;
+	const metadata = status?.docker_metadata ?? null;
 	if (snapshot === null) {
 		return {
 			availability: 'unavailable',
 			loading: source.loading,
 			running: null,
+			stopped: null,
 			unhealthy: null,
 			total: null,
 			dockerStatus: null,
+			dockerMetadataSource: metadata?.source ?? null,
+			dockerMetadataFreshness: metadata?.freshness ?? null,
+			dockerMetadataPartial: metadata?.partial ?? false,
 			truncated: false,
 			detail: source.error ?? status?.collector.last_error ?? 'Container inventory unavailable.',
 			provenance: null
@@ -710,31 +722,53 @@ function buildContainerSummary(source: SourceState<ContainersStatusResponse>): C
 			availability,
 			loading: source.loading,
 			running: null,
+			stopped: null,
 			unhealthy: null,
 			total: null,
 			dockerStatus: docker.status,
+			dockerMetadataSource: metadata?.source ?? null,
+			dockerMetadataFreshness: metadata?.freshness ?? null,
+			dockerMetadataPartial: metadata?.partial ?? false,
 			truncated: snapshot.truncated,
 			detail: docker.reason ? `${label}: ${docker.reason}` : `${label}.`,
 			provenance: snapshot.environment
 		};
 	}
 
-	let running = 0;
+	let derivedRunning = 0;
 	let unhealthy = 0;
 	for (const container of snapshot.containers) {
-		if (container.state === 'running') running += 1;
+		if (container.state === 'running') derivedRunning += 1;
 		if (container.health === 'unhealthy') unhealthy += 1;
 	}
+	const running = snapshot.running_count ?? derivedRunning;
+	const stopped =
+		snapshot.stopped_count ?? Math.max(0, snapshot.containers.length - derivedRunning);
+	const metadataStale = metadata?.source === 'bridge' && metadata.freshness === 'stale';
+	const metadataPartial = metadata?.partial ?? false;
 	const truncated = snapshot.truncated;
+	const availability: AvailabilityKind = metadataStale
+		? 'stale'
+		: truncated || metadataPartial
+			? 'partial'
+			: 'available';
+	const staleLabel = metadataStale
+		? ` · Docker metadata stale (${metadata?.snapshot_age_seconds ?? 'unknown'}s)`
+		: '';
+	const partialLabel = metadataPartial ? ' · Docker metadata partial' : '';
 	return {
-		availability: truncated ? 'partial' : 'available',
+		availability,
 		loading: source.loading,
 		running,
+		stopped,
 		unhealthy,
 		total: snapshot.containers.length,
 		dockerStatus: docker.status,
+		dockerMetadataSource: metadata?.source ?? null,
+		dockerMetadataFreshness: metadata?.freshness ?? null,
+		dockerMetadataPartial: metadataPartial,
 		truncated,
-		detail: `${running} running, ${unhealthy} unhealthy${truncated ? ' (partial)' : ''}`,
+		detail: `${running} running, ${stopped} stopped, ${unhealthy} unhealthy${truncated || metadataPartial ? ' (partial)' : ''}${staleLabel}${partialLabel}`,
 		provenance: snapshot.environment
 	};
 }
@@ -851,7 +885,7 @@ function buildSummaryCards(
 			value: containerValue,
 			detail:
 				containers.running !== null
-					? `${containers.unhealthy ?? 0} unhealthy${containers.truncated ? ' (partial)' : ''}`
+					? `${containers.stopped ?? 0} stopped · ${containers.unhealthy ?? 0} unhealthy${containers.truncated ? ' (partial)' : ''}${containers.dockerMetadataFreshness === 'stale' ? ' · stale metadata' : ''}`
 					: containers.detail,
 			availability: containers.availability,
 			loading: containers.loading,
@@ -1241,6 +1275,25 @@ function collectUnhealthyContainers(
 		return;
 	}
 
+	const metadata = source.status?.docker_metadata ?? null;
+	if (metadata?.source === 'bridge' && metadata.freshness === 'stale') {
+		items.push({
+			kind: 'stale',
+			severity: 'warning',
+			title: 'Docker metadata stale',
+			detail: `Docker metadata snapshot is ${metadata.snapshot_age_seconds ?? 'unknown'} seconds old; inventory is not live Docker data.`,
+			href: DASHBOARD_LINKS.containers
+		});
+	}
+	if (metadata?.partial) {
+		items.push({
+			kind: 'truncated',
+			severity: 'warning',
+			title: 'Docker metadata partial',
+			detail: 'Optional Docker collection work did not complete for all containers or metrics.',
+			href: DASHBOARD_LINKS.containers
+		});
+	}
 	if (snapshot.docker.status !== 'available') {
 		const reason = snapshot.docker.reason ? `: ${snapshot.docker.reason}` : '.';
 		items.push({
