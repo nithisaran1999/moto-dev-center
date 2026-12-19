@@ -3,16 +3,20 @@
 use std::fmt;
 
 use moto_dev_center_core::{
-    AgentMonitoringSnapshot, MAX_RESPONSE_BYTES, OpenSpecSnapshot, PROTOCOL_VERSION,
-    ProjectDiscoverySnapshot, ProtocolErrorCode, ProtocolResponse, ProtocolResult,
+    AgentMonitoringSnapshot, ContainerSnapshot, MAX_RESPONSE_BYTES, OpenSpecSnapshot,
+    PROTOCOL_VERSION, ProjectDiscoverySnapshot, ProtocolErrorCode, ProtocolResponse,
+    ProtocolResult, SystemSnapshot,
 };
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::agents::{AgentMonitoringConfig, collect_agents};
+use crate::config::{DockerConfig, SystemConfig};
 use crate::discovery::{ProjectDiscoveryConfig, collect_projects};
+use crate::docker::collect_containers;
 use crate::host::collect_snapshot;
 use crate::openspec::{OpenSpecCollectionConfig, collect_openspec};
+use crate::system::collect_system;
 
 /// Result of reading a bounded newline-delimited message from a stream.
 #[derive(Debug)]
@@ -77,7 +81,7 @@ pub async fn read_bounded_line<R: AsyncRead + Unpin>(
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct RawProtocolRequest {
     protocol_version: u32,
     request_id: String,
@@ -118,74 +122,148 @@ pub fn process_request_with_all_configs(
     agent_monitoring: &AgentMonitoringConfig,
     openspec_collection: &OpenSpecCollectionConfig,
 ) -> ProtocolResponse {
-    let request: RawProtocolRequest = match serde_json::from_slice(bytes) {
+    let request = match parse_request(bytes) {
         Ok(request) => request,
-        Err(_) => {
-            return ProtocolResponse::error(
-                None,
-                ProtocolErrorCode::InvalidRequest,
-                "invalid request JSON or missing required fields",
-            );
-        }
+        Err(response) => return response,
     };
+    process_legacy_request(
+        request.clone(),
+        discovery,
+        agent_monitoring,
+        openspec_collection,
+    )
+    .unwrap_or_else(|| unsupported_method(request))
+}
 
+/// Process all legacy methods plus asynchronous infrastructure collection.
+pub async fn process_request_with_infrastructure(
+    bytes: &[u8],
+    discovery: &ProjectDiscoveryConfig,
+    agent_monitoring: &AgentMonitoringConfig,
+    openspec_collection: &OpenSpecCollectionConfig,
+    system: &SystemConfig,
+    docker: &DockerConfig,
+) -> ProtocolResponse {
+    let request = match parse_request(bytes) {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    if let Some(response) = process_legacy_request(
+        request.clone(),
+        discovery,
+        agent_monitoring,
+        openspec_collection,
+    ) {
+        return response;
+    }
+    match request.method.as_str() {
+        "get_system" => match collect_system(system).await {
+            Ok(system) => fit_system_response(request.request_id, system),
+            Err(error) => ProtocolResponse::error(
+                Some(request.request_id),
+                ProtocolErrorCode::CollectionFailed,
+                error.to_string(),
+            ),
+        },
+        "get_containers" => {
+            fit_containers_response(request.request_id, collect_containers(docker).await)
+        }
+        _ => unsupported_method(request),
+    }
+}
+
+fn parse_request(bytes: &[u8]) -> Result<RawProtocolRequest, ProtocolResponse> {
+    let request: RawProtocolRequest = serde_json::from_slice(bytes).map_err(|_| {
+        ProtocolResponse::error(
+            None,
+            ProtocolErrorCode::InvalidRequest,
+            "invalid request JSON or missing required fields",
+        )
+    })?;
     if request.request_id.trim().is_empty() {
-        return ProtocolResponse::error(
+        return Err(ProtocolResponse::error(
             Some(request.request_id),
             ProtocolErrorCode::InvalidRequest,
             "request_id must not be empty",
-        );
+        ));
     }
-
     if request.protocol_version != PROTOCOL_VERSION {
-        return ProtocolResponse::error(
+        return Err(ProtocolResponse::error(
             Some(request.request_id),
             ProtocolErrorCode::UnsupportedProtocolVersion,
             format!(
                 "unsupported protocol version {}; expected {PROTOCOL_VERSION}",
                 request.protocol_version
             ),
-        );
+        ));
     }
+    Ok(request)
+}
 
+fn unsupported_method(request: RawProtocolRequest) -> ProtocolResponse {
+    ProtocolResponse::error(
+        Some(request.request_id),
+        ProtocolErrorCode::UnsupportedMethod,
+        format!("unsupported method {:?}", request.method),
+    )
+}
+
+fn process_legacy_request(
+    request: RawProtocolRequest,
+    discovery: &ProjectDiscoveryConfig,
+    agent_monitoring: &AgentMonitoringConfig,
+    openspec_collection: &OpenSpecCollectionConfig,
+) -> Option<ProtocolResponse> {
     match request.method.as_str() {
-        "get_snapshot" => match collect_snapshot() {
+        "get_snapshot" => Some(match collect_snapshot() {
             Ok(snapshot) => ProtocolResponse::ok(request.request_id, snapshot),
             Err(error) => ProtocolResponse::error(
                 Some(request.request_id),
                 ProtocolErrorCode::CollectionFailed,
                 error.to_string(),
             ),
-        },
-        "get_projects" => match collect_projects(discovery) {
+        }),
+        "get_projects" => Some(match collect_projects(discovery) {
             Ok(projects) => fit_projects_response(request.request_id, projects),
             Err(error) => ProtocolResponse::error(
                 Some(request.request_id),
                 ProtocolErrorCode::CollectionFailed,
                 error.to_string(),
             ),
-        },
-        "get_agents" => match collect_agents(agent_monitoring, discovery) {
+        }),
+        "get_agents" => Some(match collect_agents(agent_monitoring, discovery) {
             Ok(agents) => fit_agents_response(request.request_id, agents),
             Err(error) => ProtocolResponse::error(
                 Some(request.request_id),
                 ProtocolErrorCode::CollectionFailed,
                 error.to_string(),
             ),
-        },
-        "get_openspec" => match collect_openspec(openspec_collection, discovery) {
+        }),
+        "get_openspec" => Some(match collect_openspec(openspec_collection, discovery) {
             Ok(openspec) => fit_openspec_response(request.request_id, openspec),
             Err(error) => ProtocolResponse::error(
                 Some(request.request_id),
                 ProtocolErrorCode::CollectionFailed,
                 error.to_string(),
             ),
-        },
-        _ => ProtocolResponse::error(
-            Some(request.request_id),
-            ProtocolErrorCode::UnsupportedMethod,
-            format!("unsupported method {:?}", request.method),
-        ),
+        }),
+        _ => None,
+    }
+}
+
+fn fit_system_response(request_id: String, mut system: SystemSnapshot) -> ProtocolResponse {
+    loop {
+        let response = ProtocolResponse::ok_system(request_id.clone(), system.clone());
+        match serde_json::to_vec(&response) {
+            Ok(bytes) if bytes.len() <= MAX_RESPONSE_BYTES => return response,
+            _ => {}
+        }
+        if system.mounts.pop().is_some() {
+            system.truncated = true;
+            continue;
+        }
+        system.truncated = true;
+        return ProtocolResponse::ok_system(request_id, system);
     }
 }
 
@@ -246,6 +324,25 @@ fn fit_openspec_response(request_id: String, mut openspec: OpenSpecSnapshot) -> 
         }
         openspec.truncated = true;
         return ProtocolResponse::ok_openspec(request_id, openspec);
+    }
+}
+
+fn fit_containers_response(
+    request_id: String,
+    mut containers: ContainerSnapshot,
+) -> ProtocolResponse {
+    loop {
+        let response = ProtocolResponse::ok_containers(request_id.clone(), containers.clone());
+        match serde_json::to_vec(&response) {
+            Ok(bytes) if bytes.len() <= MAX_RESPONSE_BYTES => return response,
+            _ => {}
+        }
+        if containers.containers.pop().is_some() {
+            containers.truncated = true;
+            continue;
+        }
+        containers.truncated = true;
+        return ProtocolResponse::ok_containers(request_id, containers);
     }
 }
 
@@ -330,6 +427,33 @@ pub fn log_response(response: &ProtocolResponse) {
                 environment = ?openspec.environment,
                 changes = openspec.changes.len(),
                 truncated = openspec.truncated,
+                "collector request handled"
+            );
+        }
+        ProtocolResult::Ok {
+            system: Some(system),
+            ..
+        } => {
+            tracing::info!(
+                request_id,
+                result = "ok",
+                environment = ?system.host.environment,
+                mounts = system.mounts.len(),
+                truncated = system.truncated,
+                "collector request handled"
+            );
+        }
+        ProtocolResult::Ok {
+            containers: Some(containers),
+            ..
+        } => {
+            tracing::info!(
+                request_id,
+                result = "ok",
+                environment = ?containers.environment,
+                docker = ?containers.docker.status,
+                containers = containers.containers.len(),
+                truncated = containers.truncated,
                 "collector request handled"
             );
         }
@@ -562,6 +686,7 @@ mod tests {
                 projects,
                 agents,
                 openspec,
+                ..
             } => {
                 assert!(snapshot.is_none());
                 assert!(projects.is_none());
@@ -749,6 +874,119 @@ mod tests {
             } => {
                 assert!(agents.truncated);
                 assert!(agents.agents.len() < 400);
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn oversized_system_response_is_trimmed_and_marked_truncated() {
+        use moto_dev_center_core::{
+            CollectionEnvironment, CpuMetrics, DiskUsage, HostSnapshot, LoadAverages, MemoryUsage,
+            MetricStatus, MetricValue, MountMetrics, SwapUsage,
+        };
+        let snapshot = SystemSnapshot {
+            host: HostSnapshot {
+                collected_at_unix_ms: 1_700_000_000_100,
+                environment: CollectionEnvironment::Host,
+                hostname: "host".to_owned(),
+                os_name: "Linux".to_owned(),
+                os_version: None,
+                uptime_seconds: 1,
+            },
+            sample_started_at_unix_ms: 1_700_000_000_000,
+            sample_completed_at_unix_ms: 1_700_000_000_100,
+            cpu: CpuMetrics {
+                model: None,
+                logical_cores: MetricValue::available(1),
+                usage_percent: MetricValue::available(1.0),
+                load_averages: MetricValue::available(LoadAverages {
+                    one: 0.0,
+                    five: 0.0,
+                    fifteen: 0.0,
+                }),
+            },
+            memory: MetricValue::available(MemoryUsage {
+                total_bytes: 1,
+                available_bytes: 0,
+                used_bytes: 1,
+                used_percent: 100.0,
+            }),
+            swap: MetricValue::available(SwapUsage {
+                total_bytes: 0,
+                free_bytes: 0,
+                used_bytes: 0,
+                used_percent: MetricValue::unavailable(MetricStatus::NotApplicable, "no swap"),
+            }),
+            temperature_celsius: MetricValue::unavailable(MetricStatus::Unsupported, "unsupported"),
+            mounts: (0..400)
+                .map(|index| MountMetrics {
+                    path: format!("/mount/{index}/{}", "x".repeat(500)),
+                    usage: MetricValue::available(DiskUsage {
+                        total_bytes: 100,
+                        available_bytes: 25,
+                        used_bytes: 75,
+                        used_percent: 75.0,
+                    }),
+                })
+                .collect(),
+            truncated: false,
+        };
+        let response = fit_system_response("trim".to_owned(), snapshot);
+        let encoded = serde_json::to_vec(&response).expect("response encodes");
+        assert!(encoded.len() <= MAX_RESPONSE_BYTES);
+        match response.result {
+            ProtocolResult::Ok {
+                system: Some(system),
+                ..
+            } => {
+                assert!(system.truncated);
+                assert!(system.mounts.len() < 400);
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn oversized_container_response_is_trimmed_and_marked_truncated() {
+        use crate::docker::empty_statistics;
+        use moto_dev_center_core::{
+            CollectionEnvironment, ContainerHealth, ContainerRecord, ContainerState,
+            DockerAvailability, DockerStatus,
+        };
+        let snapshot = ContainerSnapshot {
+            collected_at_unix_ms: 1_700_000_000_000,
+            environment: CollectionEnvironment::Host,
+            docker: DockerAvailability {
+                status: DockerStatus::Available,
+                reason: None,
+            },
+            containers: (0..400)
+                .map(|index| ContainerRecord {
+                    id: format!("{index:064x}"),
+                    name: format!("container-{index}"),
+                    image: format!("registry.example/image:{index}-{}", "x".repeat(500)),
+                    state: ContainerState::Exited,
+                    health: ContainerHealth::None,
+                    created_at_unix_ms: Some(1),
+                    uptime_seconds: None,
+                    devcontainer: false,
+                    shared_service: None,
+                    statistics: empty_statistics(ContainerState::Exited),
+                })
+                .collect(),
+            truncated: false,
+        };
+        let response = fit_containers_response("trim".to_owned(), snapshot);
+        let encoded = serde_json::to_vec(&response).expect("response encodes");
+        assert!(encoded.len() <= MAX_RESPONSE_BYTES);
+        match response.result {
+            ProtocolResult::Ok {
+                containers: Some(containers),
+                ..
+            } => {
+                assert!(containers.truncated);
+                assert!(containers.containers.len() < 400);
             }
             other => panic!("unexpected response: {other:?}"),
         }

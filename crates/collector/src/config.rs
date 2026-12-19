@@ -5,6 +5,8 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use moto_dev_center_core::SharedServiceKind;
+
 /// Environment variable controlling the Unix domain socket path.
 pub const SOCKET_ENV: &str = "MOTO_COLLECTOR_SOCKET";
 /// Default Unix domain socket path shared by the collector and API.
@@ -39,6 +41,16 @@ pub const OPENSPEC_MAX_CHANGES_ENV: &str = "MOTO_OPENSPEC_MAX_CHANGES";
 pub const OPENSPEC_MAX_FILE_BYTES_ENV: &str = "MOTO_OPENSPEC_MAX_FILE_BYTES";
 /// Environment variable overriding the OpenSpec collection time budget in milliseconds.
 pub const OPENSPEC_TIMEOUT_MS_ENV: &str = "MOTO_OPENSPEC_TIMEOUT_MS";
+/// Environment variable listing absolute mount paths for disk usage.
+pub const SYSTEM_MOUNTS_ENV: &str = "MOTO_SYSTEM_MOUNTS";
+/// Environment variable overriding the CPU counter sampling interval.
+pub const SYSTEM_SAMPLE_INTERVAL_MS_ENV: &str = "MOTO_SYSTEM_SAMPLE_INTERVAL_MS";
+/// Environment variable explicitly enabling native-host Docker monitoring.
+pub const DOCKER_ENABLED_ENV: &str = "MOTO_DOCKER_ENABLED";
+/// Environment variable mapping exact container names to shared-service kinds.
+pub const DOCKER_SHARED_SERVICES_ENV: &str = "MOTO_DOCKER_SHARED_SERVICES";
+/// Environment variable overriding the total Docker collection deadline.
+pub const DOCKER_TIMEOUT_MS_ENV: &str = "MOTO_DOCKER_TIMEOUT_MS";
 
 /// Default maximum directory traversal depth below each configured root.
 pub const DEFAULT_DISCOVERY_MAX_DEPTH: usize = 4;
@@ -64,6 +76,16 @@ pub const DEFAULT_OPENSPEC_MAX_CHANGES: usize = 200;
 pub const DEFAULT_OPENSPEC_MAX_FILE_BYTES: usize = 32_768;
 /// Default OpenSpec collection time budget in milliseconds.
 pub const DEFAULT_OPENSPEC_TIMEOUT_MS: u64 = 750;
+/// Default CPU counter sampling interval in milliseconds.
+pub const DEFAULT_SYSTEM_SAMPLE_INTERVAL_MS: u64 = 100;
+/// Maximum CPU counter sampling interval, kept below the API request timeout.
+pub const MAX_SYSTEM_SAMPLE_INTERVAL_MS: u64 = 750;
+/// Default total Docker collection deadline in milliseconds.
+pub const DEFAULT_DOCKER_TIMEOUT_MS: u64 = 750;
+/// Maximum total Docker collection deadline in milliseconds.
+pub const MAX_DOCKER_TIMEOUT_MS: u64 = 1500;
+/// Fixed production Docker API socket; no environment override is supported.
+pub const DOCKER_SOCKET_PATH: &str = "/var/run/docker.sock";
 
 /// Bounded discovery limits.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,6 +140,154 @@ pub struct Config {
     pub openspec_max_file_bytes: usize,
     /// OpenSpec collection time budget.
     pub openspec_timeout: Duration,
+    /// System resource collection settings.
+    pub system: SystemConfig,
+    /// Docker inventory collection settings.
+    pub docker: DockerConfig,
+}
+
+/// Exact configured shared-service mapping.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SharedServiceMapping {
+    /// Exact normalized Docker container name.
+    pub name: String,
+    /// Explicit service classification.
+    pub kind: SharedServiceKind,
+}
+
+/// Docker collection configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DockerConfig {
+    /// Whether native-host Docker monitoring was explicitly enabled.
+    pub enabled: bool,
+    /// Exact shared-service mappings.
+    pub shared_services: Vec<SharedServiceMapping>,
+    /// Total collection deadline.
+    pub timeout: Duration,
+    /// Fixed production path or a directly injected mock path for tests.
+    pub socket_path: PathBuf,
+}
+
+impl Default for DockerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            shared_services: Vec::new(),
+            timeout: Duration::from_millis(DEFAULT_DOCKER_TIMEOUT_MS),
+            socket_path: PathBuf::from(DOCKER_SOCKET_PATH),
+        }
+    }
+}
+
+impl DockerConfig {
+    /// Build Docker settings from optional environment values.
+    pub fn from_values(
+        enabled: Option<&str>,
+        shared_services: Option<&str>,
+        timeout_ms: Option<&str>,
+    ) -> Result<Self, ConfigError> {
+        let enabled = match enabled.map(str::trim) {
+            None | Some("") | Some("false") => false,
+            Some("true") => true,
+            Some(value) => {
+                return Err(ConfigError::new(format!(
+                    "{DOCKER_ENABLED_ENV} must be true or false, got {value:?}"
+                )));
+            }
+        };
+        let timeout_ms =
+            parse_positive_u64(timeout_ms, DOCKER_TIMEOUT_MS_ENV, DEFAULT_DOCKER_TIMEOUT_MS)?;
+        if timeout_ms > MAX_DOCKER_TIMEOUT_MS {
+            return Err(ConfigError::new(format!(
+                "{DOCKER_TIMEOUT_MS_ENV} must not exceed {MAX_DOCKER_TIMEOUT_MS}"
+            )));
+        }
+        Ok(Self {
+            enabled,
+            shared_services: parse_shared_services(shared_services)?,
+            timeout: Duration::from_millis(timeout_ms),
+            ..Self::default()
+        })
+    }
+}
+
+/// Fixed local source paths, injectable for deterministic system tests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SystemSourcePaths {
+    /// Aggregate and per-CPU counters.
+    pub cpu_stat: PathBuf,
+    /// CPU model and logical processor metadata.
+    pub cpu_info: PathBuf,
+    /// System load averages.
+    pub load_average: PathBuf,
+    /// Memory and swap counters.
+    pub memory: PathBuf,
+    /// Thermal zone parent directory.
+    pub thermal_root: PathBuf,
+    /// Kernel hostname source.
+    pub hostname: PathBuf,
+    /// OS release metadata source.
+    pub os_release: PathBuf,
+    /// System uptime source.
+    pub uptime: PathBuf,
+}
+
+impl Default for SystemSourcePaths {
+    fn default() -> Self {
+        Self {
+            cpu_stat: PathBuf::from("/proc/stat"),
+            cpu_info: PathBuf::from("/proc/cpuinfo"),
+            load_average: PathBuf::from("/proc/loadavg"),
+            memory: PathBuf::from("/proc/meminfo"),
+            thermal_root: PathBuf::from("/sys/class/thermal"),
+            hostname: PathBuf::from("/proc/sys/kernel/hostname"),
+            os_release: PathBuf::from("/etc/os-release"),
+            uptime: PathBuf::from("/proc/uptime"),
+        }
+    }
+}
+
+/// System resource collection configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SystemConfig {
+    /// Absolute mount paths in deterministic configured order.
+    pub mounts: Vec<PathBuf>,
+    /// Delay between aggregate CPU counter samples.
+    pub sample_interval: Duration,
+    /// Fixed or test-injected local source paths.
+    pub sources: SystemSourcePaths,
+}
+
+impl Default for SystemConfig {
+    fn default() -> Self {
+        Self {
+            mounts: vec![PathBuf::from("/")],
+            sample_interval: Duration::from_millis(DEFAULT_SYSTEM_SAMPLE_INTERVAL_MS),
+            sources: SystemSourcePaths::default(),
+        }
+    }
+}
+
+impl SystemConfig {
+    /// Build system settings from optional environment values.
+    pub fn from_values(mounts: Option<&str>, sample_ms: Option<&str>) -> Result<Self, ConfigError> {
+        let mounts = parse_system_mounts(mounts)?;
+        let sample_ms = parse_positive_u64(
+            sample_ms,
+            SYSTEM_SAMPLE_INTERVAL_MS_ENV,
+            DEFAULT_SYSTEM_SAMPLE_INTERVAL_MS,
+        )?;
+        if sample_ms > MAX_SYSTEM_SAMPLE_INTERVAL_MS {
+            return Err(ConfigError::new(format!(
+                "{SYSTEM_SAMPLE_INTERVAL_MS_ENV} must not exceed {MAX_SYSTEM_SAMPLE_INTERVAL_MS}"
+            )));
+        }
+        Ok(Self {
+            mounts,
+            sample_interval: Duration::from_millis(sample_ms),
+            sources: SystemSourcePaths::default(),
+        })
+    }
 }
 
 /// Error returned when collector configuration is invalid.
@@ -161,7 +331,7 @@ impl Config {
         let openspec_max_changes = env::var(OPENSPEC_MAX_CHANGES_ENV).ok();
         let openspec_max_file_bytes = env::var(OPENSPEC_MAX_FILE_BYTES_ENV).ok();
         let openspec_timeout_ms = env::var(OPENSPEC_TIMEOUT_MS_ENV).ok();
-        Self::from_complete_values(
+        let mut config = Self::from_complete_values(
             socket.as_deref(),
             roots.as_deref(),
             gitlab_hosts.as_deref(),
@@ -178,7 +348,17 @@ impl Config {
             openspec_max_changes.as_deref(),
             openspec_max_file_bytes.as_deref(),
             openspec_timeout_ms.as_deref(),
-        )
+        )?;
+        config.system = SystemConfig::from_values(
+            env::var(SYSTEM_MOUNTS_ENV).ok().as_deref(),
+            env::var(SYSTEM_SAMPLE_INTERVAL_MS_ENV).ok().as_deref(),
+        )?;
+        config.docker = DockerConfig::from_values(
+            env::var(DOCKER_ENABLED_ENV).ok().as_deref(),
+            env::var(DOCKER_SHARED_SERVICES_ENV).ok().as_deref(),
+            env::var(DOCKER_TIMEOUT_MS_ENV).ok().as_deref(),
+        )?;
+        Ok(config)
     }
 
     /// Build configuration from an optional raw socket path value with default discovery settings.
@@ -364,6 +544,8 @@ impl Config {
             openspec_max_changes,
             openspec_max_file_bytes,
             openspec_timeout,
+            system: SystemConfig::default(),
+            docker: DockerConfig::default(),
         })
     }
 
@@ -372,6 +554,91 @@ impl Config {
     pub fn socket_path(&self) -> &Path {
         &self.socket_path
     }
+}
+
+fn parse_shared_services(value: Option<&str>) -> Result<Vec<SharedServiceMapping>, ConfigError> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    if value.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut mappings: Vec<SharedServiceMapping> = Vec::new();
+    for raw in value.split(',') {
+        let entry = raw.trim();
+        let Some((name, raw_kind)) = entry.split_once('=') else {
+            return Err(ConfigError::new(format!(
+                "{DOCKER_SHARED_SERVICES_ENV} entries must use name=kind, got {entry:?}"
+            )));
+        };
+        let valid_name = !name.is_empty()
+            && name
+                .chars()
+                .next()
+                .is_some_and(|ch| ch.is_ascii_alphanumeric())
+            && name
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '-'));
+        if !valid_name {
+            return Err(ConfigError::new(format!(
+                "{DOCKER_SHARED_SERVICES_ENV} contains invalid container name {name:?}"
+            )));
+        }
+        let kind = match raw_kind {
+            "postgresql" => SharedServiceKind::PostgreSql,
+            "redis" => SharedServiceKind::Redis,
+            "other" => SharedServiceKind::Other,
+            _ => {
+                return Err(ConfigError::new(format!(
+                    "{DOCKER_SHARED_SERVICES_ENV} contains unsupported service kind {raw_kind:?}"
+                )));
+            }
+        };
+        if mappings.iter().any(|mapping| mapping.name == name) {
+            return Err(ConfigError::new(format!(
+                "{DOCKER_SHARED_SERVICES_ENV} contains duplicate container name {name:?}"
+            )));
+        }
+        mappings.push(SharedServiceMapping {
+            name: name.to_owned(),
+            kind,
+        });
+    }
+    Ok(mappings)
+}
+
+fn parse_system_mounts(value: Option<&str>) -> Result<Vec<PathBuf>, ConfigError> {
+    let Some(value) = value else {
+        return Ok(vec![PathBuf::from("/")]);
+    };
+    if value.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    if value.contains('\0') {
+        return Err(ConfigError::new(format!(
+            "{SYSTEM_MOUNTS_ENV} must not contain NUL characters"
+        )));
+    }
+
+    let mut mounts = Vec::new();
+    for raw in value.split(':') {
+        let entry = raw.trim();
+        if entry.is_empty() {
+            return Err(ConfigError::new(format!(
+                "{SYSTEM_MOUNTS_ENV} must not contain empty entries"
+            )));
+        }
+        let path = PathBuf::from(entry);
+        if !path.is_absolute() {
+            return Err(ConfigError::new(format!(
+                "{SYSTEM_MOUNTS_ENV} entries must be absolute paths, got {entry:?}"
+            )));
+        }
+        if !mounts.contains(&path) {
+            mounts.push(path);
+        }
+    }
+    Ok(mounts)
 }
 
 fn parse_project_roots(value: Option<&str>) -> Result<Vec<PathBuf>, ConfigError> {
@@ -551,6 +818,96 @@ mod tests {
             config.openspec_timeout,
             Duration::from_millis(DEFAULT_OPENSPEC_TIMEOUT_MS)
         );
+    }
+
+    #[test]
+    fn docker_configuration_is_opt_in_and_strictly_validated() {
+        let defaults = DockerConfig::from_values(None, None, None).expect("defaults are valid");
+        assert!(!defaults.enabled);
+        assert_eq!(defaults.socket_path, PathBuf::from(DOCKER_SOCKET_PATH));
+        assert_eq!(defaults.timeout, Duration::from_millis(750));
+        assert!(defaults.shared_services.is_empty());
+
+        let config = DockerConfig::from_values(
+            Some("true"),
+            Some("shared-postgres=postgresql,cache=redis,other-service=other"),
+            Some("500"),
+        )
+        .expect("valid Docker settings");
+        assert!(config.enabled);
+        assert_eq!(config.shared_services.len(), 3);
+        assert_eq!(
+            config.shared_services[0].kind,
+            SharedServiceKind::PostgreSql
+        );
+        assert_eq!(config.shared_services[1].kind, SharedServiceKind::Redis);
+        assert_eq!(config.shared_services[2].kind, SharedServiceKind::Other);
+        assert_eq!(config.timeout, Duration::from_millis(500));
+        assert_eq!(config.socket_path, PathBuf::from(DOCKER_SOCKET_PATH));
+
+        for (enabled, services, timeout, expected) in [
+            (Some("yes"), None, None, DOCKER_ENABLED_ENV),
+            (None, Some("postgres"), None, DOCKER_SHARED_SERVICES_ENV),
+            (
+                None,
+                Some("/postgres=postgresql"),
+                None,
+                DOCKER_SHARED_SERVICES_ENV,
+            ),
+            (
+                None,
+                Some("postgres=mysql"),
+                None,
+                DOCKER_SHARED_SERVICES_ENV,
+            ),
+            (
+                None,
+                Some("postgres=redis,postgres=other"),
+                None,
+                DOCKER_SHARED_SERVICES_ENV,
+            ),
+            (None, None, Some("0"), DOCKER_TIMEOUT_MS_ENV),
+            (None, None, Some("1501"), DOCKER_TIMEOUT_MS_ENV),
+        ] {
+            let error = DockerConfig::from_values(enabled, services, timeout)
+                .expect_err("invalid Docker setting is rejected");
+            assert!(error.to_string().contains(expected));
+        }
+    }
+
+    #[test]
+    fn system_mounts_and_sampling_are_validated() {
+        let defaults = SystemConfig::from_values(None, None).expect("defaults are valid");
+        assert_eq!(defaults.mounts, vec![PathBuf::from("/")]);
+        assert_eq!(defaults.sample_interval, Duration::from_millis(100));
+        assert_eq!(defaults.sources, SystemSourcePaths::default());
+
+        let disabled = SystemConfig::from_values(Some("  "), None).expect("blank disables mounts");
+        assert!(disabled.mounts.is_empty());
+
+        let config = SystemConfig::from_values(Some("/var:/:/var:/srv"), Some("250"))
+            .expect("custom system settings are valid");
+        assert_eq!(
+            config.mounts,
+            vec![
+                PathBuf::from("/var"),
+                PathBuf::from("/"),
+                PathBuf::from("/srv")
+            ]
+        );
+        assert_eq!(config.sample_interval, Duration::from_millis(250));
+
+        for (mounts, sample, expected) in [
+            (Some("relative"), None, SYSTEM_MOUNTS_ENV),
+            (Some("/valid::/other"), None, SYSTEM_MOUNTS_ENV),
+            (None, Some("0"), SYSTEM_SAMPLE_INTERVAL_MS_ENV),
+            (None, Some("fast"), SYSTEM_SAMPLE_INTERVAL_MS_ENV),
+            (None, Some("751"), SYSTEM_SAMPLE_INTERVAL_MS_ENV),
+        ] {
+            let error = SystemConfig::from_values(mounts, sample)
+                .expect_err("invalid system setting is rejected");
+            assert!(error.to_string().contains(expected));
+        }
     }
 
     #[test]

@@ -153,6 +153,90 @@ async fn valid_snapshot_request_returns_host_information_and_shutdown_cleans_soc
 }
 
 #[tokio::test]
+async fn system_request_returns_only_system_payload_with_real_fixed_sources() {
+    let socket = TempSocket::new("system");
+    let server = start_server(ServerConfig::new(socket.path()));
+    let request = ProtocolRequest {
+        protocol_version: PROTOCOL_VERSION,
+        request_id: "system-1".to_owned(),
+        method: ProtocolMethod::GetSystem,
+    };
+    let response = send_request(socket.path(), &request).await;
+    assert_eq!(response.request_id.as_deref(), Some("system-1"));
+    let system = match response.result {
+        ProtocolResult::Ok {
+            snapshot: None,
+            projects: None,
+            agents: None,
+            openspec: None,
+            system: Some(system),
+            containers: None,
+        } => system,
+        other => panic!("unexpected response: {other:?}"),
+    };
+    assert_eq!(system.host.environment, detect_current_environment());
+    assert!(system.sample_completed_at_unix_ms >= system.sample_started_at_unix_ms);
+    assert!(
+        system
+            .cpu
+            .logical_cores
+            .value
+            .is_some_and(|cores| cores > 0)
+    );
+    assert!(system.cpu.usage_percent.value.is_some());
+    assert!(
+        system
+            .memory
+            .value
+            .is_some_and(|memory| memory.total_bytes > 0)
+    );
+    assert_eq!(system.mounts.len(), 1);
+    assert_eq!(system.mounts[0].path, "/");
+    assert!(system.mounts[0].usage.value.is_some());
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn containers_request_is_disabled_by_default_and_other_methods_survive() {
+    let socket = TempSocket::new("containers-disabled");
+    let server = start_server(ServerConfig::new(socket.path()));
+    let request = ProtocolRequest {
+        protocol_version: PROTOCOL_VERSION,
+        request_id: "containers-1".to_owned(),
+        method: ProtocolMethod::GetContainers,
+    };
+    let response = send_request(socket.path(), &request).await;
+    let containers = match response.result {
+        ProtocolResult::Ok {
+            snapshot: None,
+            projects: None,
+            agents: None,
+            openspec: None,
+            system: None,
+            containers: Some(containers),
+        } => containers,
+        other => panic!("unexpected response: {other:?}"),
+    };
+    assert_eq!(
+        containers.docker.status,
+        moto_dev_center_core::DockerStatus::Disabled
+    );
+    assert!(containers.containers.is_empty());
+    assert!(!containers.truncated);
+    assert_eq!(containers.environment, detect_current_environment());
+
+    let host = send_request(socket.path(), &snapshot_request("host-after-disabled")).await;
+    assert!(matches!(
+        host.result,
+        ProtocolResult::Ok {
+            snapshot: Some(_),
+            ..
+        }
+    ));
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn malformed_request_returns_error_and_server_survives() {
     let socket = TempSocket::new("malformed");
     let server = start_server(ServerConfig::new(socket.path()));
@@ -560,6 +644,7 @@ async fn openspec_request_returns_progress_associations_dedup_and_preserves_lega
             projects: None,
             agents: None,
             openspec: Some(openspec),
+            ..
         } => openspec,
         other => panic!("unexpected response: {other:?}"),
     };
@@ -619,6 +704,7 @@ async fn openspec_request_returns_progress_associations_dedup_and_preserves_lega
             projects: None,
             agents: None,
             openspec: None,
+            ..
         }
     ));
     let projects_response = send_request(socket.path(), &projects_request("projects-legacy")).await;
@@ -629,6 +715,7 @@ async fn openspec_request_returns_progress_associations_dedup_and_preserves_lega
             projects: Some(_),
             agents: None,
             openspec: None,
+            ..
         }
     ));
     let agents_response = send_request(socket.path(), &agents_request("agents-legacy")).await;
@@ -639,6 +726,7 @@ async fn openspec_request_returns_progress_associations_dedup_and_preserves_lega
             projects: None,
             agents: Some(_),
             openspec: None,
+            ..
         }
     ));
 

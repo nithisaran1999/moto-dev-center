@@ -70,10 +70,11 @@ dev-api:
 collector:
     cargo run -p moto-dev-center-collector --bin moto-collector
 
-# Run collector protocol and API collector integration tests
+# Run collector, system, mock-Docker, API, and frontend integration tests
 test-collector:
     cargo test -p moto-dev-center-collector
     cargo test -p moto-dev-center-api
+    bun test tests/infrastructure.test.ts tests/containers.test.ts tests/container-page.test.ts
 
 # Run project-scoped Pi agent status bridge tests
 test-bridge:
@@ -97,7 +98,7 @@ lint:
 # Run backend tests, bridge tests, and frontend checks
 test:
     cargo test --workspace
-    bun test tests/agent-status-extension.test.ts
+    bun test tests
     cd web && bun run check
 
 # Run the full non-mutating quality gate

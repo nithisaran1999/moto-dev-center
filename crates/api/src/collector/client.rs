@@ -7,9 +7,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use moto_dev_center_core::{
-    AgentMonitoringSnapshot, HostSnapshot, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, OpenSpecSnapshot,
-    PROTOCOL_VERSION, ProjectDiscoverySnapshot, ProtocolErrorCode, ProtocolMethod, ProtocolRequest,
-    ProtocolResponse, ProtocolResult,
+    AgentMonitoringSnapshot, ContainerSnapshot, HostSnapshot, MAX_REQUEST_BYTES,
+    MAX_RESPONSE_BYTES, OpenSpecSnapshot, PROTOCOL_VERSION, ProjectDiscoverySnapshot,
+    ProtocolErrorCode, ProtocolMethod, ProtocolRequest, ProtocolResponse, ProtocolResult,
+    SystemSnapshot,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
@@ -114,6 +115,22 @@ impl CollectorClient {
         }
     }
 
+    /// Fetch one system resource snapshot using protocol version 1.
+    pub async fn fetch_system(&self) -> Result<SystemSnapshot, CollectorClientError> {
+        match tokio::time::timeout(self.request_timeout, self.fetch_system_inner()).await {
+            Ok(result) => result,
+            Err(_) => Err(CollectorClientError::Timeout),
+        }
+    }
+
+    /// Fetch one Docker container snapshot using protocol version 1.
+    pub async fn fetch_containers(&self) -> Result<ContainerSnapshot, CollectorClientError> {
+        match tokio::time::timeout(self.request_timeout, self.fetch_containers_inner()).await {
+            Ok(result) => result,
+            Err(_) => Err(CollectorClientError::Timeout),
+        }
+    }
+
     /// Fetch one OpenSpec progress snapshot using protocol version 1.
     pub async fn fetch_openspec(&self) -> Result<OpenSpecSnapshot, CollectorClientError> {
         match tokio::time::timeout(self.request_timeout, self.fetch_openspec_inner()).await {
@@ -128,7 +145,7 @@ impl CollectorClient {
             ProtocolResult::Ok {
                 snapshot: Some(snapshot),
                 ..
-            } => Ok(snapshot),
+            } => Ok(*snapshot),
             ProtocolResult::Ok { .. } => Err(CollectorClientError::InvalidResponse(
                 "protocol response did not include a host snapshot".to_owned(),
             )),
@@ -144,7 +161,7 @@ impl CollectorClient {
             ProtocolResult::Ok {
                 projects: Some(projects),
                 ..
-            } => Ok(projects),
+            } => Ok(*projects),
             ProtocolResult::Ok { .. } => Err(CollectorClientError::InvalidResponse(
                 "protocol response did not include a project snapshot".to_owned(),
             )),
@@ -160,9 +177,41 @@ impl CollectorClient {
             ProtocolResult::Ok {
                 agents: Some(agents),
                 ..
-            } => Ok(agents),
+            } => Ok(*agents),
             ProtocolResult::Ok { .. } => Err(CollectorClientError::InvalidResponse(
                 "protocol response did not include an agent snapshot".to_owned(),
+            )),
+            ProtocolResult::Error { code, message } => {
+                Err(CollectorClientError::Protocol { code, message })
+            }
+        }
+    }
+
+    async fn fetch_system_inner(&self) -> Result<SystemSnapshot, CollectorClientError> {
+        let response = self.request(ProtocolMethod::GetSystem).await?;
+        match response.result {
+            ProtocolResult::Ok {
+                system: Some(system),
+                ..
+            } => Ok(*system),
+            ProtocolResult::Ok { .. } => Err(CollectorClientError::InvalidResponse(
+                "protocol response did not include a system snapshot".to_owned(),
+            )),
+            ProtocolResult::Error { code, message } => {
+                Err(CollectorClientError::Protocol { code, message })
+            }
+        }
+    }
+
+    async fn fetch_containers_inner(&self) -> Result<ContainerSnapshot, CollectorClientError> {
+        let response = self.request(ProtocolMethod::GetContainers).await?;
+        match response.result {
+            ProtocolResult::Ok {
+                containers: Some(containers),
+                ..
+            } => Ok(*containers),
+            ProtocolResult::Ok { .. } => Err(CollectorClientError::InvalidResponse(
+                "protocol response did not include a container snapshot".to_owned(),
             )),
             ProtocolResult::Error { code, message } => {
                 Err(CollectorClientError::Protocol { code, message })

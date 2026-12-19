@@ -25,7 +25,7 @@ pub struct CollectionError {
 }
 
 impl CollectionError {
-    fn new(message: impl Into<String>) -> Self {
+    pub(crate) fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
         }
@@ -58,15 +58,32 @@ pub fn collect_snapshot_from_paths(
     uptime_path: &Path,
     environment: CollectionEnvironment,
 ) -> Result<HostSnapshot, CollectionError> {
+    let collected_at_unix_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0);
+    collect_snapshot_from_paths_at(
+        hostname_path,
+        os_release_path,
+        uptime_path,
+        environment,
+        collected_at_unix_ms,
+    )
+}
+
+/// Collect basic host information with an explicit collection timestamp.
+pub fn collect_snapshot_from_paths_at(
+    hostname_path: &Path,
+    os_release_path: &Path,
+    uptime_path: &Path,
+    environment: CollectionEnvironment,
+    collected_at_unix_ms: u64,
+) -> Result<HostSnapshot, CollectionError> {
     let hostname = read_required_trimmed(hostname_path, "hostname")?;
     let os_release = read_required_text(os_release_path, "OS release")?;
     let (os_name, os_version) = parse_os_release(&os_release)?;
     let uptime_text = read_required_text(uptime_path, "uptime")?;
     let uptime_seconds = parse_uptime(&uptime_text)?;
-    let collected_at_unix_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as u64)
-        .unwrap_or(0);
 
     Ok(HostSnapshot {
         collected_at_unix_ms,

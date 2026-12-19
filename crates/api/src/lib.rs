@@ -6,16 +6,18 @@
 pub mod agents;
 pub mod collector;
 pub mod config;
+pub mod containers;
 pub mod logging;
 pub mod openspec;
 pub mod projects;
+pub mod system;
 
 use axum::extract::State;
 use axum::routing::get;
 use axum::{Json, Router};
 use moto_dev_center_core::{
-    AgentsStatusResponse, CollectorStatusResponse, HealthResponse, OpenSpecStatusResponse,
-    ProjectsStatusResponse, VersionResponse,
+    AgentsStatusResponse, CollectorStatusResponse, ContainersStatusResponse, HealthResponse,
+    OpenSpecStatusResponse, ProjectsStatusResponse, SystemStatusResponse, VersionResponse,
 };
 use tokio::net::TcpListener;
 use tower_http::trace::{DefaultMakeSpan, DefaultOnResponse, TraceLayer};
@@ -24,9 +26,11 @@ use tracing::Level;
 pub use agents::AgentCache;
 pub use collector::{CollectorCache, CollectorClient, CollectorConfig};
 pub use config::{Config, ConfigError};
+pub use containers::ContainerCache;
 pub use logging::init_tracing;
 pub use openspec::OpenSpecCache;
 pub use projects::ProjectCache;
+pub use system::SystemCache;
 
 #[derive(Clone)]
 struct AppState {
@@ -34,6 +38,8 @@ struct AppState {
     projects: ProjectCache,
     agents: AgentCache,
     openspec: OpenSpecCache,
+    system: SystemCache,
+    containers: ContainerCache,
 }
 
 /// Build the API router with offline collector, project, agent, and OpenSpec caches.
@@ -86,6 +92,44 @@ pub fn app_with_complete_caches(
     agents: AgentCache,
     openspec: OpenSpecCache,
 ) -> Router {
+    let stale_after = collector.stale_after();
+    app_with_system_cache(
+        collector,
+        projects,
+        agents,
+        openspec,
+        SystemCache::new(stale_after),
+    )
+}
+
+/// Build the API router with specific existing caches and a system cache.
+pub fn app_with_system_cache(
+    collector: CollectorCache,
+    projects: ProjectCache,
+    agents: AgentCache,
+    openspec: OpenSpecCache,
+    system: SystemCache,
+) -> Router {
+    let stale_after = collector.stale_after();
+    app_with_infrastructure_caches(
+        collector,
+        projects,
+        agents,
+        openspec,
+        system,
+        ContainerCache::new(stale_after),
+    )
+}
+
+/// Build the API router with all six domain caches.
+pub fn app_with_infrastructure_caches(
+    collector: CollectorCache,
+    projects: ProjectCache,
+    agents: AgentCache,
+    openspec: OpenSpecCache,
+    system: SystemCache,
+    containers: ContainerCache,
+) -> Router {
     let trace_layer = TraceLayer::new_for_http()
         .make_span_with(DefaultMakeSpan::new().level(Level::INFO))
         .on_response(DefaultOnResponse::new().level(Level::INFO));
@@ -97,12 +141,16 @@ pub fn app_with_complete_caches(
         .route("/api/projects", get(projects_status))
         .route("/api/agents", get(agents_status))
         .route("/api/openspec", get(openspec_status))
+        .route("/api/system", get(system_status))
+        .route("/api/containers", get(containers_status))
         .layer(trace_layer)
         .with_state(AppState {
             collector,
             projects,
             agents,
             openspec,
+            system,
+            containers,
         })
 }
 
@@ -128,6 +176,14 @@ async fn agents_status(State(state): State<AppState>) -> Json<AgentsStatusRespon
 
 async fn openspec_status(State(state): State<AppState>) -> Json<OpenSpecStatusResponse> {
     Json(state.openspec.status().await)
+}
+
+async fn system_status(State(state): State<AppState>) -> Json<SystemStatusResponse> {
+    Json(state.system.status().await)
+}
+
+async fn containers_status(State(state): State<AppState>) -> Json<ContainersStatusResponse> {
+    Json(state.containers.status().await)
 }
 
 /// Resolve when the process receives SIGINT or SIGTERM.
@@ -174,6 +230,8 @@ pub async fn run(config: Config) -> Result<(), String> {
     let project_cache = ProjectCache::new(collector_config.stale_after);
     let agent_cache = AgentCache::new(collector_config.stale_after);
     let openspec_cache = OpenSpecCache::new(collector_config.stale_after);
+    let system_cache = SystemCache::new(collector_config.stale_after);
+    let container_cache = ContainerCache::new(collector_config.stale_after);
     let client = CollectorClient::new(
         collector_config.socket_path.clone(),
         collector_config.request_timeout,
@@ -208,14 +266,31 @@ pub async fn run(config: Config) -> Result<(), String> {
         collector_config.refresh_interval,
     );
     let openspec_refresh_handle = openspec::spawn_openspec_refresh_task(
-        client,
+        client.clone(),
         openspec_cache.clone(),
+        collector_config.refresh_interval,
+    );
+    let system_refresh_handle = system::spawn_system_refresh_task(
+        client.clone(),
+        system_cache.clone(),
+        collector_config.refresh_interval,
+    );
+    let container_refresh_handle = containers::spawn_container_refresh_task(
+        client,
+        container_cache.clone(),
         collector_config.refresh_interval,
     );
 
     let serve_result = axum::serve(
         listener,
-        app_with_complete_caches(cache, project_cache, agent_cache, openspec_cache),
+        app_with_infrastructure_caches(
+            cache,
+            project_cache,
+            agent_cache,
+            openspec_cache,
+            system_cache,
+            container_cache,
+        ),
     )
     .with_graceful_shutdown(shutdown_signal())
     .await;
@@ -228,6 +303,10 @@ pub async fn run(config: Config) -> Result<(), String> {
     let _ = agent_refresh_handle.await;
     openspec_refresh_handle.abort();
     let _ = openspec_refresh_handle.await;
+    system_refresh_handle.abort();
+    let _ = system_refresh_handle.await;
+    container_refresh_handle.abort();
+    let _ = container_refresh_handle.await;
     tracing::info!("collector refresh tasks stopped");
 
     serve_result.map_err(|error| format!("server error: {error}"))?;
