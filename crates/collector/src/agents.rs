@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fs::{self, File};
 use std::io::Read;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -31,6 +31,8 @@ const MAX_WORKSPACE_PATH_LEN: usize = 4096;
 pub struct AgentMonitoringConfig {
     /// Optional restricted bridge directory; unset disables agent monitoring.
     pub status_dir: Option<PathBuf>,
+    /// Optional restricted production bridge group GID.
+    pub status_group_gid: Option<u32>,
     /// Heartbeat age after which active agents become stale.
     pub stale_after: Duration,
     /// Age after which agent records are omitted.
@@ -47,6 +49,7 @@ impl Default for AgentMonitoringConfig {
     fn default() -> Self {
         Self {
             status_dir: None,
+            status_group_gid: None,
             stale_after: Duration::from_secs(DEFAULT_AGENT_STALE_AFTER_SECS),
             retention: Duration::from_secs(DEFAULT_AGENT_RETENTION_SECS),
             max_records: DEFAULT_AGENT_MAX_RECORDS,
@@ -69,12 +72,20 @@ impl AgentMonitoringConfig {
     ) -> Self {
         Self {
             status_dir,
+            status_group_gid: None,
             stale_after,
             retention,
             max_records,
             max_file_bytes,
             timeout,
         }
+    }
+
+    /// Enable restricted production group bridge mode for the configured GID.
+    #[must_use]
+    pub fn with_status_group_gid(mut self, group_gid: Option<u32>) -> Self {
+        self.status_group_gid = group_gid;
+        self
     }
 }
 
@@ -244,10 +255,15 @@ fn scan_bridge_records(
         Ok(metadata) => metadata,
         Err(_) => return Ok((AgentIntegrationStatus::Unavailable, Vec::new(), false)),
     };
-    if metadata.file_type().is_symlink()
-        || !metadata.is_dir()
-        || (metadata.permissions().mode() & 0o077) != 0
-    {
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Ok((AgentIntegrationStatus::Unavailable, Vec::new(), false));
+    }
+    if let Some(expected_gid) = config.status_group_gid {
+        let mode = metadata.permissions().mode() & 0o7777;
+        if mode != 0o750 || metadata.gid() != expected_gid {
+            return Ok((AgentIntegrationStatus::Unavailable, Vec::new(), false));
+        }
+    } else if (metadata.permissions().mode() & 0o7777) != 0o700 {
         return Ok((AgentIntegrationStatus::Unavailable, Vec::new(), false));
     }
 
@@ -290,6 +306,12 @@ fn scan_bridge_records(
         if metadata.len() > config.max_file_bytes as u64 {
             truncated = true;
             continue;
+        }
+        if let Some(expected_gid) = config.status_group_gid {
+            let mode = metadata.permissions().mode() & 0o7777;
+            if mode != 0o640 || metadata.gid() != expected_gid {
+                continue;
+            }
         }
 
         let bytes = match read_bounded_file(&path, config.max_file_bytes) {

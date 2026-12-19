@@ -1,8 +1,10 @@
 //! Unix domain socket server for the collector protocol.
 
+use std::ffi::CString;
 use std::fmt;
 use std::future::Future;
 use std::io;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -16,7 +18,10 @@ use tokio::task::JoinSet;
 use tokio::time::timeout;
 
 use crate::agents::AgentMonitoringConfig;
-use crate::config::{DockerConfig, SystemConfig};
+use crate::config::{
+    DEFAULT_SOCKET_MODE, DockerConfig, PRODUCTION_SOCKET_DIR_MODE, PRODUCTION_SOCKET_MODE,
+    SocketAccessConfig, SystemConfig,
+};
 use crate::discovery::ProjectDiscoveryConfig;
 use crate::openspec::OpenSpecCollectionConfig;
 use crate::protocol::{
@@ -34,6 +39,8 @@ pub const DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 pub struct ServerConfig {
     /// Unix domain socket path to bind.
     pub socket_path: PathBuf,
+    /// Restricted socket access settings.
+    pub socket_access: SocketAccessConfig,
     /// Timeout applied to each connection's request/response exchange.
     pub io_timeout: Duration,
     /// Maximum time to wait for in-flight connections during shutdown.
@@ -56,6 +63,7 @@ impl ServerConfig {
     pub fn new(socket_path: impl Into<PathBuf>) -> Self {
         Self {
             socket_path: socket_path.into(),
+            socket_access: SocketAccessConfig::default(),
             io_timeout: DEFAULT_IO_TIMEOUT,
             drain_timeout: DEFAULT_DRAIN_TIMEOUT,
             project_discovery: ProjectDiscoveryConfig::default(),
@@ -64,6 +72,13 @@ impl ServerConfig {
             system_collection: SystemConfig::default(),
             docker_collection: DockerConfig::default(),
         }
+    }
+
+    /// Override restricted production socket access settings.
+    #[must_use]
+    pub fn with_socket_access(mut self, socket_access: SocketAccessConfig) -> Self {
+        self.socket_access = socket_access;
+        self
     }
 
     /// Override the per-connection I/O timeout.
@@ -175,6 +190,134 @@ impl Drop for SocketGuard {
     }
 }
 
+fn effective_uid() -> u32 {
+    // SAFETY: `geteuid` has no preconditions.
+    unsafe { libc::geteuid() }
+}
+
+fn process_has_group(gid: u32) -> bool {
+    // SAFETY: `getegid` has no preconditions.
+    if unsafe { libc::getegid() } == gid {
+        return true;
+    }
+    // SAFETY: querying the required supplementary group count is safe.
+    let count = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
+    if count <= 0 {
+        return false;
+    }
+    let mut groups = vec![0 as libc::gid_t; count as usize];
+    // SAFETY: the vector buffer has capacity for `count` gid entries.
+    let filled = unsafe { libc::getgroups(count, groups.as_mut_ptr()) };
+    filled > 0 && groups[..filled as usize].contains(&gid)
+}
+
+fn validate_socket_parent(
+    socket_path: &Path,
+    access: &SocketAccessConfig,
+) -> Result<(), ServerError> {
+    let Some(parent) = socket_path.parent() else {
+        if access.is_production_group_mode() {
+            return Err(ServerError::new(
+                "production socket path must have a parent directory",
+            ));
+        }
+        return Ok(());
+    };
+    if parent.as_os_str().is_empty() {
+        if access.is_production_group_mode() {
+            return Err(ServerError::new(
+                "production socket path must be absolute with a parent directory",
+            ));
+        }
+        return Ok(());
+    }
+    let metadata = std::fs::symlink_metadata(parent).map_err(|_| {
+        ServerError::new(format!(
+            "socket parent directory does not exist: {}",
+            parent.display()
+        ))
+    })?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(ServerError::new(format!(
+            "socket parent path is not a real directory: {}",
+            parent.display()
+        )));
+    }
+    if !access.is_production_group_mode() {
+        return Ok(());
+    }
+    let Some(group_gid) = access.group_gid else {
+        return Ok(());
+    };
+    let mode = metadata.permissions().mode() & 0o7777;
+    if mode != PRODUCTION_SOCKET_DIR_MODE {
+        return Err(ServerError::new(format!(
+            "production socket parent {} must have mode 0750, found {mode:04o}",
+            parent.display()
+        )));
+    }
+    if metadata.uid() != effective_uid() {
+        return Err(ServerError::new(format!(
+            "production socket parent {} must be owned by the collector service user",
+            parent.display()
+        )));
+    }
+    if metadata.gid() != group_gid {
+        return Err(ServerError::new(format!(
+            "production socket parent {} must belong to configured restricted group {group_gid}",
+            parent.display()
+        )));
+    }
+    Ok(())
+}
+
+fn validate_process_group_membership(access: &SocketAccessConfig) -> Result<(), ServerError> {
+    if let Some(group_gid) = access.group_gid {
+        if !process_has_group(group_gid) {
+            return Err(ServerError::new(format!(
+                "collector service user is not a member of configured socket group {group_gid}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn apply_socket_permissions(
+    socket_path: &Path,
+    access: &SocketAccessConfig,
+) -> Result<(), ServerError> {
+    if let Some(group_gid) = access.group_gid {
+        let path = CString::new(socket_path.as_os_str().as_bytes()).map_err(|_| {
+            ServerError::new(format!(
+                "socket path contains NUL: {}",
+                socket_path.display()
+            ))
+        })?;
+        // SAFETY: `path` is NUL-terminated and `chown` only updates ownership.
+        let result = unsafe { libc::chown(path.as_ptr(), libc::uid_t::MAX, group_gid) };
+        if result != 0 {
+            return Err(ServerError::new(format!(
+                "failed to set socket group on {}: {}",
+                socket_path.display(),
+                io::Error::last_os_error()
+            )));
+        }
+    }
+    let expected_mode = if access.is_production_group_mode() {
+        PRODUCTION_SOCKET_MODE
+    } else {
+        DEFAULT_SOCKET_MODE
+    };
+    std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(expected_mode)).map_err(
+        |error| {
+            ServerError::new(format!(
+                "failed to set socket permissions on {}: {error}",
+                socket_path.display()
+            ))
+        },
+    )
+}
+
 /// Bound collector server ready to accept connections.
 pub struct CollectorServer {
     listener: UnixListener,
@@ -191,22 +334,8 @@ pub struct CollectorServer {
 impl CollectorServer {
     /// Bind the configured Unix domain socket.
     pub fn bind(config: ServerConfig) -> Result<Self, ServerError> {
-        if let Some(parent) = config.socket_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                if !parent.exists() {
-                    return Err(ServerError::new(format!(
-                        "socket parent directory does not exist: {}",
-                        parent.display()
-                    )));
-                }
-                if !parent.is_dir() {
-                    return Err(ServerError::new(format!(
-                        "socket parent path is not a directory: {}",
-                        parent.display()
-                    )));
-                }
-            }
-        }
+        validate_socket_parent(&config.socket_path, &config.socket_access)?;
+        validate_process_group_membership(&config.socket_access)?;
 
         match std::fs::symlink_metadata(&config.socket_path) {
             Ok(metadata) => {
@@ -233,6 +362,9 @@ impl CollectorServer {
             }
         }
 
+        // The production unit sets UMask=0077 and the runtime directory is
+        // 0750, so the socket has no group/world access before permissions are
+        // applied below. Group access is granted only after ownership/checks.
         let listener = UnixListener::bind(&config.socket_path).map_err(|error| {
             ServerError::new(format!(
                 "failed to bind collector socket {}: {error}",
@@ -240,14 +372,9 @@ impl CollectorServer {
             ))
         })?;
 
-        if let Err(error) =
-            std::fs::set_permissions(&config.socket_path, std::fs::Permissions::from_mode(0o600))
-        {
+        if let Err(error) = apply_socket_permissions(&config.socket_path, &config.socket_access) {
             let _ = std::fs::remove_file(&config.socket_path);
-            return Err(ServerError::new(format!(
-                "failed to set socket permissions on {}: {error}",
-                config.socket_path.display()
-            )));
+            return Err(error);
         }
 
         let metadata = match std::fs::symlink_metadata(&config.socket_path) {
@@ -260,6 +387,21 @@ impl CollectorServer {
                 )));
             }
         };
+        let expected_mode = if config.socket_access.is_production_group_mode() {
+            PRODUCTION_SOCKET_MODE
+        } else {
+            DEFAULT_SOCKET_MODE
+        };
+        if metadata.permissions().mode() & 0o7777 != expected_mode
+            || (config.socket_access.is_production_group_mode()
+                && Some(metadata.gid()) != config.socket_access.group_gid)
+        {
+            let _ = std::fs::remove_file(&config.socket_path);
+            return Err(ServerError::new(format!(
+                "bound socket {} did not match restricted permissions",
+                config.socket_path.display()
+            )));
+        }
 
         let guard = SocketGuard {
             path: config.socket_path,
@@ -269,6 +411,8 @@ impl CollectorServer {
 
         tracing::info!(
             socket = %guard.path.display(),
+            mode = format!("{:04o}", metadata.permissions().mode() & 0o7777),
+            group_gid = ?config.socket_access.group_gid,
             io_timeout_ms = config.io_timeout.as_millis() as u64,
             drain_timeout_ms = config.drain_timeout.as_millis() as u64,
             "collector bound Unix domain socket"
@@ -544,6 +688,103 @@ mod tests {
         assert_eq!(mode, 0o600);
         drop(server);
         assert!(!path.exists());
+    }
+
+    fn current_gid() -> u32 {
+        // SAFETY: `getegid` has no preconditions.
+        unsafe { libc::getegid() }
+    }
+
+    fn production_dir(label: &str) -> (PathBuf, RemoveOnDrop) {
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("moto-c-prod-{}-{}-{label}", std::process::id(), id));
+        std::fs::create_dir(&dir).expect("prod dir creates");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o750))
+            .expect("prod dir mode");
+        let cleanup_path = dir.clone();
+        let cleanup = RemoveOnDrop(cleanup_path);
+        (dir, cleanup)
+    }
+
+    #[tokio::test]
+    async fn production_group_socket_uses_restricted_mode_and_directory() {
+        let (dir, cleanup) = production_dir("secure");
+        let path = dir.join("collector.sock");
+        let mut config = ServerConfig::new(&path);
+        config.socket_access = crate::config::SocketAccessConfig {
+            group_gid: Some(current_gid()),
+            mode: 0o660,
+        };
+        let server = CollectorServer::bind(config).expect("production socket binds");
+        let metadata = std::fs::symlink_metadata(&path).expect("socket metadata");
+        assert!(metadata.file_type().is_socket());
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o660);
+        assert_eq!(metadata.gid(), current_gid());
+        drop(server);
+        assert!(!path.exists());
+        drop(cleanup);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[tokio::test]
+    async fn production_group_socket_rejects_insecure_parent_and_non_member_group() {
+        let (dir, _cleanup) = production_dir("insecure");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = dir.join("collector.sock");
+        let mut config = ServerConfig::new(&path);
+        config.socket_access = crate::config::SocketAccessConfig {
+            group_gid: Some(current_gid()),
+            mode: 0o660,
+        };
+        let error = CollectorServer::bind(config)
+            .err()
+            .expect("insecure parent mode is rejected");
+        assert!(error.to_string().contains("0750"));
+        assert!(!path.exists());
+
+        let (secure_dir, _cleanup2) = production_dir("group");
+        let path = secure_dir.join("collector.sock");
+        let mut config = ServerConfig::new(&path);
+        config.socket_access = crate::config::SocketAccessConfig {
+            group_gid: Some(4_000_000_000),
+            mode: 0o660,
+        };
+        let error = CollectorServer::bind(config)
+            .err()
+            .expect("group-mismatched parent is rejected");
+        assert!(error.to_string().contains("must belong"));
+        assert!(!path.exists());
+
+        let membership_error =
+            validate_process_group_membership(&crate::config::SocketAccessConfig {
+                group_gid: Some(4_000_000_000),
+                mode: 0o660,
+            })
+            .expect_err("non-member group is rejected");
+        assert!(membership_error.to_string().contains("not a member"));
+    }
+
+    #[tokio::test]
+    async fn production_group_socket_rejects_symlinked_parent() {
+        let (dir, _cleanup) = production_dir("real");
+        let link_parent = std::env::temp_dir().join(format!(
+            "moto-c-link-{}-{}",
+            std::process::id(),
+            NEXT_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::os::unix::fs::symlink(&dir, &link_parent).expect("symlink creates");
+        let path = link_parent.join("collector.sock");
+        let mut config = ServerConfig::new(&path);
+        config.socket_access = crate::config::SocketAccessConfig {
+            group_gid: Some(current_gid()),
+            mode: 0o660,
+        };
+        let error = CollectorServer::bind(config)
+            .err()
+            .expect("symlinked parent is rejected");
+        assert!(error.to_string().contains("real directory"));
+        let _ = std::fs::remove_file(&link_parent);
     }
 
     #[tokio::test]

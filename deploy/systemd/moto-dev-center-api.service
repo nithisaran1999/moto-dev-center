@@ -1,0 +1,46 @@
+[Unit]
+Description=Moto Dev Center API and static dashboard
+Documentation=file://@DEPLOY_ROOT@/current/README.md
+After=network.target moto-dev-center-collector.service
+Wants=moto-dev-center-collector.service
+StartLimitIntervalSec=60s
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=@API_USER@
+Group=@API_USER@
+SupplementaryGroups=@SOCKET_GROUP@
+ExecStart=@DEPLOY_ROOT@/current/bin/moto-dev-center-api
+EnvironmentFile=@ETC_DIR@/api.env
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=15s
+UMask=0077
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=moto-dev-center-api
+
+# Sandboxing and loopback-only service. No Docker socket or docker group access.
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadOnlyPaths=@DEPLOY_ROOT@
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target

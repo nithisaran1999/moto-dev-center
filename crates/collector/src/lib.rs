@@ -24,8 +24,8 @@ pub mod system;
 
 pub use agents::{AgentMonitoringConfig, AgentMonitoringError, collect_agents, collect_agents_at};
 pub use config::{
-    Config, ConfigError, DiscoveryLimits, DockerConfig, SharedServiceMapping, SystemConfig,
-    SystemSourcePaths,
+    Config, ConfigError, DiscoveryLimits, DockerConfig, SharedServiceMapping, SocketAccessConfig,
+    SystemConfig, SystemSourcePaths,
 };
 pub use discovery::{
     DiscoveryError, ProjectDiscoveryConfig, classify_remote_url, collect_projects,
