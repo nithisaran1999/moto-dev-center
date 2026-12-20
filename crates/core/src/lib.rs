@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod ai_usage;
 pub mod collector;
+pub mod tasks;
 pub mod workspace;
 
 pub use ai_usage::{
@@ -43,6 +44,16 @@ pub use collector::{
     ProjectsStatusResponse, ProtocolErrorCode, ProtocolMethod, ProtocolRequest, ProtocolResponse,
     ProtocolResult, RemoteInfo, RemoteProvider, SharedServiceKind, SnapshotFreshness, SwapUsage,
     SystemSnapshot, SystemStatusResponse, WorkingTreeStatus, sanitize_docker_reason,
+};
+pub use tasks::{
+    AssociationResolution, AssociationResolutionState, CreateTaskRequest, EditTaskRequest,
+    OpenSpecChangeRef, RevisionRequest, TASK_DEFAULT_LIMIT, TASK_DESCRIPTION_MAX_CHARS,
+    TASK_MAX_BODY_BYTES, TASK_MAX_LIMIT, TASK_MAX_OFFSET, TASK_REFERENCE_MAX_CHARS,
+    TASK_SEARCH_MAX_CHARS, TASK_TITLE_MAX_CHARS, TASKS_ENABLED_ENV, TASKS_STATE_DIR_ENV,
+    TASKS_TRUSTED_ORIGIN_ENV, Task, TaskArchivedFilter, TaskAssociations, TaskListQuery,
+    TaskListResponse, TaskPriority, TaskSortField, TaskStatus, TaskView, TransitionTaskRequest,
+    normalize_description, normalize_origin, normalize_reference, normalize_search,
+    normalize_title, origin_header_matches, validate_due_date,
 };
 pub use workspace::{
     DEFAULT_WORKSPACE_METADATA_MAX_FILE_BYTES, DEFAULT_WORKSPACE_METADATA_STALE_AFTER_SECS,

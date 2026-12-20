@@ -1722,8 +1722,10 @@ name = "moto-dev-center-api"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "libc",
  "moto-dev-center-core",
  "moto-dev-center-workspace",
+ "rusqlite",
  "serde",
  "serde_json",
  "tokio",

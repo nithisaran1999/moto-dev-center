@@ -27,6 +27,8 @@ PrivateTmp=yes
 PrivateDevices=yes
 ProtectSystem=strict
 ProtectHome=yes
+@API_TASK_STATE_DIRECTIVE@
+@API_TASK_STATE_MODE_DIRECTIVE@
 ReadOnlyPaths=@DEPLOY_ROOT@
 ProtectKernelTunables=yes
 ProtectKernelModules=yes

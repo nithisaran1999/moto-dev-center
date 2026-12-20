@@ -15,6 +15,10 @@ fi
 HEALTH_URL="http://${CHECK_HOST}:${API_PORT}/api/health"
 WEB_URL="http://127.0.0.1:${WEB_PORT}/"
 LOG_FILE="$(mktemp "${TMPDIR:-/tmp}/moto-dev-smoke.XXXXXX.log")"
+TASK_STATE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/moto-dev-smoke-tasks.XXXXXX")"
+chmod 0700 "$TASK_STATE_DIR"
+TASKS_TRUSTED_ORIGIN="${MOTO_TASKS_TRUSTED_ORIGIN:-http://localhost:5173}"
+TASKS_URL="http://${CHECK_HOST}:${API_PORT}/api/tasks"
 dev_pid=""
 
 port_in_use() {
@@ -43,6 +47,7 @@ cleanup() {
     wait "$dev_pid" 2>/dev/null || true
   fi
   rm -f -- "$LOG_FILE"
+  rm -rf -- "$TASK_STATE_DIR"
   exit "$status"
 }
 
@@ -62,6 +67,9 @@ setsid env \
   MOTO_DEV_CENTER_PORT="$API_PORT" \
   MOTO_DEV_CENTER_WEB_PORT="$WEB_PORT" \
   MOTO_API_PROXY_TARGET="http://127.0.0.1:${API_PORT}" \
+  MOTO_TASKS_ENABLED=true \
+  MOTO_TASKS_STATE_DIR="$TASK_STATE_DIR" \
+  MOTO_TASKS_TRUSTED_ORIGIN="$TASKS_TRUSTED_ORIGIN" \
   just dev >"$LOG_FILE" 2>&1 &
 dev_pid=$!
 
@@ -110,4 +118,28 @@ if [[ "$web_ready" -ne 1 ]]; then
   exit 1
 fi
 
-printf 'Smoke test passed: %s returned HTTP 200 with status "ok" and %s responded.\n' "$HEALTH_URL" "$WEB_URL"
+tasks_response="$(curl -sS --max-time 3 -w '\n%{http_code}' "$TASKS_URL?limit=1" 2>/dev/null || true)"
+tasks_code="${tasks_response##*$'\n'}"
+tasks_body="${tasks_response%$'\n'*}"
+if [[ "$tasks_code" != "200" ]] || ! jq -e '.items | type == "array"' >/dev/null 2>&1 <<<"$tasks_body"; then
+  echo "ERROR: task API read smoke check failed (HTTP $tasks_code)." >&2
+  tail -n 80 -- "$LOG_FILE" >&2 || true
+  exit 1
+fi
+created_response="$(curl -sS --max-time 3 -w '\n%{http_code}' -X POST "$TASKS_URL" \
+  -H "Origin: $TASKS_TRUSTED_ORIGIN" -H 'Content-Type: application/json' \
+  --data '{"title":"Smoke test task"}' 2>/dev/null || true)"
+created_code="${created_response##*$'\n'}"
+created_body="${created_response%$'\n'*}"
+if [[ "$created_code" != "201" ]] || ! jq -e '.title == "Smoke test task" and .revision == 1' >/dev/null 2>&1 <<<"$created_body"; then
+  echo "ERROR: isolated temporary task creation smoke check failed (HTTP $created_code)." >&2
+  exit 1
+fi
+forged_code="$(curl -sS --max-time 3 -o /dev/null -w '%{http_code}' -X POST "$TASKS_URL" \
+  -H 'Content-Type: application/json' --data '{}' 2>/dev/null || true)"
+if [[ "$forged_code" != "403" ]]; then
+  echo "ERROR: task mutation without canonical Origin was not rejected with HTTP 403 (got $forged_code)." >&2
+  exit 1
+fi
+
+printf 'Smoke test passed: %s returned HTTP 200 with status "ok", %s responded, and isolated temporary task API read/create/origin checks passed.\n' "$HEALTH_URL" "$WEB_URL"
