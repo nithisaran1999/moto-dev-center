@@ -444,6 +444,16 @@ sudo env MOTO_HUMAN_USER=moto deploy/scripts/deploy-production.sh upgrade \
 # Upgrade to a release already staged under /opt/moto-dev-center/releases
 sudo deploy/scripts/deploy-production.sh upgrade --release <new-name>
 
+# Task management is disabled by default in production; explicit opt-in requires a single
+# canonical HTTPS origin and explicit Tailnet-policy/single-operator trust confirmation.
+# Activation writes only managed API env/unit state, provisions the API-owned 0700 task directory,
+# verifies rendered unit security, and rolls back modified API artifacts on failure.
+sudo deploy/scripts/deploy-production.sh configure \
+  --enable-tasks --tasks-trusted-origin https://<tailnet-host>.<tailnet>.ts.net \
+  --accept-single-operator-tailnet-trust
+# Disablement removes API task access/write directive, reports disabled, and preserves task data.
+sudo deploy/scripts/deploy-production.sh configure --disable-tasks
+
 # Explicit Docker monitoring activation/disablement (operator risk acceptance; default off)
 sudo deploy/scripts/deploy-production.sh configure \
   --enable-docker-monitoring --accept-docker-socket-risk
@@ -463,6 +473,99 @@ sudo deploy/scripts/deploy-production.sh uninstall [--purge-release-root] [--rem
 `upgrade --source-root` accepts an unprivileged packaged release root, copies it into a root-owned staging directory under the deployment releases path, verifies checksums, manifest compatibility, and binary compatibility, validates migrated environment files and rendered systemd units against the staged release, and only then switches the `current` release symlink. Any failure before or after activation rolls back the current symlink, staged release, unit files, and environment files to their pre-upgrade state while retaining prior releases; `validate --artifact-only --source-root ...` checks package structure and binary compatibility without reading production environment files.
 
 Install/upgrade create deployment-owned service accounts/groups (`moto-dev-center-api`, `moto-dev-center-collector` socket group, `moto-dev-center-agent-status` bridge group—even though the Pi bridge is disabled—`moto-dev-center-workspace` group, and dedicated `moto-dev-center-docker` group/`moto-dev-center-docker-publisher` account), `/run/moto-dev-center`, `/etc/moto-dev-center`, and units. They never install packages, modify global Workmux/Pi configuration, alter Tailscale, activate Docker monitoring, add accounts to the `docker` group, or change repository/home permissions. Rollback switches/revalidates binaries/static assets and restarts services; it does not downgrade unit templates/env/Tailscale policy. Rollback to a retained release without `moto-docker-publisher` disables/stops the Docker publisher, removes collector Docker bridge additions, and preserves system/workspace monitoring. Uninstall stops/disables/removes deployment units (including Docker publisher when deployed), removes empty bridge directories, and preserves releases/env/accounts/Tailscale/DevContainers/repositories/host Docker configuration unless explicit flags remove deployment-owned release/accounts.
+
+## Task management deployment (disabled by default, explicit opt-in)
+
+Task management is **disabled by default in production**. Fresh installs and upgrades keep `MOTO_TASKS_ENABLED=false`, blank `MOTO_TASKS_STATE_DIR`, and blank `MOTO_TASKS_TRUSTED_ORIGIN` in `api.env`, and the rendered API systemd unit contains no task `StateDirectory`/`StateDirectoryMode` directive. Upgrade preserves only an already explicitly enabled valid configuration and never enables tasks implicitly. The API itself also fails closed: task endpoints return a structured disabled error by default, and an enabled configuration without a single valid canonical trusted origin or safe owner-only storage reports configuration/storage unavailable while existing health/collector/read-only endpoints continue serving.
+
+### Explicit activation and disablement
+
+Only the explicit operator command activates production task access:
+
+```bash
+sudo deploy/scripts/deploy-production.sh configure \
+  --enable-tasks --tasks-trusted-origin https://<tailnet-host>.<tailnet>.ts.net \
+  --accept-single-operator-tailnet-trust
+```
+
+Activation refuses before changing files/services unless all of the following hold: `--enable-tasks` is present, exactly one canonical HTTPS origin is supplied (`https://host[:port]` with no path, query, fragment, userinfo, wildcard, list, or control/whitespace), and `--accept-single-operator-tailnet-trust` explicitly confirms a restrictive Tailnet access policy plus localized trust assumptions. The configured value should be the exact browser-origin host used through Tailscale Serve HTTPS (the trusted origin is compared exactly; it is never derived from `Host` or `X-Forwarded-*` headers). Activation refuses unsupported/combined options and unsafe existing state paths (symlink, wrong owner, group/world mode). It provisions or validates `/var/lib/moto-dev-center-tasks` owned by the `moto-dev-center-api` user with mode `0700`, renders exactly `StateDirectory=moto-dev-center-tasks`/`StateDirectoryMode=0700` on the API unit, writes only managed task keys and the API unit, restarts only affected API service state when not `--no-start`, verifies rendered unit/security, and transactionally restores modified API env/unit/service artifacts on failure while preserving existing task data and unrelated services. Other units and environments never receive task state paths or `MOTO_TASKS_*` configuration.
+
+Disablement is explicit and preserves data:
+
+```bash
+sudo deploy/scripts/deploy-production.sh configure --disable-tasks
+```
+
+This clears enablement/origin/state path, removes the API task state-directory write directive, restarts only changed API state, reports task endpoints disabled, and leaves the task database/state directory and unrelated services untouched. Install/upgrade keep tasks disabled unless an operator has explicitly activated them; rollback and uninstall preserve the task state directory/database.
+
+### Security trust boundary (single-operator, CSRF is not authentication)
+
+The task write boundary is part of the existing loopback-only API + tailnet-only Tailscale Serve HTTPS model; it does not add a listener, public proxy, Funnel rule, port forwarding, wildcard CORS, or cross-origin write path. All task mutation methods require exactly one `Origin` header equal to the explicitly configured canonical origin and `Content-Type: application/json` (optional charset). Missing, `null`, empty, malformed, multiple, foreign, or mismatched origins fail with HTTP 403 before body parsing/mutation; non-JSON bodies fail with HTTP 415; no permissive CORS headers or preflight are emitted. `Host`, `X-Forwarded-Host`, `X-Forwarded-Proto`, `Forwarded`, and other headers are never used to derive or expand trust. GET/HEAD task routes are strictly read-only; no task state changes through GET or query strings.
+
+**CSRF protection is not authentication.** The MVP is explicitly a single-operator deployment with no implicit user identity, login/sessions, roles, task owners/assignees, or multi-user authorization claims. Any client permitted by the private network/Tailnet policy and able to send the configured Origin can mutate tasks. Before activation the operator must confirm the active Tailscale policy restricts access to the intended single operator and trusted devices/users, verify Tailscale Serve remains tailnet-only with Funnel/public listeners disabled, and document the localized trust assumptions. Do not expose this writable API beyond a trusted tailnet or use it for multi-user workloads without authentication/authorization design first.
+
+### State isolation and API-only write access
+
+When enabled, the API service user owns `/var/lib/moto-dev-center-tasks` (`0700`) with `tasks.sqlite3` and sidecar files mode `0600`; the only task write path is that dedicated directory via the conditional API `StateDirectory`. Existing API sandboxing (`ProtectSystem=strict`, `ProtectHome=yes`, `NoNewPrivileges=yes`, `UMask=0077`, loopback bind, restricted socket group, no capabilities, no Docker/tmux/SSH access) remains unchanged. Collector, workspace publisher, Docker publisher, and AI usage publisher units/environments have no task state path/group/read or write access; task storage is separate from AI usage storage. `/home` permissions/ACLs, repositories, DevContainers, and unrelated services are never modified.
+
+### Backup, restore, upgrade, rollback, and uninstall procedure
+
+Deployment automation never migrates, deletes, or prunes task data and never reads task contents. API startup applies pending schema migrations transactionally and preserves rows; a failed migration rolls back, and an older binary encountering a newer schema refuses task reads/writes without altering the file. Take a manual consistent backup before schema-changing upgrades (operator root action, outside repository/state directory; never inspect task contents unnecessarily):
+
+```bash
+# Manual pre-upgrade backup with the API stopped for a consistent file copy
+sudo systemctl stop moto-dev-center-api.service
+sudo install -d -m 0700 -o root -g root /var/backups/moto-dev-center
+sudo sqlite3 /var/lib/moto-dev-center-tasks/tasks.sqlite3 \
+  ".backup '/var/backups/moto-dev-center/tasks-<release>-$(date -u +%Y%m%dT%H%M%SZ).sqlite3'"
+sudo systemctl start moto-dev-center-api.service
+```
+
+To restore after a failed or schema-incompatible rollback, keep the API stopped, restore the backup to `/var/lib/moto-dev-center-tasks/tasks.sqlite3`, restore `moto-dev-center-api` ownership/mode `0600` (and ensure no stale `-wal`/`-shm` sidecars from the replaced database remain), validate with `PRAGMA integrity_check`, then start the API and run read-only verification. Upgrade/rollback to compatible task-aware releases preserves the database and existing tasks; rollback to a legacy release without task support leaves the database unchanged while task functionality is unavailable; failed rollback validation leaves the active release/services/database unchanged. Uninstall removes deployment units and does not delete `/var/lib/moto-dev-center-tasks`; remove it only by explicit documented manual operator action after backup.
+
+### Status and verification checks
+
+`deploy-production.sh status` reports `tasks_enabled`, `tasks_trusted_origin_configured` (presence, never secrets), and task directory mode/owner when present. Read-only `deploy-production.sh verify` validates task env consistency (disabled requires blank origin/path and no unit directive; enabled requires exact state path/HTTPS canonical origin/directory `0700` owner API user/database file `0600`), checks no collector/publisher task access, and through loopback probes task API behavior without reading task contents: disabled `GET /api/tasks` returns 503; enabled missing-Origin and foreign-Origin mutations return 403, spoofed `Host`/`X-Forwarded-Host` without Origin returns 403, non-JSON returns 415, no CORS header is returned, and same-origin JSON `{}` returns validation 400 without mutation. Repository checks never deploy or claim native results.
+
+### Development acceptance record (`feat/task-management`)
+
+Manual development acceptance was completed in the isolated local development environment using the temporary SQLite task database, isolated collector socket, loopback API port `13000`, and frontend port `15173` with container provenance. This is **development acceptance evidence only** and is not native production verification or operator trust acceptance.
+
+Recorded evidence:
+- **Create, edit, and status transitions:** manual UI/API acceptance created and edited tasks and moved tasks across lifecycle statuses; the preserved temporary task list showed updated tasks with advanced revisions (including a `done`/`urgent` task at revision `10`) and task details displayed the updated timestamps/revision.
+- **Archive and restore:** manual acceptance verified reversible archive and restore behavior, including archived filtering/read-only state and restoration to the prior status without hard delete.
+- **List, search, and filtering:** manual acceptance exercised Kanban/list rendering, search, status/priority/project/worktree/archived filters, sorting, and pagination against the task API.
+- **Revision conflict protection and visible notification:** manual acceptance verified stale-revision protection returns a conflict with current state, keeps inline conflict/error state and unsaved drafts, shows the conflict warning notification, and never silently overwrites or retries; the automated notification/dialog regression suite passed.
+- **Project, worktree, and OpenSpec associations:** with the isolated development collector discovering only the configured current repository roots, `/api/projects` and `/api/openspec` were `fresh`/`connected` with container provenance and no truncation; the observed task `Review Dashboard` returned `state: "resolved"` and `snapshot_freshness: "fresh"` for all three associations: project `moto-dev-center` (`/home/moto/projects/moto-dev-center`), linked worktree `/home/moto/projects/moto-dev-center-worktrees/feat-task-management` (branch `feat/task-management`), and OpenSpec change `add-task-management` (`implementation`, `24/26`) on that worktree. Existing task data was preserved when the collector was attached.
+- **Context truthfulness:** agent integration remained `disabled` with `workmux_native_status` `unsupported` and zero agents, while AI usage metadata/project usage remained `disabled`/unavailable with null summary; no provider credentials, raw Pi sessions, production databases, Docker socket, or production collector sockets were accessed.
+- **Cleanup:** only the isolated acceptance collector/API/frontend processes were stopped and their temporary task database/runtime files were removed; production services were not modified.
+
+### Separate manual native verification checklist (not executed by repository automation)
+
+Perform only after explicit operator approval and confirmation of the restrictive Tailnet policy and localized single-operator trust assumptions; record evidence and untested boundaries:
+
+- Confirm production default before activation: `api.env` has `MOTO_TASKS_ENABLED=false`, blank origin/path; API unit has no task `StateDirectory`; `status` reports disabled/origin not configured; `/api/tasks` returns 503 disabled; collector/publisher units/envs contain no task paths/config.
+- Run activation with canonical Tailnet HTTPS origin and confirmation flag; verify `/var/lib/moto-dev-center-tasks` is real `0700` owned by API user, any `tasks.sqlite3`/sidecars are `0600`, API unit has exact `StateDirectory=moto-dev-center-tasks`/`StateDirectoryMode=0700`, API still binds loopback only, Tailscale Serve remains tailnet HTTPS only, Funnel/public listeners absent, and collector/publishers have no task access and existing isolation still passes.
+- Probe API write security via loopback without reading task content: missing/null/malformed/multiple/mismatched Origin ->403; foreign Origin ->403; `Host`/`X-Forwarded-*` spoof without Origin ->403; same-origin `text/plain` ->415; same-origin JSON `{}` ->400 validation without mutation; no `Access-Control-Allow-Origin` headers; GET/HEAD remain read-only. Confirm documentation states CSRF protection is not authentication and no implicit identity/multi-user authorization is claimed.
+- Create/read/edit/transition/archive/restore via the dashboard/API; verify task data persists across API restart and an upgrade, revision conflicts return 409/current state, Archived tasks remain restorable with no hard-delete/automatic purge, and OpenSpec/repository files are never mutated by task actions.
+- Exercise the documented manual backup/restore procedure and a retained-release rollback (task-aware and legacy targets if available); verify task database bytes/data are preserved, disablement removes API write access and reports disabled while preserving data, and uninstall preserves `/var/lib/moto-dev-center-tasks` and unrelated services/config/repositories/home permissions.
+- Record sanitized evidence, exact release, command outcomes, and any untested boundary (for example reboot, failed migration path, or schema-incompatible restore) without claiming unverified behavior.
+
+### Native-host verification record (`add-task-management`, RC1)
+
+Native-host verification was completed manually by the operator outside repository automation for RC1 (`0.1.0-rc1-dirty-20261220T164154Z-2d185ab`):
+
+- **Upgrade path:** RC1 was deployed through an upgrade from stable release `0.1.0-2d185ab`, not a fresh install; RC1 deployment, upgrade, and production isolation verification passed.
+- Task management was confirmed **disabled by default** before activation (`api.env` disabled with blank task state path/origin and no API task state-directory write directive).
+- API loopback binding (`127.0.0.1`) and tailnet-only Tailscale Serve HTTPS access were confirmed; public/Funnel exposure remained absent.
+- Explicit single-operator Tailnet trust assumptions were accepted before activation; task Origin/Content-Type checks remained documented as CSRF protection, not authentication, with no implicit user identity or multi-user authorization claims.
+- Native task activation, task creation, and project/worktree/OpenSpec associations worked; loopback mutation probes rejected missing/foreign `Origin` with HTTP `403`, and invalid content type with HTTP `415`.
+- Task disablement and re-enablement preserved the existing task; no task data was deleted.
+- Owner-only SQLite state permissions were verified for `/var/lib/moto-dev-center-tasks` and the task database files; collector/publisher isolation from task state was preserved.
+- Online SQLite `.backup` and **isolated temporary-directory restore verification** passed: backup integrity check returned `ok`, schema version was `1`, the restored copy contained one active task, the expected task was present, and its revision was `2`.
+- **Revised acceptance scope and explicit operator approval:** the operator explicitly approved separating disruptive native disaster recovery verification into the active planning-only follow-up OpenSpec change `verify-disaster-recovery`. The `add-task-management` acceptance scope is therefore limited to the verified upgrade/deployment, default-disabled, private-network/trust, activation/security, persistence/disable-re-enable, owner-only permission, and online-backup/isolated-restore evidence above. Full retained-release rollback and re-upgrade, live production task database restore, production uninstall/state-preservation verification, and host reboot/service recovery are **deferred, unperformed, and not claimed passed**; all implementation, persistence, security, backup, rollback, and uninstall safety requirements remain in force.
+
+**Scope distinction and untested boundaries:** the restore evidence is **isolated restore verification** into a temporary directory only. It is **not** a live production database replacement. Full native release rollback, live task database replacement/restore, production uninstall verification, and reboot verification were **not** performed and are not claimed by this record; they remain unchecked in `verify-disaster-recovery`.
 
 ## Verification status
 

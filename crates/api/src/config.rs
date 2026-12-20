@@ -5,6 +5,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use crate::collector::CollectorConfig;
+use crate::tasks::TasksConfig;
 
 /// Environment variable controlling the bind host.
 pub const HOST_ENV: &str = "MOTO_DEV_CENTER_HOST";
@@ -32,6 +33,8 @@ pub struct Config {
     pub static_dir: Option<PathBuf>,
     /// Whether startup must reject non-loopback bind hosts (production).
     pub require_loopback: bool,
+    /// Raw task-management feature configuration (disabled by default).
+    pub tasks: TasksConfig,
 }
 
 /// Error returned when server configuration is invalid.
@@ -68,6 +71,7 @@ impl Config {
             static_dir.as_deref(),
         )?;
         config.collector = CollectorConfig::from_env()?;
+        config.tasks = TasksConfig::from_env();
         Ok(config)
     }
 
@@ -123,6 +127,7 @@ impl Config {
             collector: CollectorConfig::default(),
             static_dir,
             require_loopback: false,
+            tasks: TasksConfig::default(),
         })
     }
 

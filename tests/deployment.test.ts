@@ -14,9 +14,12 @@ function makeTemp(label: string): string {
 }
 
 function run(command: string, args: string[], env: Record<string, string> = {}) {
+  const inherited = Object.fromEntries(
+    Object.entries(process.env).filter(([key]) => !key.startsWith("MOTO_"))
+  );
   const result = Bun.spawnSync([command, ...args], {
     cwd: REPO_ROOT,
-    env: { ...process.env, ...env },
+    env: { ...inherited, ...env },
     stdout: "pipe",
     stderr: "pipe",
   });
@@ -4862,4 +4865,375 @@ describe("AI usage configure runtime verification and transactional rollback", (
     expect(fs.existsSync(fx.marker)).toBe(true);
     expect(fs.existsSync(fx.credentialFile)).toBe(true);
   }, 60000);
+});
+
+
+describe("task management deployment disabled default, activation, and preservation", () => {
+  test("defaults disabled, refuses unsafe activation, enables transactionally, disables, and preserves data across lifecycle", () => {
+    const root = makeTemp("tasks-deploy");
+    const artifact = makeTemp("tasks-deploy-artifact");
+    const admin = makeFakeAdmin(root);
+    makeStaticDir(artifact);
+    const artifactEnv = testEnv(artifact);
+    expect(packageRelease(artifact, "1.0.0", "tsk111").code).toBe(0);
+    makeStaticDir(root);
+    const humanUser = run("id", ["-un"]).stdout.trim();
+    const taskStateDir = path.join(root, "var-lib-tasks");
+    const env = admin.env(root, {
+      MOTO_SERVICE_USER_API: humanUser,
+      MOTO_DEPLOY_TASKS_STATE_DIR: taskStateDir,
+    });
+    const install = runScript(
+      "deploy-production.sh",
+      [
+        "install",
+        "--source-root",
+        artifactEnv.MOTO_DEPLOY_ROOT,
+        "--release",
+        "1.0.0-tsk111",
+        "--no-start",
+      ],
+      env
+    );
+    expect(install.code, `${install.stdout}\n${install.stderr}`).toBe(0);
+    const apiEnvPath = path.join(env.MOTO_DEPLOY_ETC_DIR, "api.env");
+    const apiUnitPath = path.join(env.MOTO_DEPLOY_SYSTEMD_DIR, "moto-dev-center-api.service");
+    const collectorEnvPath = path.join(env.MOTO_DEPLOY_ETC_DIR, "collector.env");
+    const publisherEnvPath = path.join(env.MOTO_DEPLOY_ETC_DIR, "publisher.env");
+    const apiEnv = () => fs.readFileSync(apiEnvPath, "utf8");
+    const apiUnit = () => fs.readFileSync(apiUnitPath, "utf8");
+    const disabledEnv = apiEnv();
+    expect(disabledEnv).toContain("MOTO_TASKS_ENABLED=false");
+    expect(disabledEnv).toContain("MOTO_TASKS_STATE_DIR=\n");
+    expect(disabledEnv).toContain("MOTO_TASKS_TRUSTED_ORIGIN=\n");
+    expect(apiUnit()).not.toContain("StateDirectory=moto-dev-center-tasks");
+    expect(apiUnit()).not.toContain("StateDirectoryMode=0700");
+    expect(fs.existsSync(taskStateDir)).toBe(false);
+    const statusDisabled = runScript("deploy-production.sh", ["status"], env);
+    expect(statusDisabled.code).toBe(0);
+    expect(statusDisabled.stdout).toContain("tasks_enabled=false");
+    expect(statusDisabled.stdout).toContain("tasks_trusted_origin_configured=false");
+    const validateDisabled = runScript("deploy-production.sh", ["validate"], env);
+    expect(validateDisabled.code).toBe(0);
+
+    const logBefore = fakeLog(root);
+    const refusalCases: Array<[string[], string]> = [
+      [["configure", "--enable-tasks", "--no-start"], "--tasks-trusted-origin"],
+      [
+        ["configure", "--enable-tasks", "--tasks-trusted-origin", "https://tasks.tailnet.ts.net", "--no-start"],
+        "--accept-single-operator-tailnet-trust",
+      ],
+      [
+        [
+          "configure",
+          "--enable-tasks",
+          "--tasks-trusted-origin",
+          "http://tasks.tailnet.ts.net",
+          "--accept-single-operator-tailnet-trust",
+          "--no-start",
+        ],
+        "canonical HTTPS origin",
+      ],
+      [
+        [
+          "configure",
+          "--enable-tasks",
+          "--tasks-trusted-origin",
+          "https://*.tailnet.ts.net",
+          "--accept-single-operator-tailnet-trust",
+          "--no-start",
+        ],
+        "canonical HTTPS origin",
+      ],
+      [
+        [
+          "configure",
+          "--enable-tasks",
+          "--tasks-trusted-origin",
+          "https://a.tailnet.ts.net,https://b.tailnet.ts.net",
+          "--accept-single-operator-tailnet-trust",
+          "--no-start",
+        ],
+        "canonical HTTPS origin",
+      ],
+      [
+        [
+          "configure",
+          "--enable-tasks",
+          "--tasks-trusted-origin",
+          "https://tasks.tailnet.ts.net/path",
+          "--accept-single-operator-tailnet-trust",
+          "--no-start",
+        ],
+        "canonical HTTPS origin",
+      ],
+      [
+        [
+          "configure",
+          "--enable-tasks",
+          "--tasks-trusted-origin",
+          "https://tasks.tailnet.ts.net",
+          "--accept-single-operator-tailnet-trust",
+          "--enable-ai-usage-opencode",
+          "--no-start",
+        ],
+        "cannot combine task configuration",
+      ],
+    ];
+    for (const [args, message] of refusalCases) {
+      const result = runScript("deploy-production.sh", args, env);
+      expect(result.code, args.join(" ")).not.toBe(0);
+      expect(`${result.stdout}\n${result.stderr}`, args.join(" ")).toContain(message);
+    }
+    expect(apiEnv()).toBe(disabledEnv);
+    expect(apiUnit()).not.toContain("StateDirectory=moto-dev-center-tasks");
+    expect(fs.existsSync(taskStateDir)).toBe(false);
+    expect(fakeLog(root)).toBe(logBefore);
+
+    const enable = runScript(
+      "deploy-production.sh",
+      [
+        "configure",
+        "--enable-tasks",
+        "--tasks-trusted-origin",
+        "https://tasks.tailnet.ts.net",
+        "--accept-single-operator-tailnet-trust",
+        "--no-start",
+      ],
+      env
+    );
+    expect(enable.code, `${enable.stdout}\n${enable.stderr}`).toBe(0);
+    expect(enable.stdout).toContain("CSRF protection is not authentication");
+    expect(apiEnv()).toContain("MOTO_TASKS_ENABLED=true");
+    expect(apiEnv()).toContain(`MOTO_TASKS_STATE_DIR=${taskStateDir}`);
+    expect(apiEnv()).toContain("MOTO_TASKS_TRUSTED_ORIGIN=https://tasks.tailnet.ts.net");
+    expect(apiUnit()).toContain("StateDirectory=moto-dev-center-tasks");
+    expect(apiUnit()).toContain("StateDirectoryMode=0700");
+    expect(apiUnit()).toContain("ProtectHome=yes");
+    expect(apiUnit()).toContain("ProtectSystem=strict");
+    expect(fs.existsSync(taskStateDir)).toBe(true);
+    expect(fs.statSync(taskStateDir).mode & 0o777).toBe(0o700);
+    expect(fs.statSync(taskStateDir).uid).toBe(process.getuid?.() ?? 0);
+    const marker = path.join(taskStateDir, "tasks.sqlite3");
+    fs.writeFileSync(marker, "synthetic-task-database-preserve-me");
+    fs.chmodSync(marker, 0o600);
+    for (const name of [
+      "moto-dev-center-collector.service",
+      "moto-dev-center-workspace-publisher.service",
+      "moto-dev-center-docker-publisher.service",
+      "moto-dev-center-ai-usage-publisher.service",
+    ]) {
+      const unit = fs.readFileSync(path.join(env.MOTO_DEPLOY_SYSTEMD_DIR, name), "utf8");
+      expect(unit, name).not.toContain("StateDirectory=moto-dev-center-tasks");
+      expect(unit, name).not.toContain(taskStateDir);
+    }
+    expect(fs.readFileSync(collectorEnvPath, "utf8")).not.toContain("MOTO_TASKS_");
+    expect(fs.readFileSync(publisherEnvPath, "utf8")).not.toContain("MOTO_TASKS_");
+    const statusEnabled = runScript("deploy-production.sh", ["status"], env);
+    expect(statusEnabled.stdout).toContain("tasks_enabled=true");
+    expect(statusEnabled.stdout).toContain("tasks_trusted_origin_configured=true");
+    expect(statusEnabled.stdout).toContain("tasks_state_dir_mode=700");
+    expect(runScript("deploy-production.sh", ["validate"], env).code).toBe(0);
+
+    const disable = runScript(
+      "deploy-production.sh",
+      ["configure", "--disable-tasks", "--no-start"],
+      env
+    );
+    expect(disable.code, `${disable.stdout}\n${disable.stderr}`).toBe(0);
+    expect(disable.stdout).toContain("task data and state directory preserved");
+    expect(apiEnv()).toContain("MOTO_TASKS_ENABLED=false");
+    expect(apiEnv()).toContain("MOTO_TASKS_STATE_DIR=\n");
+    expect(apiEnv()).toContain("MOTO_TASKS_TRUSTED_ORIGIN=\n");
+    expect(apiUnit()).not.toContain("StateDirectory=moto-dev-center-tasks");
+    expect(fs.readFileSync(marker, "utf8")).toBe("synthetic-task-database-preserve-me");
+    expect(runScript("deploy-production.sh", ["validate"], env).code).toBe(0);
+
+    // Re-enable, upgrade, failed upgrade, and rollback preserve configuration/data.
+    expect(
+      runScript(
+        "deploy-production.sh",
+        [
+          "configure",
+          "--enable-tasks",
+          "--tasks-trusted-origin",
+          "https://tasks.tailnet.ts.net",
+          "--accept-single-operator-tailnet-trust",
+          "--no-start",
+        ],
+        env
+      ).code
+    ).toBe(0);
+    expect(packageRelease(root, "2.0.0", "tsk222", false).code).toBe(0);
+    const upgrade = runScript(
+      "deploy-production.sh",
+      ["upgrade", "--release", "2.0.0-tsk222", "--no-start"],
+      env
+    );
+    expect(upgrade.code, `${upgrade.stdout}\n${upgrade.stderr}`).toBe(0);
+    expect(apiEnv()).toContain("MOTO_TASKS_ENABLED=true");
+    expect(apiEnv()).toContain("MOTO_TASKS_TRUSTED_ORIGIN=https://tasks.tailnet.ts.net");
+    expect(apiUnit()).toContain("StateDirectory=moto-dev-center-tasks");
+    expect(fs.readFileSync(marker, "utf8")).toBe("synthetic-task-database-preserve-me");
+    const currentBeforeFailed = fs.readlinkSync(path.join(env.MOTO_DEPLOY_ROOT, "current"));
+    expect(packageRelease(root, "3.0.0", "tsk333", false).code).toBe(0);
+    const failedUpgrade = runScript(
+      "deploy-production.sh",
+      ["upgrade", "--release", "3.0.0-tsk333", "--no-start"],
+      { ...env, FAKE_SYSTEMD_ANALYZE_FAIL: "1" }
+    );
+    expect(failedUpgrade.code).not.toBe(0);
+    expect(fs.readlinkSync(path.join(env.MOTO_DEPLOY_ROOT, "current"))).toBe(currentBeforeFailed);
+    expect(apiEnv()).toContain("MOTO_TASKS_ENABLED=true");
+    expect(fs.readFileSync(marker, "utf8")).toBe("synthetic-task-database-preserve-me");
+    const rollback = runScript(
+      "deploy-production.sh",
+      ["rollback", "--release", "1.0.0-tsk111", "--no-start"],
+      env
+    );
+    expect(rollback.code, `${rollback.stdout}\n${rollback.stderr}`).toBe(0);
+    expect(rollback.stdout).toContain("task configuration and task state directory preserved");
+    expect(fs.readFileSync(marker, "utf8")).toBe("synthetic-task-database-preserve-me");
+    const uninstall = runScript("deploy-production.sh", ["uninstall"], env);
+    expect(uninstall.code).toBe(0);
+    expect(fs.existsSync(marker)).toBe(true);
+    expect(fs.existsSync(apiUnitPath)).toBe(false);
+  }, 20000);
+
+  test("upgrade keeps tasks disabled and migrates legacy api.env task defaults without implicit activation", () => {
+    const root = makeTemp("tasks-disabled-upgrade");
+    const artifact = makeTemp("tasks-disabled-upgrade-artifact");
+    const admin = makeFakeAdmin(root);
+    makeStaticDir(artifact);
+    makeStaticDir(root);
+    const artifactEnv = testEnv(artifact);
+    expect(packageRelease(artifact, "1.0.0", "tsd111").code).toBe(0);
+    const humanUser = run("id", ["-un"]).stdout.trim();
+    const taskStateDir = path.join(root, "var-lib-tasks-disabled");
+    const env = admin.env(root, {
+      MOTO_SERVICE_USER_API: humanUser,
+      MOTO_DEPLOY_TASKS_STATE_DIR: taskStateDir,
+    });
+    expect(
+      runScript(
+        "deploy-production.sh",
+        [
+          "install",
+          "--source-root",
+          artifactEnv.MOTO_DEPLOY_ROOT,
+          "--release",
+          "1.0.0-tsd111",
+          "--no-start",
+        ],
+        env
+      ).code
+    ).toBe(0);
+    const apiEnvPath = path.join(env.MOTO_DEPLOY_ETC_DIR, "api.env");
+    const legacyEnv = fs
+      .readFileSync(apiEnvPath, "utf8")
+      .split("\n")
+      .filter((line) => !line.startsWith("MOTO_TASKS_"))
+      .join("\n");
+    fs.writeFileSync(apiEnvPath, legacyEnv);
+    expect(packageRelease(root, "2.0.0", "tsd222", false).code).toBe(0);
+    const upgrade = runScript(
+      "deploy-production.sh",
+      ["upgrade", "--release", "2.0.0-tsd222", "--no-start"],
+      env
+    );
+    expect(upgrade.code, `${upgrade.stdout}\n${upgrade.stderr}`).toBe(0);
+    const migrated = fs.readFileSync(apiEnvPath, "utf8");
+    expect(migrated).toContain("MOTO_TASKS_ENABLED=false");
+    expect(migrated).toContain("MOTO_TASKS_STATE_DIR=\n");
+    expect(migrated).toContain("MOTO_TASKS_TRUSTED_ORIGIN=\n");
+    const apiUnit = fs.readFileSync(
+      path.join(env.MOTO_DEPLOY_SYSTEMD_DIR, "moto-dev-center-api.service"),
+      "utf8"
+    );
+    expect(apiUnit).not.toContain("StateDirectory=moto-dev-center-tasks");
+    expect(fs.existsSync(taskStateDir)).toBe(false);
+  });
+
+  test("validation rejects unsafe enabled task state/origin and rollback failure preserves API config", () => {
+    const root = makeTemp("tasks-deploy-validation");
+    const artifact = makeTemp("tasks-deploy-validation-artifact");
+    const admin = makeFakeAdmin(root);
+    makeStaticDir(artifact);
+    const artifactEnv = testEnv(artifact);
+    expect(packageRelease(artifact, "1.0.0", "tsv111").code).toBe(0);
+    const humanUser = run("id", ["-un"]).stdout.trim();
+    const taskStateDir = path.join(root, "tasks-state-unsafe");
+    const env = admin.env(root, {
+      MOTO_SERVICE_USER_API: humanUser,
+      MOTO_DEPLOY_TASKS_STATE_DIR: taskStateDir,
+    });
+    expect(
+      runScript(
+        "deploy-production.sh",
+        [
+          "install",
+          "--source-root",
+          artifactEnv.MOTO_DEPLOY_ROOT,
+          "--release",
+          "1.0.0-tsv111",
+          "--no-start",
+        ],
+        env
+      ).code
+    ).toBe(0);
+    const apiEnvPath = path.join(env.MOTO_DEPLOY_ETC_DIR, "api.env");
+    const apiUnitPath = path.join(env.MOTO_DEPLOY_SYSTEMD_DIR, "moto-dev-center-api.service");
+    const originalEnv = fs.readFileSync(apiEnvPath, "utf8");
+    const originalUnit = fs.readFileSync(apiUnitPath, "utf8");
+    // Symlinked task state directory is refused before mutation.
+    const outside = path.join(root, "outside-tasks");
+    fs.mkdirSync(outside, { recursive: true });
+    fs.chmodSync(outside, 0o700);
+    fs.symlinkSync(outside, taskStateDir);
+    const symlinkEnable = runScript(
+      "deploy-production.sh",
+      [
+        "configure",
+        "--enable-tasks",
+        "--tasks-trusted-origin",
+        "https://tasks.tailnet.ts.net",
+        "--accept-single-operator-tailnet-trust",
+        "--no-start",
+      ],
+      env
+    );
+    expect(symlinkEnable.code).not.toBe(0);
+    expect(symlinkEnable.stderr).toContain("symlink");
+    expect(fs.readFileSync(apiEnvPath, "utf8")).toBe(originalEnv);
+    expect(fs.readFileSync(apiUnitPath, "utf8")).toBe(originalUnit);
+    fs.unlinkSync(taskStateDir);
+
+    // Restart failure during activation rolls back API env/unit and removes empty created dir.
+    const failedRestart = runScript(
+      "deploy-production.sh",
+      [
+        "configure",
+        "--enable-tasks",
+        "--tasks-trusted-origin",
+        "https://tasks.tailnet.ts.net",
+        "--accept-single-operator-tailnet-trust",
+      ],
+      { ...env, FAKE_SYSTEMCTL_RESTART_FAIL: "1" }
+    );
+    expect(failedRestart.code).not.toBe(0);
+    expect(failedRestart.stderr).toContain("rolled back API environment/unit/service changes");
+    expect(fs.readFileSync(apiEnvPath, "utf8")).toBe(originalEnv);
+    expect(fs.readFileSync(apiUnitPath, "utf8")).toBe(originalUnit);
+    expect(fs.existsSync(taskStateDir)).toBe(false);
+
+    // Validation rejects disabled config carrying stale path/origin and enabled invalid origin.
+    const staleDisabled = originalEnv
+      .replace("MOTO_TASKS_STATE_DIR=\n", `MOTO_TASKS_STATE_DIR=${taskStateDir}\n`)
+      .replace("MOTO_TASKS_TRUSTED_ORIGIN=\n", "MOTO_TASKS_TRUSTED_ORIGIN=https://tasks.tailnet.ts.net\n");
+    fs.writeFileSync(apiEnvPath, staleDisabled);
+    const rejectedDisabled = runScript("deploy-production.sh", ["validate"], env);
+    expect(rejectedDisabled.code).not.toBe(0);
+    expect(rejectedDisabled.stderr).toContain("disabled task management requires blank MOTO_TASKS_STATE_DIR");
+    fs.writeFileSync(apiEnvPath, originalEnv);
+  });
 });

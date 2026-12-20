@@ -47,10 +47,15 @@ setup:
     cargo fetch
     cd web && bun install
 
-# Run API and web development servers together
+# Run API and web development servers together (tasks explicitly opted in with a local temp state dir)
 dev:
     @echo "Starting Moto Dev Center API and web on Ctrl-C to stop both..."
-    @cargo run -p moto-dev-center-api & api_pid=$!; \
+    @task_state_dir="${MOTO_TASKS_STATE_DIR:-/tmp/moto-dev-center-tasks-$(id -u)}"; \
+    install -d -m 0700 "$task_state_dir"; \
+    MOTO_TASKS_ENABLED="${MOTO_TASKS_ENABLED:-true}" \
+    MOTO_TASKS_STATE_DIR="$task_state_dir" \
+    MOTO_TASKS_TRUSTED_ORIGIN="${MOTO_TASKS_TRUSTED_ORIGIN:-http://localhost:5173}" \
+    cargo run -p moto-dev-center-api & api_pid=$!; \
     (cd web && exec bun run dev -- --host 0.0.0.0 --port "${MOTO_DEV_CENTER_WEB_PORT:-5173}") & web_pid=$!; \
     cleanup() { \
         trap - INT TERM EXIT; \
@@ -62,8 +67,13 @@ dev:
     trap cleanup INT TERM EXIT; \
     wait -n "$api_pid" "$web_pid"
 
-# Run the Rust API development server
+# Run the Rust API development server (tasks explicitly opted in with a local temp state dir)
 dev-api:
+    @task_state_dir="${MOTO_TASKS_STATE_DIR:-/tmp/moto-dev-center-tasks-$(id -u)}"; \
+    install -d -m 0700 "$task_state_dir"; \
+    MOTO_TASKS_ENABLED="${MOTO_TASKS_ENABLED:-true}" \
+    MOTO_TASKS_STATE_DIR="$task_state_dir" \
+    MOTO_TASKS_TRUSTED_ORIGIN="${MOTO_TASKS_TRUSTED_ORIGIN:-http://localhost:5173}" \
     cargo run -p moto-dev-center-api
 
 # Run the read-only host collector (inside the container this reports container test data)

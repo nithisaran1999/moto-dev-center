@@ -6,6 +6,7 @@
 	import MenuIcon from '@lucide/svelte/icons/menu';
 	import AppSidebar from '#lib/components/app-sidebar.svelte';
 	import ConnectionStatus from '#lib/components/connection-status.svelte';
+	import Toaster from '#lib/components/toaster.svelte';
 	import ThemeSwitcher from '#lib/components/theme-switcher.svelte';
 	import { Button } from '#lib/components/ui/button';
 	import * as Sheet from '#lib/components/ui/sheet';
@@ -67,4 +68,5 @@
 			{@render children()}
 		</main>
 	</div>
+	<Toaster />
 </div>

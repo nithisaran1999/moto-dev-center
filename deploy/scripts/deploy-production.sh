@@ -28,6 +28,11 @@ AI_USAGE_OPENCODE_CREDENTIAL_ID="opencode-api-key"
 AI_USAGE_CODEX_BIN="${MOTO_AI_USAGE_CODEX_BIN:-/usr/local/bin/codex}"
 AI_USAGE_ENV="$ETC_DIR/ai-usage-publisher.env"
 UNIT_AI_USAGE="$SYSTEMD_DIR/moto-dev-center-ai-usage-publisher.service"
+TASKS_STATE_DIR="${MOTO_DEPLOY_TASKS_STATE_DIR:-/var/lib/moto-dev-center-tasks}"
+if [[ -z "${MOTO_DEPLOY_TASKS_STATE_DIR:-}" && -n "${MOTO_DEPLOY_TEST_NONROOT_ROOT:-}" ]]; then
+  TASKS_STATE_DIR="${MOTO_DEPLOY_TEST_NONROOT_ROOT}/var/lib/moto-dev-center-tasks"
+fi
+TASKS_DEFAULT_TRUSTED_ORIGIN=""
 SOCKET_PATH="$RUNTIME_DIR/collector.sock"
 API_ENV="$ETC_DIR/api.env"
 COLLECTOR_ENV="$ETC_DIR/collector.env"
@@ -68,6 +73,17 @@ DISABLE_AI_USAGE_CHATGPT=0
 ENABLE_AI_USAGE_LOCAL=0
 DISABLE_AI_USAGE_LOCAL=0
 CONFIG_AI_USAGE_CREDENTIAL=""
+ENABLE_TASKS=0
+DISABLE_TASKS=0
+CONFIG_TASKS_TRUSTED_ORIGIN=""
+CONFIG_TASKS_TRUSTED_ORIGIN_SET=0
+ACCEPT_TASKS_SINGLE_OPERATOR_TAILNET_TRUST=0
+API_TASKS_ENABLED_RENDER_OVERRIDE=""
+TASKS_CONFIGURE_TX_ACTIVE=0
+TASKS_CONFIGURE_TX_BACKUP_DIR=""
+TASKS_CONFIGURE_TX_CREATED_DIR=0
+TASKS_CONFIGURE_TX_PREV_API_ENABLED=0
+TASKS_CONFIGURE_TX_PREV_API_ACTIVE=0
 ACCEPT_DOCKER_SOCKET_RISK=0
 ACCEPT_EFFECTIVE_READ_RISK=0
 SOURCE_ROOT=""
@@ -87,6 +103,10 @@ TX_CREATED_WORKSPACE_METADATA_DIR=0
 TX_CREATED_DOCKER_BRIDGE_DIR=0
 TX_CREATED_AI_USAGE_METADATA_DIR=0
 TX_CREATED_AI_USAGE_CREDENTIAL_DIR=0
+TX_CREATED_TASKS_DIR=0
+TASKS_TX_ENV_MODIFIED=0
+TASKS_TX_UNIT_MODIFIED=0
+TASKS_TX_SERVICE_MODIFIED=0
 TX_CREATED_DEPLOY_ROOT=0
 TX_CREATED_RELEASES_DIR=0
 TX_CREATED_ETC_DIR=0
@@ -176,6 +196,12 @@ Options:
                        Explicit operator acceptance of root-equivalent Docker socket risk
   --disable-docker-monitoring
                        Disable Docker monitoring and stop the Docker publisher
+  --enable-tasks       Explicitly enable task management (disabled by default; requires --tasks-trusted-origin and --accept-single-operator-tailnet-trust)
+  --disable-tasks      Disable task management and remove API task state-directory write access (preserves task data)
+  --tasks-trusted-origin ORIGIN
+                       Single canonical HTTPS browser origin trusted for task mutations (configure --enable-tasks)
+  --accept-single-operator-tailnet-trust
+                       Explicit confirmation of a restrictive Tailnet policy and localized single-operator trust assumptions for task activation
   --accept-effective-read-risk
                        Explicitly accept detected non-metadata read risk (verify)
 USAGE
@@ -205,6 +231,10 @@ while [[ $# -gt 0 ]]; do
     --enable-docker) ENABLE_DOCKER=1; shift ;;
     --enable-docker-monitoring) ENABLE_DOCKER_MONITORING=1; shift ;;
     --disable-docker-monitoring) DISABLE_DOCKER_MONITORING=1; shift ;;
+    --enable-tasks) ENABLE_TASKS=1; shift ;;
+    --disable-tasks) DISABLE_TASKS=1; shift ;;
+    --tasks-trusted-origin) CONFIG_TASKS_TRUSTED_ORIGIN="$2"; CONFIG_TASKS_TRUSTED_ORIGIN_SET=1; shift 2 ;;
+    --accept-single-operator-tailnet-trust) ACCEPT_TASKS_SINGLE_OPERATOR_TAILNET_TRUST=1; shift ;;
     --accept-docker-socket-risk) ACCEPT_DOCKER_SOCKET_RISK=1; shift ;;
     --accept-effective-read-risk) ACCEPT_EFFECTIVE_READ_RISK=1; shift ;;
     -h|--help) usage; exit 0 ;;
@@ -248,6 +278,7 @@ begin_install_tx() {
   TX_CREATED_DOCKER_BRIDGE_DIR=0
   TX_CREATED_AI_USAGE_METADATA_DIR=0
   TX_CREATED_AI_USAGE_CREDENTIAL_DIR=0
+  TX_CREATED_TASKS_DIR=0
   TX_CREATED_USERS=()
   TX_CREATED_GROUPS=()
   TX_API_UNIT_EXISTED=0
@@ -614,6 +645,9 @@ rollback_failed_install() {
   if [[ "$TX_CREATED_AI_USAGE_CREDENTIAL_DIR" -eq 1 ]]; then
     rmdir "$AI_USAGE_CREDENTIAL_DIR" >/dev/null 2>&1 || record_rollback_failure "remove created AI usage credential directory $AI_USAGE_CREDENTIAL_DIR"
   fi
+  if [[ "$TX_CREATED_TASKS_DIR" -eq 1 ]]; then
+    rmdir "$TASKS_STATE_DIR" >/dev/null 2>&1 || record_rollback_failure "remove created empty task state directory $TASKS_STATE_DIR"
+  fi
   if [[ "${TX_ROLLBACK_SCOPE:-all}" != "ai_configure" && -n "${TX_NEW_RELEASE_DIR:-}" && -d "$TX_NEW_RELEASE_DIR" && "$TX_NEW_RELEASE_DIR" == "$DEPLOY_ROOT/releases/"* ]]; then
     rm -rf -- "$TX_NEW_RELEASE_DIR" || record_rollback_failure "remove staged release $TX_NEW_RELEASE_DIR"
   fi
@@ -643,6 +677,9 @@ on_exit() {
   if [[ "$status" -ne 0 && "${INSTALL_TX_ACTIVE:-0}" -eq 1 ]]; then
     rollback_failed_install || true
   fi
+  if [[ "$status" -ne 0 && "${TASKS_CONFIGURE_TX_ACTIVE:-0}" -eq 1 ]]; then
+    rollback_tasks_configure || true
+  fi
   cleanup_staging
   exit "$status"
 }
@@ -658,7 +695,7 @@ require_root() {
     [[ "$test_root" == /* && "$test_root" != "/" ]] || fail "invalid non-root test root"
     canonical="$(readlink -f -- "$test_root")"
     [[ -d "$canonical" ]] || fail "non-root test root does not exist: $test_root"
-    for p in "$DEPLOY_ROOT" "$ETC_DIR" "$SYSTEMD_DIR" "$RUNTIME_DIR" "$WORKSPACE_METADATA_DIR"; do
+    for p in "$DEPLOY_ROOT" "$ETC_DIR" "$SYSTEMD_DIR" "$RUNTIME_DIR" "$WORKSPACE_METADATA_DIR" "$TASKS_STATE_DIR"; do
       [[ "$(readlink -m -- "$p")" == "$canonical/"* ]] || fail "non-root test mode paths must remain under $canonical"
     done
     return 0
@@ -691,7 +728,7 @@ validate_deploy_paths() {
     current_target="$(readlink -- "$DEPLOY_ROOT/current")"
     [[ "$current_target" == releases/* && "$current_target" != *..* ]] || fail "current release symlink must point inside releases/: $current_target"
   fi
-  for label_path in "DEPLOY_ROOT:$DEPLOY_ROOT" "ETC_DIR:$ETC_DIR" "SYSTEMD_DIR:$SYSTEMD_DIR" "RUNTIME_DIR:$RUNTIME_DIR" "WORKSPACE_METADATA_DIR:$WORKSPACE_METADATA_DIR" "DOCKER_BRIDGE_DIR:$DOCKER_BRIDGE_DIR"; do
+  for label_path in "DEPLOY_ROOT:$DEPLOY_ROOT" "ETC_DIR:$ETC_DIR" "SYSTEMD_DIR:$SYSTEMD_DIR" "RUNTIME_DIR:$RUNTIME_DIR" "WORKSPACE_METADATA_DIR:$WORKSPACE_METADATA_DIR" "DOCKER_BRIDGE_DIR:$DOCKER_BRIDGE_DIR" "TASKS_STATE_DIR:$TASKS_STATE_DIR"; do
     label="${label_path%%:*}"
     path="${label_path#*:}"
     [[ -n "$path" && "$path" == /* ]] || fail "$label must be an absolute path"
@@ -721,6 +758,10 @@ validate_deploy_paths() {
     "/"|"/home"*|"/root"*|"/usr"*|"/etc"*|"/var"*|"/opt"*|"/run"|"/tmp") fail "refusing unsafe Docker bridge directory: $DOCKER_BRIDGE_DIR" ;;
   esac
   [[ "$DOCKER_BRIDGE_DIR" != "$WORKSPACE_METADATA_DIR" && "$DOCKER_BRIDGE_DIR" != "$RUNTIME_DIR" ]] || fail "Docker bridge directory must be separate from workspace/runtime directories"
+  case "$TASKS_STATE_DIR" in
+    "/"|"/home"*|"/root"*|"/usr"*|"/etc"*|"/var"|"/var/lib"|"/opt"*|"/run"|"/tmp") fail "refusing unsafe task state directory: $TASKS_STATE_DIR" ;;
+  esac
+  [[ "$TASKS_STATE_DIR" != "$WORKSPACE_METADATA_DIR" && "$TASKS_STATE_DIR" != "$RUNTIME_DIR" && "$TASKS_STATE_DIR" != "$DOCKER_BRIDGE_DIR" && "$TASKS_STATE_DIR" != "$AI_USAGE_STATE_DIR" && "$TASKS_STATE_DIR" != "$AI_USAGE_METADATA_DIR" && "$TASKS_STATE_DIR" != "$AI_USAGE_LOCAL_DIR" ]] || fail "task state directory must be separate from other deployment state/bridge directories"
 }
 
 validate_linux_identity_name() {
@@ -794,6 +835,9 @@ MOTO_COLLECTOR_SOCKET=${SOCKET_PATH}
 MOTO_COLLECTOR_REFRESH_INTERVAL_SECS=5
 MOTO_COLLECTOR_STALE_AFTER_SECS=30
 MOTO_COLLECTOR_REQUEST_TIMEOUT_MS=1000
+MOTO_TASKS_ENABLED=false
+MOTO_TASKS_STATE_DIR=
+MOTO_TASKS_TRUSTED_ORIGIN=
 RUST_LOG=moto_dev_center_api=info,tower_http=info
 ENV
 }
@@ -1055,6 +1099,15 @@ migrate_collector_env_content() {
 
 migrate_api_env_content() {
   local content="$1"
+  if ! grep -q '^MOTO_TASKS_ENABLED=' <<<"$content"; then
+    content="$(replace_env_key "$content" MOTO_TASKS_ENABLED false)"
+  fi
+  if ! grep -q '^MOTO_TASKS_STATE_DIR=' <<<"$content"; then
+    content="$(replace_env_key "$content" MOTO_TASKS_STATE_DIR "")"
+  fi
+  if ! grep -q '^MOTO_TASKS_TRUSTED_ORIGIN=' <<<"$content"; then
+    content="$(replace_env_key "$content" MOTO_TASKS_TRUSTED_ORIGIN "")"
+  fi
   printf '%s\n' "$content"
 }
 
@@ -1187,20 +1240,96 @@ stage_source_release() {
   STAGED_RELEASE_DIR="$dest_dir"
 }
 
+validate_production_task_origin() {
+  local origin="$1" rest host port
+  [[ -n "$origin" ]] || return 1
+  [[ "$origin" != *$'\n'* && "$origin" != *$'\r'* ]] || return 1
+  [[ "$origin" == https://* ]] || return 1
+  rest="${origin#https://}"
+  [[ -n "$rest" && "$rest" != *"/"* && "$rest" != *"?"* && "$rest" != *"#"* && "$rest" != *"@"* && "$rest" != *"*"* && "$rest" != *","* ]] || return 1
+  [[ "$rest" != *[[:space:]]* ]] || return 1
+  if [[ "$rest" == *:* ]]; then
+    host="${rest%:*}"
+    port="${rest##*:}"
+    [[ "$port" =~ ^[0-9]+$ ]] || return 1
+    [[ "$port" -ge 1 && "$port" -le 65535 ]] || return 1
+  else
+    host="$rest"
+  fi
+  [[ "$host" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] || return 1
+  [[ "$host" != *".."* && "$host" != *"." ]] || return 1
+  return 0
+}
+
+api_tasks_enabled_from_content() {
+  local content="$1" enabled
+  enabled="$(env_value "$content" MOTO_TASKS_ENABLED)"
+  [[ -z "$enabled" ]] && enabled="false"
+  [[ "$enabled" == "true" ]]
+}
+
+validate_task_state_directory_existing() {
+  local path="$1"
+  [[ -d "$path" && ! -L "$path" ]] || fail "task state directory missing, not a directory, or symlinked: $path"
+  [[ "$(stat -c '%a' "$path")" == "700" ]] || fail "task state directory must have owner-only mode 0700: $path"
+  [[ "$(stat -c '%U' "$path")" == "$API_USER" ]] || fail "task state directory owner must be $API_USER: $path"
+  local item
+  for item in "$path/tasks.sqlite3" "$path/tasks.sqlite3-wal" "$path/tasks.sqlite3-shm"; do
+    if [[ -e "$item" || -L "$item" ]]; then
+      [[ -f "$item" && ! -L "$item" ]] || fail "task database file must be a regular non-symlink file: $item"
+      [[ "$(stat -c '%U' "$item")" == "$API_USER" ]] || fail "task database file owner must be $API_USER: $item"
+      [[ "$(stat -c '%a' "$item")" == "600" ]] || fail "task database file must have owner-only mode 0600: $item"
+    fi
+  done
+}
+
+tasks_render_enabled() {
+  if [[ -n "${API_TASKS_ENABLED_RENDER_OVERRIDE:-}" ]]; then
+    [[ "$API_TASKS_ENABLED_RENDER_OVERRIDE" == "true" ]]
+    return
+  fi
+  if [[ -f "$API_ENV" && ! -L "$API_ENV" ]]; then
+    api_tasks_enabled_from_content "$(cat "$API_ENV")"
+    return
+  fi
+  return 1
+}
+
 validate_api_env_content() {
   local content="$1" check_files="${2:-0}"
   local host port static_dir socket_path require_loopback
+  local tasks_enabled tasks_state_dir tasks_origin
   host="$(env_value "$content" MOTO_DEV_CENTER_HOST)"
   port="$(env_value "$content" MOTO_DEV_CENTER_PORT)"
   static_dir="$(env_value "$content" MOTO_DEV_CENTER_STATIC_DIR)"
   socket_path="$(env_value "$content" MOTO_COLLECTOR_SOCKET)"
   require_loopback="$(env_value "$content" MOTO_DEV_CENTER_REQUIRE_LOOPBACK)"
+  tasks_enabled="$(env_value "$content" MOTO_TASKS_ENABLED)"
+  tasks_state_dir="$(env_value "$content" MOTO_TASKS_STATE_DIR)"
+  tasks_origin="$(env_value "$content" MOTO_TASKS_TRUSTED_ORIGIN)"
+  [[ -z "$tasks_enabled" ]] && tasks_enabled="false"
   [[ "$host" != *$'\n'* && "$port" != *$'\n'* && "$static_dir" != *$'\n'* && "$socket_path" != *$'\n'* ]] || fail "API environment values must be single-line"
   [[ "$host" == "127.0.0.1" || "$host" == "::1" ]] || fail "production API host must be loopback only, got: ${host:-unset}"
   [[ "$require_loopback" == "true" ]] || fail "MOTO_DEV_CENTER_REQUIRE_LOOPBACK must be true in production"
   [[ "$port" =~ ^[0-9]+$ ]] || fail "invalid production API port: ${port:-unset}"
   [[ "$static_dir" == "$DEPLOY_ROOT/current/share/web" ]] || fail "production static dir must be $DEPLOY_ROOT/current/share/web, got: ${static_dir:-unset}"
   [[ "$socket_path" == "$SOCKET_PATH" ]] || fail "production socket must be $SOCKET_PATH, got: ${socket_path:-unset}"
+  case "$tasks_enabled" in
+    true)
+      [[ "$tasks_state_dir" == "$TASKS_STATE_DIR" ]] || fail "enabled task state directory must be $TASKS_STATE_DIR, got: ${tasks_state_dir:-unset}"
+      validate_production_task_origin "$tasks_origin" || fail "enabled task management requires a single valid HTTPS canonical trusted origin"
+      if [[ "$check_files" -eq 1 ]]; then
+        validate_task_state_directory_existing "$tasks_state_dir"
+      fi
+      ;;
+    false)
+      [[ -z "$tasks_state_dir" ]] || fail "disabled task management requires blank MOTO_TASKS_STATE_DIR"
+      [[ -z "$tasks_origin" ]] || fail "disabled task management requires blank MOTO_TASKS_TRUSTED_ORIGIN"
+      ;;
+    *)
+      fail "MOTO_TASKS_ENABLED must be true or false"
+      ;;
+  esac
   if [[ "$check_files" -eq 1 ]]; then
     [[ -d "$static_dir" && ! -L "$static_dir" ]] || fail "production static dir is missing or symlinked: $static_dir"
     [[ -f "$static_dir/index.html" && ! -L "$static_dir/index.html" ]] || fail "production static dir is missing index.html: $static_dir"
@@ -1806,6 +1935,34 @@ validate_installed_units() {
   if grep -q "$AGENT_GROUP" "$UNIT_COLLECTOR"; then
     fail "collector unit must not use raw agent bridge group in bridge mode"
   fi
+  local api_env_content
+  api_env_content="$(cat "$API_ENV")"
+  if api_tasks_enabled_from_content "$api_env_content"; then
+    [[ "$(grep -c '^StateDirectory=' "$UNIT_API")" -eq 1 ]] || fail "enabled API unit must have exactly one task StateDirectory directive"
+    grep -qx 'StateDirectory=moto-dev-center-tasks' "$UNIT_API" || fail "enabled API unit missing dedicated task StateDirectory"
+    grep -qx 'StateDirectoryMode=0700' "$UNIT_API" || fail "enabled API unit missing 0700 StateDirectoryMode"
+  else
+    if grep -q '^StateDirectory=' "$UNIT_API"; then
+      fail "disabled API unit must not declare a task state-directory write directive"
+    fi
+    if grep -q 'StateDirectoryMode=0700' "$UNIT_API"; then
+      fail "disabled API unit must not declare task StateDirectoryMode"
+    fi
+  fi
+  local task_isolation_unit task_isolation_env
+  for task_isolation_unit in "$UNIT_COLLECTOR" "$UNIT_PUBLISHER" "$UNIT_DOCKER_PUBLISHER" "$UNIT_AI_USAGE"; do
+    if grep -q '^StateDirectory=moto-dev-center-tasks$' "$task_isolation_unit"; then
+      fail "non-API unit must not receive task state-directory access: $task_isolation_unit"
+    fi
+    if grep -Fq "$TASKS_STATE_DIR" "$task_isolation_unit"; then
+      fail "non-API unit must not reference task state directory: $task_isolation_unit"
+    fi
+  done
+  for task_isolation_env in "$COLLECTOR_ENV" "$PUBLISHER_ENV" "$DOCKER_PUBLISHER_ENV" "$AI_USAGE_ENV"; do
+    if [[ -f "$task_isolation_env" ]] && grep -q '^MOTO_TASKS_' "$task_isolation_env"; then
+      fail "non-API environment must not contain task management configuration: $task_isolation_env"
+    fi
+  done
 }
 
 validate_installed_env_files() {
@@ -1889,8 +2046,13 @@ collector_workspace_bridge_configured_for_collector() {
 render_unit() {
   local template="$1" output="$2" current_path="${3:-$DEPLOY_ROOT/current}"
   local home value ai_usage_load_credential="" opencode_source=""
+  local api_task_state_directive="" api_task_state_mode_directive=""
   local -a collector_groups=() collector_paths=("$DEPLOY_ROOT")
   home="$(human_home)"
+  if tasks_render_enabled; then
+    api_task_state_directive="StateDirectory=moto-dev-center-tasks"
+    api_task_state_mode_directive="StateDirectoryMode=0700"
+  fi
   if collector_workspace_bridge_configured_for_collector; then
     collector_groups+=("$WORKSPACE_METADATA_GROUP")
     collector_paths+=("/run/moto-dev-center-workspace")
@@ -1911,7 +2073,7 @@ render_unit() {
     if path_has_symlink_component "$opencode_source"; then fail "OpenCode credential source must not contain symlinks: $opencode_source"; fi
     ai_usage_load_credential="LoadCredential=${AI_USAGE_OPENCODE_CREDENTIAL_ID}:${opencode_source}"
   fi
-  for value in "$DEPLOY_ROOT" "$ETC_DIR" "$RUNTIME_DIR" "$COLLECTOR_USER" "$API_USER" "$SOCKET_GROUP" "$AGENT_GROUP" "$WORKSPACE_METADATA_GROUP" "$DOCKER_BRIDGE_GROUP" "$DOCKER_BRIDGE_DIR" "$DOCKER_PUBLISHER_USER" "$PUBLISHER_USER" "$AI_USAGE_PUBLISHER_USER" "$AI_USAGE_GROUP" "$AI_USAGE_LOCAL_GROUP" "$AI_USAGE_CREDENTIAL_GROUP" "$AI_USAGE_STATE_DIR" "$AI_USAGE_METADATA_DIR" "$AI_USAGE_LOCAL_DIR" "$current_path" "${home:-/nonexistent}" "$collector_supplementary_groups" "$collector_readonly_paths" "$ai_usage_load_credential" "$opencode_source"; do
+  for value in "$DEPLOY_ROOT" "$ETC_DIR" "$RUNTIME_DIR" "$COLLECTOR_USER" "$API_USER" "$SOCKET_GROUP" "$AGENT_GROUP" "$WORKSPACE_METADATA_GROUP" "$DOCKER_BRIDGE_GROUP" "$DOCKER_BRIDGE_DIR" "$DOCKER_PUBLISHER_USER" "$PUBLISHER_USER" "$AI_USAGE_PUBLISHER_USER" "$AI_USAGE_GROUP" "$AI_USAGE_LOCAL_GROUP" "$AI_USAGE_CREDENTIAL_GROUP" "$AI_USAGE_STATE_DIR" "$AI_USAGE_METADATA_DIR" "$AI_USAGE_LOCAL_DIR" "$current_path" "${home:-/nonexistent}" "$collector_supplementary_groups" "$collector_readonly_paths" "$ai_usage_load_credential" "$opencode_source" "$api_task_state_directive" "$api_task_state_mode_directive"; do
     [[ "$value" != *$'\n'* && "$value" != *$'\r'* && "$value" != *'|'* && "$value" != *'&'* ]] || fail "unsafe unit template substitution value: $value"
   done
   sed \
@@ -1938,6 +2100,8 @@ render_unit() {
     -e "s|@AI_USAGE_METADATA_DIR@|${AI_USAGE_METADATA_DIR}|g" \
     -e "s|@AI_USAGE_LOCAL_DIR@|${AI_USAGE_LOCAL_DIR}|g" \
     -e "s|@PUBLISHER_USER@|${PUBLISHER_USER}|g" \
+    -e "s|@API_TASK_STATE_DIRECTIVE@|${api_task_state_directive}|g" \
+    -e "s|@API_TASK_STATE_MODE_DIRECTIVE@|${api_task_state_mode_directive}|g" \
     -e "s|@USER_HOME@|${home:-/nonexistent}|g" \
     "$template" > "$output"
 }
@@ -2124,9 +2288,20 @@ status_summary() {
     echo "current_release=missing"
   fi
   if [[ -f "$API_ENV" ]]; then
-    echo "api_host=$(env_value "$(cat "$API_ENV")" MOTO_DEV_CENTER_HOST)"
-    echo "api_port=$(env_value "$(cat "$API_ENV")" MOTO_DEV_CENTER_PORT)"
-    echo "static_dir=$(env_value "$(cat "$API_ENV")" MOTO_DEV_CENTER_STATIC_DIR)"
+    local status_api_content status_tasks_enabled status_tasks_origin
+    status_api_content="$(cat "$API_ENV")"
+    status_tasks_enabled="$(env_value "$status_api_content" MOTO_TASKS_ENABLED)"
+    [[ -z "$status_tasks_enabled" ]] && status_tasks_enabled="false"
+    status_tasks_origin="$(env_value "$status_api_content" MOTO_TASKS_TRUSTED_ORIGIN)"
+    echo "api_host=$(env_value "$status_api_content" MOTO_DEV_CENTER_HOST)"
+    echo "api_port=$(env_value "$status_api_content" MOTO_DEV_CENTER_PORT)"
+    echo "static_dir=$(env_value "$status_api_content" MOTO_DEV_CENTER_STATIC_DIR)"
+    echo "tasks_enabled=$status_tasks_enabled"
+    if [[ -n "$status_tasks_origin" ]]; then
+      echo "tasks_trusted_origin_configured=true"
+    else
+      echo "tasks_trusted_origin_configured=false"
+    fi
   fi
   if [[ -f "$COLLECTOR_ENV" ]]; then
     echo "collector_socket=$(env_value "$(cat "$COLLECTOR_ENV")" MOTO_COLLECTOR_SOCKET)"
@@ -2169,6 +2344,10 @@ status_summary() {
   if [[ -e "$AI_USAGE_STATE_DIR" ]]; then
     echo "ai_usage_state_dir_mode=$(stat -c '%a' "$AI_USAGE_STATE_DIR") owner=$(stat -c '%U:%G' "$AI_USAGE_STATE_DIR")"
   fi
+  if [[ -e "$TASKS_STATE_DIR" ]]; then
+    echo "tasks_state_dir=$(printf '%s' "$TASKS_STATE_DIR" | sed 's/[^A-Za-z0-9._-]/_/g')"
+    echo "tasks_state_dir_mode=$(stat -c '%a' "$TASKS_STATE_DIR") owner=$(stat -c '%U:%G' "$TASKS_STATE_DIR")"
+  fi
   if [[ -e "$RUNTIME_DIR" ]]; then
     echo "runtime_dir_mode=$(stat -c '%a' "$RUNTIME_DIR") owner=$(stat -c '%U:%G' "$RUNTIME_DIR")"
   fi
@@ -2209,6 +2388,20 @@ verify_production() {
   if ai_usage_env_enabled "$ai_usage_content"; then ai_usage_active=1; fi
   if [[ -n "$(env_value "$collector_content" MOTO_DOCKER_METADATA_DIR)" ]]; then docker_active=1; fi
   validate_api_env_content "$api_content" 1 || failures=$((failures + 1))
+  local tasks_enabled=0
+  if api_tasks_enabled_from_content "$api_content"; then
+    tasks_enabled=1
+    if [[ -d "$TASKS_STATE_DIR" && ! -L "$TASKS_STATE_DIR" ]]; then
+      [[ "$(stat -c '%a' "$TASKS_STATE_DIR")" == "700" ]] || { echo "task state directory must have owner-only mode 0700" >&2; failures=$((failures + 1)); }
+      [[ "$(stat -c '%U' "$TASKS_STATE_DIR")" == "$API_USER" ]] || { echo "task state directory owner must be $API_USER" >&2; failures=$((failures + 1)); }
+    else
+      echo "enabled task state directory is missing or symlinked" >&2; failures=$((failures + 1))
+    fi
+  else
+    if [[ -n "$(env_value "$api_content" MOTO_TASKS_STATE_DIR)" ]]; then
+      echo "disabled task configuration must not carry a state directory" >&2; failures=$((failures + 1))
+    fi
+  fi
   validate_collector_env_content "$collector_content" 1 || failures=$((failures + 1))
   validate_publisher_env_content "$publisher_content" 1 || failures=$((failures + 1))
   validate_docker_publisher_env_content "$docker_publisher_content" "$docker_active"
@@ -2441,6 +2634,40 @@ verify_production() {
     if [[ -z "$ai_usage_status" ]] || ! grep -q '"subscriptions"' <<<"$ai_usage_status" || ! grep -q '"project_usage"' <<<"$ai_usage_status" || ! grep -q '"integrations"' <<<"$ai_usage_status"; then
       echo "AI usage API did not return the expected four-section contract" >&2; failures=$((failures + 1))
     fi
+    local tasks_probe_headers tasks_probe_code tasks_origin
+    tasks_origin="$(env_value "$api_content" MOTO_TASKS_TRUSTED_ORIGIN)"
+    tasks_probe_headers="$(mktemp)"
+    if [[ "$tasks_enabled" -eq 1 ]]; then
+      tasks_probe_code="$(curl -sS --max-time 3 -o /dev/null -D "$tasks_probe_headers" -w '%{http_code}' -X POST "http://127.0.0.1:${port}/api/tasks" -H 'Content-Type: application/json' --data '{}' 2>/dev/null || true)"
+      if [[ "$tasks_probe_code" != "403" ]]; then
+        echo "task API missing-Origin mutation probe did not return 403" >&2; failures=$((failures + 1))
+      fi
+      if grep -qi '^access-control-allow-origin:' "$tasks_probe_headers"; then
+        echo "task API returned permissive CORS headers" >&2; failures=$((failures + 1))
+      fi
+      tasks_probe_code="$(curl -sS --max-time 3 -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:${port}/api/tasks" -H 'Origin: https://untrusted.example.invalid' -H 'Content-Type: application/json' --data '{}' 2>/dev/null || true)"
+      if [[ "$tasks_probe_code" != "403" ]]; then
+        echo "task API foreign-Origin mutation probe did not return 403" >&2; failures=$((failures + 1))
+      fi
+      tasks_probe_code="$(curl -sS --max-time 3 -o /dev/null -D "$tasks_probe_headers" -w '%{http_code}' -X POST "http://127.0.0.1:${port}/api/tasks" -H "Origin: ${tasks_origin}" -H 'Content-Type: text/plain' --data '{}' 2>/dev/null || true)"
+      if [[ "$tasks_probe_code" != "415" ]]; then
+        echo "task API non-JSON mutation probe did not return 415" >&2; failures=$((failures + 1))
+      fi
+      tasks_probe_code="$(curl -sS --max-time 3 -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:${port}/api/tasks" -H 'Host: tasks.invalid' -H 'X-Forwarded-Host: tasks.invalid' -H 'Content-Type: application/json' --data '{}' 2>/dev/null || true)"
+      if [[ "$tasks_probe_code" != "403" ]]; then
+        echo "task API spoofed host/forwarded-header probe did not return 403" >&2; failures=$((failures + 1))
+      fi
+      tasks_probe_code="$(curl -sS --max-time 3 -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:${port}/api/tasks" -H "Origin: ${tasks_origin}" -H 'Content-Type: application/json' --data '{}' 2>/dev/null || true)"
+      if [[ "$tasks_probe_code" != "400" ]]; then
+        echo "task API valid-origin validation probe did not return 400 without mutation" >&2; failures=$((failures + 1))
+      fi
+    else
+      tasks_probe_code="$(curl -sS --max-time 3 -o /dev/null -w '%{http_code}' "http://127.0.0.1:${port}/api/tasks" 2>/dev/null || true)"
+      if [[ "$tasks_probe_code" != "503" ]]; then
+        echo "disabled task API probe did not return 503" >&2; failures=$((failures + 1))
+      fi
+    fi
+    rm -f -- "$tasks_probe_headers" 2>/dev/null || true
   else
     echo "curl unavailable; cannot verify API health" >&2; failures=$((failures + 1))
   fi
@@ -2608,6 +2835,14 @@ do_install() {
     TX_CREATED_AI_USAGE_CREDENTIAL_DIR=1
   fi
   run_or_print install -d -m 0700 -o 0 -g 0 "$AI_USAGE_CREDENTIAL_DIR"
+  if [[ "$DRY_RUN" -ne 1 ]] && api_tasks_enabled_from_content "$api_content"; then
+    if [[ ! -e "$TASKS_STATE_DIR" && ! -L "$TASKS_STATE_DIR" ]]; then
+      TX_CREATED_TASKS_DIR=1
+      install -d -m 0700 -o "$API_USER" -g "$API_USER" "$TASKS_STATE_DIR"
+    else
+      validate_task_state_directory_existing "$TASKS_STATE_DIR"
+    fi
+  fi
   install_env_file_if_missing "$API_ENV" "$api_content"
   install_env_file_if_missing "$COLLECTOR_ENV" "$collector_content"
   install_env_file_if_missing "$PUBLISHER_ENV" "$publisher_content"
@@ -2661,7 +2896,7 @@ do_upgrade() {
     release_dir="$(resolve_requested_release)"
     validate_release_dir "$release_dir"
   fi
-  api_content="$(cat "$API_ENV")"
+  api_content="$(migrate_api_env_content "$(cat "$API_ENV")")"
   collector_content="$(migrate_collector_env_content "$(cat "$COLLECTOR_ENV")")"
   if [[ -f "$PUBLISHER_ENV" ]]; then publisher_content="$(migrate_publisher_env_content "$(cat "$PUBLISHER_ENV")")"; else publisher_content="$(publisher_env_content)"; fi
   if [[ -f "$DOCKER_PUBLISHER_ENV" ]]; then docker_publisher_content="$(migrate_docker_publisher_env_content "$(cat "$DOCKER_PUBLISHER_ENV")")"; else docker_publisher_content="$(docker_publisher_env_content)"; fi
@@ -2728,7 +2963,18 @@ do_upgrade() {
     TX_CREATED_AI_USAGE_CREDENTIAL_DIR=1
   fi
   install -d -m 0700 -o 0 -g 0 "$AI_USAGE_CREDENTIAL_DIR"
+  if api_tasks_enabled_from_content "$api_content"; then
+    if [[ ! -e "$TASKS_STATE_DIR" && ! -L "$TASKS_STATE_DIR" ]]; then
+      TX_CREATED_TASKS_DIR=1
+      install -d -m 0700 -o "$API_USER" -g "$API_USER" "$TASKS_STATE_DIR"
+    else
+      validate_task_state_directory_existing "$TASKS_STATE_DIR"
+    fi
+  fi
   # Bridge/isolation keys are added additively while preserving existing operator keys.
+  if [[ "$(cat "$API_ENV")" != "$api_content" ]]; then
+    write_root_env_file "$API_ENV" "$api_content" "API environment file"
+  fi
   write_root_env_file "$COLLECTOR_ENV" "$collector_content" "collector environment file"
   write_root_env_file "$PUBLISHER_ENV" "$publisher_content" "publisher environment file"
   write_root_env_file "$DOCKER_PUBLISHER_ENV" "$docker_publisher_content" "Docker publisher environment file"
@@ -2884,6 +3130,9 @@ do_rollback() {
   fi
   if [[ "$target_has_ai_usage_publisher" -eq 0 ]]; then
     info "AI usage publisher disabled for rollback target; AI usage state/credentials preserved and unavailable/disabled"
+  fi
+  if api_tasks_enabled_from_content "$api_content"; then
+    info "task configuration and task state directory preserved for rollback target; no task data was migrated or deleted"
   fi
   if [[ "$target_has_publisher" -eq 0 ]]; then
     info "rollback complete to $(basename -- "$target") (legacy system-only release; workspace publisher disabled, workspace metadata unavailable)"
@@ -3563,9 +3812,182 @@ reinstall_ai_usage_units() {
   rm -rf -- "$tmp_dir"
 }
 
+begin_tasks_configure_tx() {
+  TASKS_CONFIGURE_TX_ACTIVE=1
+  TASKS_CONFIGURE_TX_CREATED_DIR=0
+  TASKS_TX_ENV_MODIFIED=0
+  TASKS_TX_UNIT_MODIFIED=0
+  TASKS_TX_SERVICE_MODIFIED=0
+  TASKS_CONFIGURE_TX_PREV_API_ENABLED=0
+  TASKS_CONFIGURE_TX_PREV_API_ACTIVE=0
+  if service_is_enabled moto-dev-center-api.service; then TASKS_CONFIGURE_TX_PREV_API_ENABLED=1; fi
+  if service_is_active moto-dev-center-api.service; then TASKS_CONFIGURE_TX_PREV_API_ACTIVE=1; fi
+  TASKS_CONFIGURE_TX_BACKUP_DIR="$(mktemp -d)"
+  if [[ -f "$API_ENV" && ! -L "$API_ENV" ]]; then
+    cp -a "$API_ENV" "$TASKS_CONFIGURE_TX_BACKUP_DIR/api.env"
+  fi
+  if [[ -f "$UNIT_API" && ! -L "$UNIT_API" ]]; then
+    cp -a "$UNIT_API" "$TASKS_CONFIGURE_TX_BACKUP_DIR/moto-dev-center-api.service"
+  fi
+}
+
+mark_tasks_configure_tx_success() {
+  TASKS_CONFIGURE_TX_ACTIVE=0
+  TASKS_CONFIGURE_TX_CREATED_DIR=0
+  TASKS_TX_ENV_MODIFIED=0
+  TASKS_TX_UNIT_MODIFIED=0
+  TASKS_TX_SERVICE_MODIFIED=0
+  if [[ -n "${TASKS_CONFIGURE_TX_BACKUP_DIR:-}" && -d "$TASKS_CONFIGURE_TX_BACKUP_DIR" ]]; then
+    rm -rf -- "$TASKS_CONFIGURE_TX_BACKUP_DIR"
+  fi
+  TASKS_CONFIGURE_TX_BACKUP_DIR=""
+}
+
+rollback_tasks_configure() {
+  if [[ "${TASKS_CONFIGURE_TX_ACTIVE:-0}" -ne 1 ]]; then
+    return 0
+  fi
+  if [[ "$TASKS_TX_ENV_MODIFIED" -eq 1 && -f "$TASKS_CONFIGURE_TX_BACKUP_DIR/api.env" ]]; then
+    install -m 0644 -o 0 -g 0 "$TASKS_CONFIGURE_TX_BACKUP_DIR/api.env" "$API_ENV" >/dev/null 2>&1 || true
+  fi
+  if [[ "$TASKS_TX_UNIT_MODIFIED" -eq 1 && -f "$TASKS_CONFIGURE_TX_BACKUP_DIR/moto-dev-center-api.service" ]]; then
+    install -m 0644 -o 0 -g 0 "$TASKS_CONFIGURE_TX_BACKUP_DIR/moto-dev-center-api.service" "$UNIT_API" >/dev/null 2>&1 || true
+  fi
+  if [[ "${TASKS_CONFIGURE_TX_CREATED_DIR:-0}" -eq 1 ]]; then
+    rmdir "$TASKS_STATE_DIR" >/dev/null 2>&1 || true
+  fi
+  if [[ "$TASKS_TX_SERVICE_MODIFIED" -eq 1 ]] && command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    if [[ "$TASKS_CONFIGURE_TX_PREV_API_ENABLED" -eq 0 ]]; then
+      systemctl disable moto-dev-center-api.service >/dev/null 2>&1 || true
+    fi
+    if [[ "$TASKS_CONFIGURE_TX_PREV_API_ACTIVE" -eq 1 ]]; then
+      systemctl restart moto-dev-center-api.service >/dev/null 2>&1 || true
+    else
+      systemctl stop moto-dev-center-api.service >/dev/null 2>&1 || true
+    fi
+  fi
+  TASKS_CONFIGURE_TX_ACTIVE=0
+  if [[ -n "${TASKS_CONFIGURE_TX_BACKUP_DIR:-}" && -d "$TASKS_CONFIGURE_TX_BACKUP_DIR" ]]; then
+    rm -rf -- "$TASKS_CONFIGURE_TX_BACKUP_DIR"
+  fi
+  TASKS_CONFIGURE_TX_BACKUP_DIR=""
+  echo "ERROR: task configuration failed; rolled back API environment/unit/service changes and preserved task data" >&2
+}
+
+configure_tasks() {
+  if [[ "$ENABLE_TASKS" -eq 1 && "$DISABLE_TASKS" -eq 1 ]]; then
+    fail "cannot combine --enable-tasks and --disable-tasks"
+  fi
+  if [[ "$ENABLE_TASKS" -eq 0 && "$DISABLE_TASKS" -eq 0 ]]; then
+    fail "task configuration requires --enable-tasks or --disable-tasks"
+  fi
+  if [[ "$ENABLE_TASKS" -eq 0 && ( "$CONFIG_TASKS_TRUSTED_ORIGIN_SET" -eq 1 || "$ACCEPT_TASKS_SINGLE_OPERATOR_TAILNET_TRUST" -eq 1 ) ]]; then
+    fail "task trusted origin/trust acceptance options require --enable-tasks"
+  fi
+  if [[ "$ENABLE_TASKS" -eq 1 ]]; then
+    [[ "$CONFIG_TASKS_TRUSTED_ORIGIN_SET" -eq 1 && -n "$CONFIG_TASKS_TRUSTED_ORIGIN" ]] || fail "--enable-tasks requires --tasks-trusted-origin https://<canonical-host>"
+    [[ "$ACCEPT_TASKS_SINGLE_OPERATOR_TAILNET_TRUST" -eq 1 ]] || fail "--enable-tasks requires explicit --accept-single-operator-tailnet-trust confirmation of a restrictive Tailnet policy and localized single-operator trust assumptions"
+    validate_production_task_origin "$CONFIG_TASKS_TRUSTED_ORIGIN" || fail "task trusted origin must be one canonical HTTPS origin without path, query, fragment, userinfo, wildcard, or list values"
+  fi
+  require_root
+  validate_deploy_paths
+  validate_service_config
+  [[ -f "$API_ENV" && ! -L "$API_ENV" ]] || fail "API env is not installed: $API_ENV"
+  [[ -f "$UNIT_API" && ! -L "$UNIT_API" ]] || fail "API unit is not installed: $UNIT_API"
+  validate_env_path_existing "$API_ENV" "API environment file"
+  local old_api_content new_api_content target_enabled=false
+  old_api_content="$(cat "$API_ENV")"
+  if [[ "$ENABLE_TASKS" -eq 1 ]]; then
+    target_enabled=true
+    new_api_content="$(replace_env_key "$old_api_content" MOTO_TASKS_ENABLED true)"
+    new_api_content="$(replace_env_key "$new_api_content" MOTO_TASKS_STATE_DIR "$TASKS_STATE_DIR")"
+    new_api_content="$(replace_env_key "$new_api_content" MOTO_TASKS_TRUSTED_ORIGIN "$CONFIG_TASKS_TRUSTED_ORIGIN")"
+    if [[ -e "$TASKS_STATE_DIR" || -L "$TASKS_STATE_DIR" ]]; then
+      validate_task_state_directory_existing "$TASKS_STATE_DIR"
+    fi
+  else
+    new_api_content="$(replace_env_key "$old_api_content" MOTO_TASKS_ENABLED false)"
+    new_api_content="$(replace_env_key "$new_api_content" MOTO_TASKS_STATE_DIR "")"
+    new_api_content="$(replace_env_key "$new_api_content" MOTO_TASKS_TRUSTED_ORIGIN "")"
+  fi
+  validate_api_env_content "$new_api_content" 0
+
+  local tmp_dir api_preview
+  tmp_dir="$(mktemp -d)"
+  api_preview="$tmp_dir/moto-dev-center-api.service"
+  API_TASKS_ENABLED_RENDER_OVERRIDE="$target_enabled" render_unit "$SCRIPT_DIR/../systemd/moto-dev-center-api.service" "$api_preview"
+  API_TASKS_ENABLED_RENDER_OVERRIDE=""
+  if [[ "$target_enabled" == "true" ]]; then
+    grep -qx 'StateDirectory=moto-dev-center-tasks' "$api_preview" || { rm -rf -- "$tmp_dir"; fail "rendered enabled API unit missing task StateDirectory"; }
+    grep -qx 'StateDirectoryMode=0700' "$api_preview" || { rm -rf -- "$tmp_dir"; fail "rendered enabled API unit missing task StateDirectoryMode"; }
+  else
+    if grep -q '^StateDirectory=' "$api_preview" || grep -q '^StateDirectoryMode=' "$api_preview"; then
+      rm -rf -- "$tmp_dir"
+      fail "rendered disabled API unit must not contain task state-directory directives"
+    fi
+  fi
+  if command -v systemd-analyze >/dev/null 2>&1; then
+    if ! systemd-analyze verify "$api_preview"; then
+      rm -rf -- "$tmp_dir"
+      fail "rendered API unit verification failed before task configuration changes"
+    fi
+  fi
+  rm -rf -- "$tmp_dir"
+
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    if [[ "$ENABLE_TASKS" -eq 1 ]]; then
+      info "[dry-run] provision/validate API-owned 0700 task state directory $TASKS_STATE_DIR"
+      info "[dry-run] write only managed API task keys (enabled=true, canonical HTTPS origin configured) to $API_ENV"
+      info "[dry-run] render API state-directory directive and restart only moto-dev-center-api.service when changed"
+      info "[dry-run] activation requires confirmed restrictive Tailnet policy and localized single-operator trust; CSRF protection is not authentication"
+    else
+      info "[dry-run] clear task enablement/origin/state path in $API_ENV, remove API task state-directory directive, restart only moto-dev-center-api.service when changed, preserve task data"
+    fi
+    return 0
+  fi
+
+  begin_tasks_configure_tx
+  if [[ "$ENABLE_TASKS" -eq 1 && ! -e "$TASKS_STATE_DIR" && ! -L "$TASKS_STATE_DIR" ]]; then
+    TASKS_CONFIGURE_TX_CREATED_DIR=1
+    install -d -m 0700 -o "$API_USER" -g "$API_USER" "$TASKS_STATE_DIR"
+  fi
+  if [[ "$old_api_content" != "$new_api_content" ]]; then
+    write_root_env_file "$API_ENV" "$new_api_content" "API environment file"
+    TASKS_TX_ENV_MODIFIED=1
+  fi
+  tmp_dir="$(mktemp -d)"
+  api_preview="$tmp_dir/moto-dev-center-api.service"
+  render_unit "$SCRIPT_DIR/../systemd/moto-dev-center-api.service" "$api_preview"
+  if ! cmp -s "$api_preview" "$UNIT_API"; then
+    install -m 0644 -o 0 -g 0 "$api_preview" "$UNIT_API"
+    TASKS_TX_UNIT_MODIFIED=1
+  fi
+  rm -rf -- "$tmp_dir"
+  if [[ "$NO_START" -ne 1 ]]; then
+    command -v systemctl >/dev/null 2>&1 || fail "systemctl is required to apply task configuration"
+    TASKS_TX_SERVICE_MODIFIED=1
+    systemctl daemon-reload
+    systemctl restart moto-dev-center-api.service
+  fi
+  mark_tasks_configure_tx_success
+  if [[ "$ENABLE_TASKS" -eq 1 ]]; then
+    info "Task management enabled for explicit single-operator deployment: canonical origin configured, API state directory isolated at owner-only 0700, CSRF protection is not authentication, and tailnet/single-operator trust assumptions must be confirmed"
+  else
+    info "Task management disabled: API task configuration/write access removed, task data and state directory preserved"
+  fi
+}
+
 do_configure() {
   [[ "$SOURCE_ROOT_SET" -eq 0 ]] || fail "--source-root is only supported by install"
   [[ "$ENABLE_DOCKER" -eq 0 ]] || fail "Docker opt-in is not supported via --enable-docker; use --enable-docker-monitoring --accept-docker-socket-risk"
+  if [[ "$ENABLE_TASKS" -eq 1 || "$DISABLE_TASKS" -eq 1 || "$CONFIG_TASKS_TRUSTED_ORIGIN_SET" -eq 1 || "$ACCEPT_TASKS_SINGLE_OPERATOR_TAILNET_TRUST" -eq 1 ]]; then
+    if [[ "$ENABLE_AI_USAGE_OPENCODE" -eq 1 || "$DISABLE_AI_USAGE_OPENCODE" -eq 1 || "$ENABLE_AI_USAGE_CHATGPT" -eq 1 || "$DISABLE_AI_USAGE_CHATGPT" -eq 1 || "$ENABLE_AI_USAGE_LOCAL" -eq 1 || "$DISABLE_AI_USAGE_LOCAL" -eq 1 || -n "$CONFIG_AI_USAGE_CREDENTIAL" || "$ENABLE_DOCKER_MONITORING" -eq 1 || "$DISABLE_DOCKER_MONITORING" -eq 1 || "$CONFIG_PROJECT_ROOTS_SET" -eq 1 || "$CONFIG_AGENT_SET" -eq 1 || "$CLEAR_PROJECTS" -eq 1 || "$CLEAR_AGENT" -eq 1 ]]; then
+      fail "cannot combine task configuration with AI usage, Docker, project, or agent bridge options"
+    fi
+    configure_tasks
+    return 0
+  fi
   if [[ "$ENABLE_AI_USAGE_OPENCODE" -eq 1 || "$DISABLE_AI_USAGE_OPENCODE" -eq 1 || "$ENABLE_AI_USAGE_CHATGPT" -eq 1 || "$DISABLE_AI_USAGE_CHATGPT" -eq 1 || "$ENABLE_AI_USAGE_LOCAL" -eq 1 || "$DISABLE_AI_USAGE_LOCAL" -eq 1 || -n "$CONFIG_AI_USAGE_CREDENTIAL" ]]; then
     configure_ai_usage
     return 0
@@ -3721,7 +4143,7 @@ do_uninstall() {
     run_or_print groupdel "$WORKSPACE_METADATA_GROUP"
     run_or_print groupdel "$DOCKER_BRIDGE_GROUP"
   fi
-  info "uninstall complete; repositories, DevContainers, /srv/pi, ACLs, and Tailscale config were not modified"
+  info "uninstall complete; task state directory and database preserved, and repositories, DevContainers, /srv/pi, ACLs, and Tailscale config were not modified"
 }
 
 case "$ACTION" in

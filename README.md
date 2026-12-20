@@ -8,7 +8,7 @@ This repository provides a Rust/Axum API, a read-only host collector over a Unix
 
 - Rust + Axum + Tokio, Cargo workspace
 - Serde, tracing
-- SQLx + SQLite is the designated future persistence stack (not wired up in bootstrap)
+- SQLite owner-only persistence: dedicated AI usage publisher state and dedicated API task storage (SQLx remains a future seam, not wired)
 - SvelteKit + Svelte 5 + TypeScript, Bun
 - Tailwind CSS + shadcn-svelte + Lucide icons
 - Just, OpenSpec, Workmux, tmux, Git, Pi Agent, GitHub
@@ -107,7 +107,7 @@ The web dev server proxies `/api` to `http://127.0.0.1:3000`, so the browser can
 | `just test-bridge` | Run project-scoped Pi agent status bridge tests |
 | `just deploy-check` | Syntax-check deployment scripts and run non-privileged deployment fixture tests |
 | `just dev-web` | Run only the SvelteKit web server (`web/`) |
-| `just smoke-dev` | Start the development stack, verify API health and frontend reachability, and stop all started processes |
+| `just smoke-dev` | Start the development stack with isolated temporary task state, verify API health, frontend reachability, and task API read/create/canonical-origin rejection checks, then stop all started processes |
 | `just fmt` | Format Rust and frontend code |
 | `just lint` | Run clippy, Prettier check, ESLint, and svelte-check |
 | `just test` | Run backend tests and frontend checks |
@@ -351,6 +351,9 @@ Backend environment variables:
 | `MOTO_COLLECTOR_REFRESH_INTERVAL_SECS` | `5` | API snapshot refresh interval in seconds (must be positive) |
 | `MOTO_COLLECTOR_STALE_AFTER_SECS` | `30` | API snapshot stale threshold in seconds (must be positive) |
 | `MOTO_COLLECTOR_REQUEST_TIMEOUT_MS` | `1000` | API collector request timeout in milliseconds (must be positive) |
+| `MOTO_TASKS_ENABLED` | `false` | API task-management opt-in. Disabled by default; production activation requires explicit operator opt-in with a dedicated owner-only state directory and a single canonical HTTPS trusted origin |
+| `MOTO_TASKS_STATE_DIR` | unset/blank when disabled | API owner-only task SQLite state directory (absolute outside `/home`/`/srv/pi`/releases, mode `0700` owned by the API user; must be blank while disabled; production default when enabled `/var/lib/moto-dev-center-tasks`) |
+| `MOTO_TASKS_TRUSTED_ORIGIN` | unset/blank when disabled | Single canonical browser origin trusted for task mutations (production requires `https://host[:port]` with no path/query/fragment/userinfo/wildcard/list; never derived from `Host` or `X-Forwarded-*`; task access fails closed without it) |
 | `MOTO_PROJECT_ROOTS` | unset (discovery disabled) | Collector colon-separated absolute project roots (no implicit default) |
 | `MOTO_GITLAB_HOSTS` | unset | Collector comma-separated self-hosted GitLab hosts (`host` or `host:port`) |
 | `MOTO_PROJECT_DISCOVERY_MAX_DEPTH` | `4` | Collector maximum traversal depth below each root (positive integer) |
@@ -398,6 +401,17 @@ Frontend configuration:
 - `GET /api/ai-usage` → HTTP 200 with four scope-separated sections (`subscriptions`, `account_usage`, `project_usage`, `integrations`), collector connectivity/freshness, bridge metadata, query echo, and explicit unavailable subscription-charge status; supports `period`, UTC `from`/`to`, and exact `provider`/`model`/`project`/`worktree`/`session` filters and returns HTTP 400 JSON errors for invalid/unknown parameters.
 - `GET /api/system` → HTTP 200 with independent collector connectivity/freshness and cached system identity, sampling timestamps, CPU/RAM/swap/mount values, per-metric availability, provenance, and truncation; null snapshot before any success, cached snapshot after disconnect.
 - `GET /api/containers` → HTTP 200 with independent collector connectivity/freshness and cached Docker status/inventory/ports/counts/statistics/provenance/truncation plus additive source/freshness/partial/error metadata. Docker `disabled`, `unsupported`, and `unavailable` daemon states are successful collector snapshots; missing/malformed/stale bridge snapshots are reported separately from API cache freshness; collector failures retain the prior snapshot with `connected: false`.
+- Task API (disabled by default in production; explicit opt-in required; all endpoints fail closed unless enabled with a valid canonical trusted origin and validated storage):
+  - `GET /api/tasks` → read-only paginated task list. Supports bounded `q` search, comma-separated `status` (`backlog`, `todo`, `in_progress`, `review`, `done`) and `priority` (`low`, `medium`, `high`, `urgent`), exact `project`/`worktree` path filters, `archived` (`exclude` default, `include`, `only`), `sort` (`created_at`, `updated_at`, `due_date`, `priority`, `title`), `order` (`asc`/`desc`), `limit` (default 50, max 200), and `offset`. Response is `{items,total,limit,offset}` with deterministic ordering and per-association resolution (`resolved`/`stale`/`missing`/`context_unavailable`). Invalid/duplicate/unknown parameters return structured HTTP 400.
+  - `GET /api/tasks/{id}` → read-only single task including archived tasks and association resolution.
+  - `POST /api/tasks` → create a manual task (title required; description, status default `backlog`, priority default `medium`, optional due date `YYYY-MM-DD`, project/worktree paths, and workspace-qualified OpenSpec `{name,workspace_path}` link). Returns HTTP 201 with task revision 1 and timestamps.
+  - `PATCH /api/tasks/{id}` → edit mutable fields with required `expected_revision` (rejects status changes, archived tasks, unknown fields, and stale revisions with HTTP 409 plus current task state).
+  - `POST /api/tasks/{id}/transition` → explicit status transition `{status,expected_revision}`; same-status transitions return HTTP 400; archived tasks conflict until restored.
+  - `POST /api/tasks/{id}/archive` and `POST /api/tasks/{id}/restore` → reversible soft archive/restore with `expected_revision`; archive records `archived_at_unix_ms`, restore preserves prior status; no hard-delete or automatic purge exists (archived tasks retained indefinitely).
+  - All mutation endpoints require exactly one `Origin` header exactly matching the configured canonical trusted origin and `Content-Type: application/json` (optional charset); missing/`null`/malformed/multiple/mismatched origins return HTTP 403 before body parsing/mutation and non-JSON returns HTTP 415. `Host`, `X-Forwarded-Host`, `X-Forwarded-Proto`, `Forwarded`, and other headers are never used to derive trust. No permissive CORS headers/preflight are emitted. GET/HEAD routes are strictly read-only and no task state changes via query strings.
+  - Task errors are structured JSON (`{"error":{"code","message","field?","...":...},"current":...}`) with safe codes/messages: disabled/configuration/origin/storage errors (503), validation (400), origin rejected (403), not found (404), revision/state conflict (409), payload too large (413), content type rejected (415). No task descriptions, SQL, DB paths, or credentials are logged.
+  - Tasks are stored in a dedicated owner-only SQLite database (`tasks.sqlite3`, schema version via `PRAGMA user_version`, transactional migrations, optimistic revision concurrency) separate from AI usage storage. Project/worktree associations use canonical discovered paths and OpenSpec links use `(name, workspace_path)`; references are validated against current snapshots at write time and later reported stale/missing without modifying tasks/repositories/OpenSpec. Task details show existing project/worktree, agent, OpenSpec, and project/worktree-level locally observed AI usage context read-only; there is no task-level token attribution.
+  - MVP trust model: single-operator deployment with no users/sessions/roles/ownership or implicit identity/multi-user authorization. Origin/Content-Type checks provide CSRF protection, **not authentication**; any client allowed by the private network and able to send the configured Origin can mutate tasks. Production activation requires confirming a restrictive Tailnet access policy and localized single-operator trust assumptions; loopback binding and tailnet-only Tailscale Serve boundaries are preserved. See `docs/production-deployment.md`.
 
 ## Project layout
 
@@ -439,13 +453,14 @@ Run `just workspace-verify` inside the container first; it reports actionable er
 - Backend status: driven by the real health endpoint; shows connected, checking, or unavailable.
 - Overview page: aggregates the real `GET /api/health`, `/api/system`, `/api/containers`, `/api/projects`, `/api/agents`, and `/api/openspec` endpoints through the existing typed stores and shared `infrastructure.ts` helpers. It renders project/worktree, working-agent-versus-total-agent, OpenSpec, and container summary cards; Attention required directly below the summary cards; active-development lists capped at five preview items with links to full detail pages and incomplete OpenSpec changes prioritized ahead of tasks-complete entries; and real host/container-scoped CPU, RAM/swap, configured-disk, identity, uptime, connectivity, and freshness data. It distinguishes unavailable, disabled, unsupported, not-applicable, truncated/partial, and genuine-zero states, preserves per-source host/container provenance, uses independent card heights with responsive widths and dense grids, starts/stops source polling with the page, and provides only navigation, Refresh all, and Retry actions with no demo data.
 - Projects page: reads the real `GET /api/projects` endpoint and shows loading, empty, unavailable, disconnected, stale-age, truncated, and host/container provenance states with linked worktrees nested under projects; no demo badge or placeholder projects.
+- Tasks page: API-backed single-operator Kanban (Backlog, Todo, In Progress, Review, Done) and list views with search, filters (status, priority, project, worktree, archived), sorting, pagination, quick creation, task details/edit, accessible explicit keyboard/screen-reader status controls, archive/restore with accessible confirmation dialogs, non-optimistic revision updates with one global success/error/warning/info toast per explicit mutation/conflict outcome (no polling toast spam), conflict draft preservation, and explicit conflict/loading/error/empty/disabled/configuration states. Task details show read-only project/worktree, related agent, linked OpenSpec progress, and project/worktree-level locally observed AI usage context with existing provenance/freshness/degraded labels; no task-level token attribution, no agent/OpenSpec/repository mutation or execution controls, no demo data, and no login/profile/owner/assignee/multi-user controls.
 - Agents page: reads the real `GET /api/agents` endpoint and shows loading, unavailable/error, active-empty versus disabled/unavailable/unsupported monitoring, disconnected, stale, truncated, provenance, integration status, and agent state/association cards; read-only with no demo content or control actions.
 - OpenSpec page: reads the real `GET /api/openspec` endpoint and shows loading, unavailable/error, empty, disconnected, stale, truncated, and provenance states with progress bars, lifecycle states, task counts, artifact availability, and project/worktree/branch associations; read-only with no demo data, merge claims, or mutation actions.
 - AI Usage page: reads `GET /api/ai-usage` and renders four sections — Subscriptions (OpenCode Go Plus/ChatGPT Plus windows, used/remaining percentages, reset countdowns, freshness/connection), Account Usage (account-wide daily tokens/provider-model/requests/cache/reported costs where supported with unsupported fields explicit), Project Usage (locally observed Pi projects/worktrees/sessions/models with filters/summaries/charts), and Integrations (enabled/disabled, last sync, backoff, unsupported/unavailable, sanitized errors). Account and local scopes are never summed; no demo data or credential/PII content.
 - Server page: reads `GET /api/system` and renders host/container-scoped identity, CPU/load/temperature, RAM/swap, and configured-disk usage bars with numeric labels, sampling timestamps, metric availability, and all cache/provenance states; no demo metrics.
 - Containers page: reads `GET /api/containers` and distinguishes Docker disabled/unsupported/unavailable/available-empty states from collector failures, then renders real running/stopped inventory, explicit counts, ports, health, uptime, container-scoped CPU/memory, bridge freshness/partial/stale states, and DevContainer/PostgreSQL/Redis/other badges. Only Refresh/Retry actions; no logs, environment, mounts, secrets, bind addresses, or container controls.
 - Manual live verification of the Overview dashboard with the real collector, API, and frontend used `MOTO_PROJECT_ROOTS=/home/moto/projects`, the configured `/run/moto-dev-center/agent-status` Pi bridge, and Docker monitoring disabled inside the container. All six API endpoints returned fresh connected data (1 project with 7 linked worktrees, 4 agents with the Pi bridge active, 16 OpenSpec changes with 10 active, real container-scoped system metrics, Docker `disabled`), and the dashboard aggregation produced the expected summary, capped previews, attention, and provenance states with no demo content. The manually started collector, API, and frontend were stopped afterwards.
-- Other placeholder metrics and lists remain visibly marked as **Demo data** until real integrations exist.
+- Settings placeholder content remains visibly marked as **Demo data**; the Tasks route uses only real task API data and states.
 
 ## OpenSpec workflow
 
@@ -469,11 +484,26 @@ This project deliberately does **not**:
 - modify global Workmux configuration automatically
 - execute destructive Git commands
 - extend the collector with arbitrary shell execution, OpenSpec CLI invocation, external Git/helper command invocation, general network access, repository/OpenSpec/Docker mutation, host tmux access, Workmux/tmux monitoring, or Pi transcript/prompt/credential/model-output reads
+- let task management execute shells, mutate Git/worktrees, control Docker, execute/assign agents, modify OpenSpec files/checkboxes, read repositories/Pi private content, share AI usage storage, or attribute token usage to individual tasks; task writes are enabled only by explicit production opt-in with canonical Origin/JSON protection and only touch the dedicated API task database
+- introduce implicit user identity, login/sessions, roles, task owners/assignees, or multi-user authorization claims; CSRF protection is not authentication and the task MVP is single-operator only
 - allow Docker access outside the dedicated fixed GET publisher/bridge boundary, expose Docker environment/secrets/logs/mounts/bind addresses, implement container controls or a generic proxy/gateway, or add authentication/automatic production deployment (the `deploy/` scripts are explicit manual operator actions); production units grant Docker socket/group access only to the dedicated Docker publisher when explicitly activated
 - introduce Redis or PostgreSQL
 - modify infrastructure outside the repository
 
 Do not commit secrets, credentials, tokens, private configuration, or agent session data. Do not commit, push, merge, archive, or deploy automatically unless explicitly requested.
+
+## Task management (disabled by default in production, explicit opt-in)
+
+Task management stores manually managed development tasks in a dedicated API-owned SQLite database separate from OpenSpec checkbox tasks and AI usage storage. Production install/upgrade keeps `MOTO_TASKS_ENABLED=false`, blank trusted origin/state path, and no API task state-directory write directive. An operator explicitly activates it with a single canonical HTTPS origin and confirms a restrictive Tailnet policy plus localized single-operator trust assumptions:
+
+```bash
+sudo deploy/scripts/deploy-production.sh configure \
+  --enable-tasks --tasks-trusted-origin https://<tailnet-host>.<tailnet>.ts.net \
+  --accept-single-operator-tailnet-trust
+sudo deploy/scripts/deploy-production.sh configure --disable-tasks
+```
+
+When enabled, only the API service gets owner-only write access to `/var/lib/moto-dev-center-tasks` (`0700` directory, `0600` files) through a conditional `StateDirectory` directive; collector/workspace publisher/Docker publisher/AI usage publisher never receive task state access. Canonical-origin/JSON mutation checks provide CSRF protection, not authentication; the MVP has no implicit user identity or multi-user authorization claims. Task data is preserved across disablement, upgrade, rollback, uninstall, and failed configuration rollback unless an operator explicitly removes it manually after the documented backup/restore procedure.
 
 ## Documentation
 
