@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 CONTAINER_NAME="${MOTO_DEV_CENTER_CONTAINER:-dev-moto-dev-center}"
 WORKTREE_PATH="$(pwd -P)"
+AI_USAGE_LOCAL_DIR="${MOTO_AI_USAGE_LOCAL_DIR:-/var/lib/moto-dev-center-ai-usage-local}"
+AI_USAGE_LOCAL_GID="${MOTO_AI_USAGE_LOCAL_GROUP_GID:-}"
 
 if ! command -v docker >/dev/null 2>&1; then
   echo "ERROR: docker CLI is required on the host to launch Pi in '$CONTAINER_NAME'." >&2
@@ -24,8 +27,32 @@ if ! docker exec "$CONTAINER_NAME" test -d "$WORKTREE_PATH" >/dev/null 2>&1; the
   exit 1
 fi
 
+ai_usage_exec_args=()
+if [[ -n "$AI_USAGE_LOCAL_GID" ]]; then
+  if ! MOTO_AI_USAGE_LOCAL_DIR="$AI_USAGE_LOCAL_DIR" MOTO_AI_USAGE_LOCAL_GROUP_GID="$AI_USAGE_LOCAL_GID" \
+    bash "$SCRIPT_DIR/ai-usage-local-host-check.sh" >/dev/null; then
+    echo "ERROR: local AI usage opt-in validation failed on the host; refusing to launch Pi with partial local usage configuration." >&2
+    exit 1
+  fi
+  expected_uid="$(id -u)"
+  if ! docker exec "$CONTAINER_NAME" \
+    env MOTO_AI_USAGE_DIR="$AI_USAGE_LOCAL_DIR" MOTO_AI_USAGE_GROUP="$AI_USAGE_LOCAL_GID" \
+    bash "$WORKTREE_PATH/scripts/ai-usage-local-verify.sh" \
+      --input-dir "$AI_USAGE_LOCAL_DIR" \
+      --group "$AI_USAGE_LOCAL_GID" \
+      --expected-uid "$expected_uid" >/dev/null; then
+    echo "ERROR: container local AI usage preflight failed; verify the opt-in DevContainer mount, supplementary GID, UID match, and sanitized event permissions." >&2
+    exit 1
+  fi
+  ai_usage_exec_args=(
+    -e "MOTO_AI_USAGE_DIR=${AI_USAGE_LOCAL_DIR}"
+    -e "MOTO_AI_USAGE_GROUP=${AI_USAGE_LOCAL_GID}"
+  )
+fi
+
 exec docker exec -it \
   -e "TERM=${TERM:-xterm-256color}" \
+  "${ai_usage_exec_args[@]}" \
   -w "$WORKTREE_PATH" \
   "$CONTAINER_NAME" \
   ./scripts/pi-workspace.sh "$@"

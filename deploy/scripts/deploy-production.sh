@@ -15,6 +15,19 @@ HUMAN_USER="${MOTO_HUMAN_USER:-${SUDO_USER:-$(id -un)}}"
 PUBLISHER_USER="${MOTO_SERVICE_USER_PUBLISHER:-$HUMAN_USER}"
 PUBLISHER_PROJECT_ROOT="${MOTO_PUBLISHER_PROJECT_ROOT:-/home/${HUMAN_USER}/projects}"
 WORKSPACE_METADATA_DIR="${MOTO_DEPLOY_WORKSPACE_METADATA_DIR:-$(dirname -- "$RUNTIME_DIR")/moto-dev-center-workspace}"
+AI_USAGE_PUBLISHER_USER="${MOTO_SERVICE_USER_AI_USAGE_PUBLISHER:-moto-dev-center-ai-usage}"
+AI_USAGE_GROUP="${MOTO_AI_USAGE_GROUP:-moto-dev-center-ai-usage}"
+AI_USAGE_LOCAL_GROUP="${MOTO_AI_USAGE_LOCAL_GROUP:-moto-dev-center-ai-usage-local}"
+AI_USAGE_CREDENTIAL_GROUP="${MOTO_AI_USAGE_CREDENTIAL_GROUP:-moto-dev-center-ai-usage-creds}"
+AI_USAGE_STATE_DIR="${MOTO_DEPLOY_AI_USAGE_STATE_DIR:-/var/lib/moto-dev-center-ai-usage}"
+AI_USAGE_METADATA_DIR="${MOTO_DEPLOY_AI_USAGE_METADATA_DIR:-$(dirname -- "$RUNTIME_DIR")/moto-dev-center-ai-usage}"
+AI_USAGE_LOCAL_DIR="${MOTO_DEPLOY_AI_USAGE_LOCAL_DIR:-/var/lib/moto-dev-center-ai-usage-local}"
+AI_USAGE_CREDENTIAL_DIR="${ETC_DIR}/credentials"
+AI_USAGE_OPENCODE_CREDENTIAL="${MOTO_DEPLOY_AI_USAGE_CREDENTIAL_FILE:-${AI_USAGE_CREDENTIAL_DIR}/opencode-api-key}"
+AI_USAGE_OPENCODE_CREDENTIAL_ID="opencode-api-key"
+AI_USAGE_CODEX_BIN="${MOTO_AI_USAGE_CODEX_BIN:-/usr/local/bin/codex}"
+AI_USAGE_ENV="$ETC_DIR/ai-usage-publisher.env"
+UNIT_AI_USAGE="$SYSTEMD_DIR/moto-dev-center-ai-usage-publisher.service"
 SOCKET_PATH="$RUNTIME_DIR/collector.sock"
 API_ENV="$ETC_DIR/api.env"
 COLLECTOR_ENV="$ETC_DIR/collector.env"
@@ -48,6 +61,13 @@ CLEAR_AGENT=0
 ENABLE_DOCKER=0
 ENABLE_DOCKER_MONITORING=0
 DISABLE_DOCKER_MONITORING=0
+ENABLE_AI_USAGE_OPENCODE=0
+DISABLE_AI_USAGE_OPENCODE=0
+ENABLE_AI_USAGE_CHATGPT=0
+DISABLE_AI_USAGE_CHATGPT=0
+ENABLE_AI_USAGE_LOCAL=0
+DISABLE_AI_USAGE_LOCAL=0
+CONFIG_AI_USAGE_CREDENTIAL=""
 ACCEPT_DOCKER_SOCKET_RISK=0
 ACCEPT_EFFECTIVE_READ_RISK=0
 SOURCE_ROOT=""
@@ -61,9 +81,12 @@ TX_CREATED_ENV_API=0
 TX_CREATED_ENV_COLLECTOR=0
 TX_CREATED_ENV_PUBLISHER=0
 TX_CREATED_ENV_DOCKER_PUBLISHER=0
+TX_CREATED_ENV_AI_USAGE=0
 TX_CREATED_RUNTIME_DIR=0
 TX_CREATED_WORKSPACE_METADATA_DIR=0
 TX_CREATED_DOCKER_BRIDGE_DIR=0
+TX_CREATED_AI_USAGE_METADATA_DIR=0
+TX_CREATED_AI_USAGE_CREDENTIAL_DIR=0
 TX_CREATED_DEPLOY_ROOT=0
 TX_CREATED_RELEASES_DIR=0
 TX_CREATED_ETC_DIR=0
@@ -75,18 +98,38 @@ TX_API_UNIT_EXISTED=0
 TX_COLLECTOR_UNIT_EXISTED=0
 TX_PUBLISHER_UNIT_EXISTED=0
 TX_DOCKER_PUBLISHER_UNIT_EXISTED=0
+TX_AI_USAGE_UNIT_EXISTED=0
 TX_UNIT_BACKUP_DIR=""
 TX_ENV_BACKUP_DIR=""
 TX_SERVICE_STATE_CAPTURED=0
 TX_SERVICE_STATE_MODIFIED=0
+TX_SERVICE_MODIFIED_API=0
+TX_SERVICE_MODIFIED_COLLECTOR=0
+TX_SERVICE_MODIFIED_PUBLISHER=0
+TX_SERVICE_MODIFIED_DOCKER_PUBLISHER=0
+TX_SERVICE_MODIFIED_AI_USAGE=0
+TX_ROLLBACK_SCOPE="all"
+TX_MODIFIED_UNIT_API=0
+TX_MODIFIED_UNIT_COLLECTOR=0
+TX_MODIFIED_UNIT_PUBLISHER=0
+TX_MODIFIED_UNIT_DOCKER_PUBLISHER=0
+TX_MODIFIED_UNIT_AI_USAGE=0
+TX_MODIFIED_ENV_API=0
+TX_MODIFIED_ENV_COLLECTOR=0
+TX_MODIFIED_ENV_PUBLISHER=0
+TX_MODIFIED_ENV_DOCKER_PUBLISHER=0
+TX_MODIFIED_ENV_AI_USAGE=0
+ROLLBACK_ERRORS=()
 TX_PREV_API_ENABLED=0
 TX_PREV_COLLECTOR_ENABLED=0
 TX_PREV_PUBLISHER_ENABLED=0
 TX_PREV_DOCKER_PUBLISHER_ENABLED=0
+TX_PREV_AI_USAGE_ENABLED=0
 TX_PREV_API_ACTIVE=0
 TX_PREV_COLLECTOR_ACTIVE=0
 TX_PREV_PUBLISHER_ACTIVE=0
 TX_PREV_DOCKER_PUBLISHER_ACTIVE=0
+TX_PREV_AI_USAGE_ACTIVE=0
 TX_API_USER_EXISTED=0
 TX_API_PREV_PRIMARY_GROUP=""
 TX_API_PREV_SUPP_GROUPS=""
@@ -119,6 +162,13 @@ Options:
   --agent-status-dir DIR Explicit Pi bridge directory opt-in (configure)
   --agent-status-group GID Explicit Pi bridge numeric GID opt-in (configure)
   --clear-agent-bridge Clear Pi bridge opt-in (configure)
+  --enable-ai-usage-opencode       Enable OpenCode Go/Go Plus adapter (configure; requires restricted Usage: Read credential)
+  --disable-ai-usage-opencode      Disable OpenCode adapter (configure)
+  --enable-ai-usage-chatgpt        Enable ChatGPT/Codex App Server adapter (configure; requires isolated Codex auth/binary)
+  --disable-ai-usage-chatgpt       Disable ChatGPT/Codex adapter (configure)
+  --enable-ai-usage-local          Enable local Pi usage input (configure; manually provisioned restricted group dir)
+  --disable-ai-usage-local         Disable local Pi usage input (configure)
+  --ai-usage-credential-file FILE  Restricted OpenCode credential file for enablement (optional; default /etc/moto-dev-center/credentials/opencode-api-key)
   --enable-docker      Rejected legacy flag; use explicit Docker monitoring flags
   --enable-docker-monitoring
                        Explicitly activate isolated Docker metadata publisher/bridge
@@ -145,6 +195,13 @@ while [[ $# -gt 0 ]]; do
     --agent-status-dir) CONFIG_AGENT_DIR="$2"; CONFIG_AGENT_SET=1; shift 2 ;;
     --agent-status-group) CONFIG_AGENT_GROUP="$2"; CONFIG_AGENT_SET=1; shift 2 ;;
     --clear-agent-bridge) CLEAR_AGENT=1; shift ;;
+    --enable-ai-usage-opencode) ENABLE_AI_USAGE_OPENCODE=1; shift ;;
+    --disable-ai-usage-opencode) DISABLE_AI_USAGE_OPENCODE=1; shift ;;
+    --enable-ai-usage-chatgpt) ENABLE_AI_USAGE_CHATGPT=1; shift ;;
+    --disable-ai-usage-chatgpt) DISABLE_AI_USAGE_CHATGPT=1; shift ;;
+    --enable-ai-usage-local) ENABLE_AI_USAGE_LOCAL=1; shift ;;
+    --disable-ai-usage-local) DISABLE_AI_USAGE_LOCAL=1; shift ;;
+    --ai-usage-credential-file) CONFIG_AI_USAGE_CREDENTIAL="$2"; shift 2 ;;
     --enable-docker) ENABLE_DOCKER=1; shift ;;
     --enable-docker-monitoring) ENABLE_DOCKER_MONITORING=1; shift ;;
     --disable-docker-monitoring) DISABLE_DOCKER_MONITORING=1; shift ;;
@@ -185,27 +242,56 @@ begin_install_tx() {
   TX_CREATED_ENV_COLLECTOR=0
   TX_CREATED_ENV_PUBLISHER=0
   TX_CREATED_ENV_DOCKER_PUBLISHER=0
+  TX_CREATED_ENV_AI_USAGE=0
   TX_CREATED_RUNTIME_DIR=0
   TX_CREATED_WORKSPACE_METADATA_DIR=0
   TX_CREATED_DOCKER_BRIDGE_DIR=0
+  TX_CREATED_AI_USAGE_METADATA_DIR=0
+  TX_CREATED_AI_USAGE_CREDENTIAL_DIR=0
   TX_CREATED_USERS=()
   TX_CREATED_GROUPS=()
   TX_API_UNIT_EXISTED=0
   TX_COLLECTOR_UNIT_EXISTED=0
   TX_PUBLISHER_UNIT_EXISTED=0
   TX_DOCKER_PUBLISHER_UNIT_EXISTED=0
+  TX_AI_USAGE_UNIT_EXISTED=0
   TX_UNIT_BACKUP_DIR=""
   TX_ENV_BACKUP_DIR=""
   TX_SERVICE_STATE_CAPTURED=0
   TX_SERVICE_STATE_MODIFIED=0
+  TX_SERVICE_MODIFIED_API=0
+  TX_SERVICE_MODIFIED_COLLECTOR=0
+  TX_SERVICE_MODIFIED_PUBLISHER=0
+  TX_SERVICE_MODIFIED_DOCKER_PUBLISHER=0
+  TX_SERVICE_MODIFIED_AI_USAGE=0
+  TX_ROLLBACK_SCOPE="all"
+  TX_MODIFIED_UNIT_API=0
+  TX_MODIFIED_UNIT_COLLECTOR=0
+  TX_MODIFIED_UNIT_PUBLISHER=0
+  TX_MODIFIED_UNIT_DOCKER_PUBLISHER=0
+  TX_MODIFIED_UNIT_AI_USAGE=0
+  TX_MODIFIED_ENV_API=0
+  TX_MODIFIED_ENV_COLLECTOR=0
+  TX_MODIFIED_ENV_PUBLISHER=0
+  TX_MODIFIED_ENV_DOCKER_PUBLISHER=0
+  TX_MODIFIED_ENV_AI_USAGE=0
+  ROLLBACK_ERRORS=()
   TX_PREV_API_ENABLED=0
   TX_PREV_COLLECTOR_ENABLED=0
   TX_PREV_PUBLISHER_ENABLED=0
   TX_PREV_DOCKER_PUBLISHER_ENABLED=0
+  TX_PREV_AI_USAGE_ENABLED=0
   TX_PREV_API_ACTIVE=0
   TX_PREV_COLLECTOR_ACTIVE=0
   TX_PREV_PUBLISHER_ACTIVE=0
   TX_PREV_DOCKER_PUBLISHER_ACTIVE=0
+  TX_PREV_AI_USAGE_ACTIVE=0
+  TX_API_USER_EXISTED=0
+  TX_API_PREV_PRIMARY_GROUP=""
+  TX_API_PREV_SUPP_GROUPS=""
+  TX_COLLECTOR_USER_EXISTED=0
+  TX_COLLECTOR_PREV_PRIMARY_GROUP=""
+  TX_COLLECTOR_PREV_SUPP_GROUPS=""
   if [[ -L "$DEPLOY_ROOT/current" ]]; then
     TX_CURRENT_EXISTED=1
     TX_PREVIOUS_CURRENT="$(readlink -- "$DEPLOY_ROOT/current")"
@@ -226,19 +312,24 @@ begin_install_tx() {
   if [[ -f "$UNIT_DOCKER_PUBLISHER" && ! -L "$UNIT_DOCKER_PUBLISHER" ]]; then
     TX_DOCKER_PUBLISHER_UNIT_EXISTED=1
   fi
-  if [[ "$TX_API_UNIT_EXISTED" -eq 1 || "$TX_COLLECTOR_UNIT_EXISTED" -eq 1 || "$TX_PUBLISHER_UNIT_EXISTED" -eq 1 || "$TX_DOCKER_PUBLISHER_UNIT_EXISTED" -eq 1 ]]; then
+  if [[ -f "$UNIT_AI_USAGE" && ! -L "$UNIT_AI_USAGE" ]]; then
+    TX_AI_USAGE_UNIT_EXISTED=1
+  fi
+  if [[ "$TX_API_UNIT_EXISTED" -eq 1 || "$TX_COLLECTOR_UNIT_EXISTED" -eq 1 || "$TX_PUBLISHER_UNIT_EXISTED" -eq 1 || "$TX_DOCKER_PUBLISHER_UNIT_EXISTED" -eq 1 || "$TX_AI_USAGE_UNIT_EXISTED" -eq 1 ]]; then
     TX_UNIT_BACKUP_DIR="$(mktemp -d)"
     [[ "$TX_API_UNIT_EXISTED" -eq 1 ]] && cp -a "$UNIT_API" "$TX_UNIT_BACKUP_DIR/moto-dev-center-api.service"
     [[ "$TX_COLLECTOR_UNIT_EXISTED" -eq 1 ]] && cp -a "$UNIT_COLLECTOR" "$TX_UNIT_BACKUP_DIR/moto-dev-center-collector.service"
     [[ "$TX_PUBLISHER_UNIT_EXISTED" -eq 1 ]] && cp -a "$UNIT_PUBLISHER" "$TX_UNIT_BACKUP_DIR/moto-dev-center-workspace-publisher.service"
     [[ "$TX_DOCKER_PUBLISHER_UNIT_EXISTED" -eq 1 ]] && cp -a "$UNIT_DOCKER_PUBLISHER" "$TX_UNIT_BACKUP_DIR/moto-dev-center-docker-publisher.service"
+    [[ "$TX_AI_USAGE_UNIT_EXISTED" -eq 1 ]] && cp -a "$UNIT_AI_USAGE" "$TX_UNIT_BACKUP_DIR/moto-dev-center-ai-usage-publisher.service"
   fi
-  if [[ -f "$API_ENV" || -f "$COLLECTOR_ENV" || -f "$PUBLISHER_ENV" || -f "$DOCKER_PUBLISHER_ENV" ]]; then
+  if [[ -f "$API_ENV" || -f "$COLLECTOR_ENV" || -f "$PUBLISHER_ENV" || -f "$DOCKER_PUBLISHER_ENV" || -f "$AI_USAGE_ENV" ]]; then
     TX_ENV_BACKUP_DIR="$(mktemp -d)"
     [[ -f "$API_ENV" && ! -L "$API_ENV" ]] && cp -a "$API_ENV" "$TX_ENV_BACKUP_DIR/api.env"
     [[ -f "$COLLECTOR_ENV" && ! -L "$COLLECTOR_ENV" ]] && cp -a "$COLLECTOR_ENV" "$TX_ENV_BACKUP_DIR/collector.env"
     [[ -f "$PUBLISHER_ENV" && ! -L "$PUBLISHER_ENV" ]] && cp -a "$PUBLISHER_ENV" "$TX_ENV_BACKUP_DIR/publisher.env"
     [[ -f "$DOCKER_PUBLISHER_ENV" && ! -L "$DOCKER_PUBLISHER_ENV" ]] && cp -a "$DOCKER_PUBLISHER_ENV" "$TX_ENV_BACKUP_DIR/docker-publisher.env"
+    [[ -f "$AI_USAGE_ENV" && ! -L "$AI_USAGE_ENV" ]] && cp -a "$AI_USAGE_ENV" "$TX_ENV_BACKUP_DIR/ai-usage-publisher.env"
   fi
   if id -u "$API_USER" >/dev/null 2>&1; then
     TX_API_USER_EXISTED=1
@@ -264,6 +355,12 @@ mark_install_tx_success() {
   TX_ENV_BACKUP_DIR=""
   TX_SERVICE_STATE_CAPTURED=0
   TX_SERVICE_STATE_MODIFIED=0
+  TX_SERVICE_MODIFIED_API=0
+  TX_SERVICE_MODIFIED_COLLECTOR=0
+  TX_SERVICE_MODIFIED_PUBLISHER=0
+  TX_SERVICE_MODIFIED_DOCKER_PUBLISHER=0
+  TX_SERVICE_MODIFIED_AI_USAGE=0
+  ROLLBACK_ERRORS=()
 }
 
 service_is_enabled() {
@@ -274,6 +371,32 @@ service_is_active() {
   command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet "$1" 2>/dev/null
 }
 
+mark_service_modified() {
+  case "$1" in
+    api) TX_SERVICE_MODIFIED_API=1 ;;
+    collector) TX_SERVICE_MODIFIED_COLLECTOR=1 ;;
+    publisher) TX_SERVICE_MODIFIED_PUBLISHER=1 ;;
+    docker_publisher) TX_SERVICE_MODIFIED_DOCKER_PUBLISHER=1 ;;
+    ai_usage) TX_SERVICE_MODIFIED_AI_USAGE=1 ;;
+    *) fail "unknown service key: $1" ;;
+  esac
+}
+
+service_was_modified() {
+  case "$1" in
+    api) [[ "${TX_SERVICE_MODIFIED_API:-0}" -eq 1 ]] ;;
+    collector) [[ "${TX_SERVICE_MODIFIED_COLLECTOR:-0}" -eq 1 ]] ;;
+    publisher) [[ "${TX_SERVICE_MODIFIED_PUBLISHER:-0}" -eq 1 ]] ;;
+    docker_publisher) [[ "${TX_SERVICE_MODIFIED_DOCKER_PUBLISHER:-0}" -eq 1 ]] ;;
+    ai_usage) [[ "${TX_SERVICE_MODIFIED_AI_USAGE:-0}" -eq 1 ]] ;;
+    *) return 1 ;;
+  esac
+}
+
+any_service_modified() {
+  service_was_modified api || service_was_modified collector || service_was_modified publisher || service_was_modified docker_publisher || service_was_modified ai_usage
+}
+
 capture_service_state_for_upgrade() {
   command -v systemctl >/dev/null 2>&1 || fail "systemctl is required to manage production services"
   TX_SERVICE_STATE_CAPTURED=1
@@ -281,172 +404,218 @@ capture_service_state_for_upgrade() {
   TX_PREV_COLLECTOR_ENABLED=0
   TX_PREV_PUBLISHER_ENABLED=0
   TX_PREV_DOCKER_PUBLISHER_ENABLED=0
+  TX_PREV_AI_USAGE_ENABLED=0
   TX_PREV_API_ACTIVE=0
   TX_PREV_COLLECTOR_ACTIVE=0
   TX_PREV_PUBLISHER_ACTIVE=0
   TX_PREV_DOCKER_PUBLISHER_ACTIVE=0
+  TX_PREV_AI_USAGE_ACTIVE=0
   if service_is_enabled moto-dev-center-api.service; then TX_PREV_API_ENABLED=1; fi
   if service_is_enabled moto-dev-center-collector.service; then TX_PREV_COLLECTOR_ENABLED=1; fi
   if service_is_enabled moto-dev-center-workspace-publisher.service; then TX_PREV_PUBLISHER_ENABLED=1; fi
+  if service_is_enabled moto-dev-center-docker-publisher.service; then TX_PREV_DOCKER_PUBLISHER_ENABLED=1; fi
+  if service_is_enabled moto-dev-center-ai-usage-publisher.service; then TX_PREV_AI_USAGE_ENABLED=1; fi
   if service_is_active moto-dev-center-api.service; then TX_PREV_API_ACTIVE=1; fi
   if service_is_active moto-dev-center-collector.service; then TX_PREV_COLLECTOR_ACTIVE=1; fi
   if service_is_active moto-dev-center-workspace-publisher.service; then TX_PREV_PUBLISHER_ACTIVE=1; fi
+  if service_is_active moto-dev-center-docker-publisher.service; then TX_PREV_DOCKER_PUBLISHER_ACTIVE=1; fi
+  if service_is_active moto-dev-center-ai-usage-publisher.service; then TX_PREV_AI_USAGE_ACTIVE=1; fi
+}
+
+record_rollback_failure() {
+  local message="$1"
+  ROLLBACK_ERRORS+=("$message")
+  echo "ERROR: rollback failed: $message" >&2
+}
+
+restore_service_enablement_for_tx() {
+  local key="$1" unit="$2" prev_enabled="$3" prev_active="$4"
+  service_was_modified "$key" || return 0
+  if [[ "$prev_enabled" -eq 1 ]]; then
+    if ! systemctl enable "$unit" >/dev/null 2>&1; then
+      record_rollback_failure "enable previous state for $unit"
+    fi
+  else
+    if ! systemctl disable "$unit" >/dev/null 2>&1; then
+      record_rollback_failure "disable $unit"
+    fi
+  fi
+  if [[ "$prev_active" -eq 0 ]]; then
+    if ! systemctl stop "$unit" >/dev/null 2>&1; then
+      record_rollback_failure "stop $unit"
+    fi
+  fi
 }
 
 restore_service_state_after_failed_upgrade() {
   [[ "${TX_SERVICE_STATE_MODIFIED:-0}" -eq 1 ]] || return 0
-  command -v systemctl >/dev/null 2>&1 || return 0
-  systemctl daemon-reload >/dev/null 2>&1 || true
-  if [[ "$TX_PREV_API_ENABLED" -eq 1 ]]; then
-    systemctl enable moto-dev-center-api.service >/dev/null 2>&1 || true
-  else
-    systemctl disable moto-dev-center-api.service >/dev/null 2>&1 || true
-    if [[ "$TX_PREV_API_ACTIVE" -eq 0 ]]; then systemctl stop moto-dev-center-api.service >/dev/null 2>&1 || true; fi
+  any_service_modified || return 0
+  if ! command -v systemctl >/dev/null 2>&1; then
+    record_rollback_failure "systemctl unavailable while restoring service enablement"
+    return 0
   fi
-  if [[ "$TX_PREV_COLLECTOR_ENABLED" -eq 1 ]]; then
-    systemctl enable moto-dev-center-collector.service >/dev/null 2>&1 || true
-  else
-    systemctl disable moto-dev-center-collector.service >/dev/null 2>&1 || true
-    if [[ "$TX_PREV_COLLECTOR_ACTIVE" -eq 0 ]]; then systemctl stop moto-dev-center-collector.service >/dev/null 2>&1 || true; fi
+  restore_service_enablement_for_tx api moto-dev-center-api.service "$TX_PREV_API_ENABLED" "$TX_PREV_API_ACTIVE"
+  restore_service_enablement_for_tx collector moto-dev-center-collector.service "$TX_PREV_COLLECTOR_ENABLED" "$TX_PREV_COLLECTOR_ACTIVE"
+  if [[ "$TX_PUBLISHER_UNIT_EXISTED" -eq 1 || "$TX_SERVICE_MODIFIED_PUBLISHER" -eq 1 ]]; then
+    restore_service_enablement_for_tx publisher moto-dev-center-workspace-publisher.service "$TX_PREV_PUBLISHER_ENABLED" "$TX_PREV_PUBLISHER_ACTIVE"
   fi
-  if [[ "$TX_PUBLISHER_UNIT_EXISTED" -eq 1 && "$TX_PREV_PUBLISHER_ENABLED" -eq 1 ]]; then
-    systemctl enable moto-dev-center-workspace-publisher.service >/dev/null 2>&1 || true
-  else
-    systemctl disable moto-dev-center-workspace-publisher.service >/dev/null 2>&1 || true
-    systemctl stop moto-dev-center-workspace-publisher.service >/dev/null 2>&1 || true
+  if [[ "$TX_DOCKER_PUBLISHER_UNIT_EXISTED" -eq 1 || "$TX_SERVICE_MODIFIED_DOCKER_PUBLISHER" -eq 1 ]]; then
+    restore_service_enablement_for_tx docker_publisher moto-dev-center-docker-publisher.service "$TX_PREV_DOCKER_PUBLISHER_ENABLED" "$TX_PREV_DOCKER_PUBLISHER_ACTIVE"
   fi
-  if [[ "$TX_DOCKER_PUBLISHER_UNIT_EXISTED" -eq 1 && "$TX_PREV_DOCKER_PUBLISHER_ENABLED" -eq 1 ]]; then
-    systemctl enable moto-dev-center-docker-publisher.service >/dev/null 2>&1 || true
+  if [[ "$TX_AI_USAGE_UNIT_EXISTED" -eq 1 || "$TX_SERVICE_MODIFIED_AI_USAGE" -eq 1 ]]; then
+    restore_service_enablement_for_tx ai_usage moto-dev-center-ai-usage-publisher.service "$TX_PREV_AI_USAGE_ENABLED" "$TX_PREV_AI_USAGE_ACTIVE"
+  fi
+}
+
+rollback_restart_active_service() {
+  local unit="$1"
+  if systemctl is-active --quiet "$unit" 2>/dev/null; then
+    if ! systemctl restart "$unit" >/dev/null 2>&1; then
+      record_rollback_failure "restart $unit with restored configuration"
+      if ! systemctl start "$unit" >/dev/null 2>&1; then
+        record_rollback_failure "start $unit after failed rollback restart"
+      fi
+    fi
   else
-    systemctl disable moto-dev-center-docker-publisher.service >/dev/null 2>&1 || true
-    systemctl stop moto-dev-center-docker-publisher.service >/dev/null 2>&1 || true
+    if ! systemctl start "$unit" >/dev/null 2>&1; then
+      record_rollback_failure "start $unit with restored configuration"
+    fi
   fi
 }
 
 restore_service_activity_after_rollback() {
   [[ "${TX_SERVICE_STATE_MODIFIED:-0}" -eq 1 ]] || return 0
-  command -v systemctl >/dev/null 2>&1 || return 0
-  systemctl daemon-reload >/dev/null 2>&1 || true
-  if [[ "$TX_PREV_API_ACTIVE" -eq 1 ]]; then
-    systemctl start moto-dev-center-api.service >/dev/null 2>&1 || true
-  else
-    systemctl stop moto-dev-center-api.service >/dev/null 2>&1 || true
+  any_service_modified || return 0
+  if ! command -v systemctl >/dev/null 2>&1; then
+    record_rollback_failure "systemctl unavailable while restoring service activity"
+    return 0
   fi
-  if [[ "$TX_PREV_COLLECTOR_ACTIVE" -eq 1 ]]; then
-    systemctl start moto-dev-center-collector.service >/dev/null 2>&1 || true
-  else
-    systemctl stop moto-dev-center-collector.service >/dev/null 2>&1 || true
+  if ! systemctl daemon-reload >/dev/null 2>&1; then
+    record_rollback_failure "daemon-reload after restoring unit files"
   fi
-  if [[ "$TX_PUBLISHER_UNIT_EXISTED" -eq 1 ]]; then
-    if [[ "$TX_PREV_PUBLISHER_ACTIVE" -eq 1 ]]; then
-      systemctl start moto-dev-center-workspace-publisher.service >/dev/null 2>&1 || true
+  if service_was_modified api && [[ "$TX_PREV_API_ACTIVE" -eq 1 ]]; then
+    rollback_restart_active_service moto-dev-center-api.service
+  fi
+  if service_was_modified collector && [[ "$TX_PREV_COLLECTOR_ACTIVE" -eq 1 ]]; then
+    rollback_restart_active_service moto-dev-center-collector.service
+  fi
+  if service_was_modified publisher && [[ "$TX_PUBLISHER_UNIT_EXISTED" -eq 1 && "$TX_PREV_PUBLISHER_ACTIVE" -eq 1 ]]; then
+    rollback_restart_active_service moto-dev-center-workspace-publisher.service
+  fi
+  if service_was_modified docker_publisher && [[ "$TX_DOCKER_PUBLISHER_UNIT_EXISTED" -eq 1 && "$TX_PREV_DOCKER_PUBLISHER_ACTIVE" -eq 1 ]]; then
+    rollback_restart_active_service moto-dev-center-docker-publisher.service
+  fi
+  if service_was_modified ai_usage && [[ "$TX_AI_USAGE_UNIT_EXISTED" -eq 1 && "$TX_PREV_AI_USAGE_ACTIVE" -eq 1 ]]; then
+    rollback_restart_active_service moto-dev-center-ai-usage-publisher.service
+  fi
+}
+
+restore_tx_artifact_needed() {
+  local modified_flag="$1"
+  [[ "${TX_ROLLBACK_SCOPE:-all}" != "ai_configure" || "$modified_flag" -eq 1 ]]
+}
+
+restore_tx_unit_file() {
+  local path="$1" backup_name="$2" existed="$3" modified="$4"
+  restore_tx_artifact_needed "$modified" || return 0
+  if [[ -f "$path" && ! -L "$path" ]]; then
+    if [[ "$existed" -eq 1 && -n "$TX_UNIT_BACKUP_DIR" && -f "$TX_UNIT_BACKUP_DIR/$backup_name" ]]; then
+      if ! install -m 0644 -o 0 -g 0 "$TX_UNIT_BACKUP_DIR/$backup_name" "$path"; then
+        record_rollback_failure "restore unit file $backup_name"
+      fi
     else
-      systemctl stop moto-dev-center-workspace-publisher.service >/dev/null 2>&1 || true
+      if ! rm -f -- "$path"; then
+        record_rollback_failure "remove unit file $backup_name"
+      fi
     fi
   fi
-  if [[ "$TX_DOCKER_PUBLISHER_UNIT_EXISTED" -eq 1 ]]; then
-    if [[ "$TX_PREV_DOCKER_PUBLISHER_ACTIVE" -eq 1 ]]; then
-      systemctl start moto-dev-center-docker-publisher.service >/dev/null 2>&1 || true
-    else
-      systemctl stop moto-dev-center-docker-publisher.service >/dev/null 2>&1 || true
+}
+
+restore_tx_env_file() {
+  local path="$1" backup_name="$2" created="$3" modified="$4"
+  restore_tx_artifact_needed "$modified" || return 0
+  if [[ -n "${TX_ENV_BACKUP_DIR:-}" && -d "$TX_ENV_BACKUP_DIR" ]]; then
+    if [[ -f "$TX_ENV_BACKUP_DIR/$backup_name" ]]; then
+      if ! install -m 0644 -o 0 -g 0 "$TX_ENV_BACKUP_DIR/$backup_name" "$path"; then
+        record_rollback_failure "restore environment file $backup_name"
+      fi
+    elif [[ "$created" -eq 1 ]]; then
+      if ! rm -f -- "$path"; then
+        record_rollback_failure "remove environment file $backup_name"
+      fi
+    fi
+  elif [[ "$created" -eq 1 ]]; then
+    if ! rm -f -- "$path"; then
+      record_rollback_failure "remove environment file $backup_name"
     fi
   fi
 }
 
 rollback_failed_install() {
-  local tmp_link dir user group
+  local tmp_link user group
   echo "ERROR: installation failed; rolling back deployment changes" >&2
   restore_service_state_after_failed_upgrade
-  if [[ -f "$UNIT_API" && ! -L "$UNIT_API" ]]; then
-    if [[ "$TX_API_UNIT_EXISTED" -eq 1 && -n "$TX_UNIT_BACKUP_DIR" && -f "$TX_UNIT_BACKUP_DIR/moto-dev-center-api.service" ]]; then
-      install -m 0644 -o 0 -g 0 "$TX_UNIT_BACKUP_DIR/moto-dev-center-api.service" "$UNIT_API" || true
+  restore_tx_unit_file "$UNIT_API" "moto-dev-center-api.service" "$TX_API_UNIT_EXISTED" "$TX_MODIFIED_UNIT_API"
+  restore_tx_unit_file "$UNIT_COLLECTOR" "moto-dev-center-collector.service" "$TX_COLLECTOR_UNIT_EXISTED" "$TX_MODIFIED_UNIT_COLLECTOR"
+  restore_tx_unit_file "$UNIT_PUBLISHER" "moto-dev-center-workspace-publisher.service" "$TX_PUBLISHER_UNIT_EXISTED" "$TX_MODIFIED_UNIT_PUBLISHER"
+  restore_tx_unit_file "$UNIT_DOCKER_PUBLISHER" "moto-dev-center-docker-publisher.service" "$TX_DOCKER_PUBLISHER_UNIT_EXISTED" "$TX_MODIFIED_UNIT_DOCKER_PUBLISHER"
+  restore_tx_unit_file "$UNIT_AI_USAGE" "moto-dev-center-ai-usage-publisher.service" "$TX_AI_USAGE_UNIT_EXISTED" "$TX_MODIFIED_UNIT_AI_USAGE"
+  if [[ "${TX_ROLLBACK_SCOPE:-all}" != "ai_configure" ]]; then
+    if [[ "$TX_CURRENT_EXISTED" -eq 1 && -n "$TX_PREVIOUS_CURRENT" ]]; then
+      tmp_link="$DEPLOY_ROOT/.current.rollback.$$"
+      if ln -s "$TX_PREVIOUS_CURRENT" "$tmp_link"; then
+        [[ "$(id -u)" -eq 0 ]] && chown -h 0:0 "$tmp_link" || true
+        if ! mv -Tf "$tmp_link" "$DEPLOY_ROOT/current"; then
+          rm -f -- "$tmp_link" || true
+          record_rollback_failure "restore current release symlink"
+        fi
+      else
+        record_rollback_failure "create rollback release symlink"
+      fi
     else
-      rm -f -- "$UNIT_API" || true
+      rm -f -- "$DEPLOY_ROOT/current" || record_rollback_failure "remove current release symlink"
     fi
   fi
-  if [[ -f "$UNIT_COLLECTOR" && ! -L "$UNIT_COLLECTOR" ]]; then
-    if [[ "$TX_COLLECTOR_UNIT_EXISTED" -eq 1 && -n "$TX_UNIT_BACKUP_DIR" && -f "$TX_UNIT_BACKUP_DIR/moto-dev-center-collector.service" ]]; then
-      install -m 0644 -o 0 -g 0 "$TX_UNIT_BACKUP_DIR/moto-dev-center-collector.service" "$UNIT_COLLECTOR" || true
-    else
-      rm -f -- "$UNIT_COLLECTOR" || true
+  restore_tx_env_file "$API_ENV" "api.env" "$TX_CREATED_ENV_API" "$TX_MODIFIED_ENV_API"
+  restore_tx_env_file "$COLLECTOR_ENV" "collector.env" "$TX_CREATED_ENV_COLLECTOR" "$TX_MODIFIED_ENV_COLLECTOR"
+  restore_tx_env_file "$PUBLISHER_ENV" "publisher.env" "$TX_CREATED_ENV_PUBLISHER" "$TX_MODIFIED_ENV_PUBLISHER"
+  restore_tx_env_file "$DOCKER_PUBLISHER_ENV" "docker-publisher.env" "$TX_CREATED_ENV_DOCKER_PUBLISHER" "$TX_MODIFIED_ENV_DOCKER_PUBLISHER"
+  restore_tx_env_file "$AI_USAGE_ENV" "ai-usage-publisher.env" "$TX_CREATED_ENV_AI_USAGE" "$TX_MODIFIED_ENV_AI_USAGE"
+  if [[ "${TX_ROLLBACK_SCOPE:-all}" != "ai_configure" ]]; then
+    if [[ "$TX_API_USER_EXISTED" -eq 1 ]]; then
+      usermod -g "$TX_API_PREV_PRIMARY_GROUP" "$API_USER" >/dev/null 2>&1 || record_rollback_failure "restore primary group for $API_USER"
+      usermod -G "$TX_API_PREV_SUPP_GROUPS" "$API_USER" >/dev/null 2>&1 || record_rollback_failure "restore supplementary groups for $API_USER"
     fi
-  fi
-  if [[ -f "$UNIT_PUBLISHER" && ! -L "$UNIT_PUBLISHER" ]]; then
-    if [[ "$TX_PUBLISHER_UNIT_EXISTED" -eq 1 && -n "$TX_UNIT_BACKUP_DIR" && -f "$TX_UNIT_BACKUP_DIR/moto-dev-center-workspace-publisher.service" ]]; then
-      install -m 0644 -o 0 -g 0 "$TX_UNIT_BACKUP_DIR/moto-dev-center-workspace-publisher.service" "$UNIT_PUBLISHER" || true
-    else
-      rm -f -- "$UNIT_PUBLISHER" || true
+    if [[ "$TX_COLLECTOR_USER_EXISTED" -eq 1 ]]; then
+      usermod -g "$TX_COLLECTOR_PREV_PRIMARY_GROUP" "$COLLECTOR_USER" >/dev/null 2>&1 || record_rollback_failure "restore primary group for $COLLECTOR_USER"
+      usermod -G "$TX_COLLECTOR_PREV_SUPP_GROUPS" "$COLLECTOR_USER" >/dev/null 2>&1 || record_rollback_failure "restore supplementary groups for $COLLECTOR_USER"
     fi
+    for ((idx=${#TX_CREATED_USERS[@]}-1; idx>=0; idx--)); do
+      user="${TX_CREATED_USERS[$idx]}"
+      userdel "$user" >/dev/null 2>&1 || record_rollback_failure "remove created user $user"
+    done
+    for ((idx=${#TX_CREATED_GROUPS[@]}-1; idx>=0; idx--)); do
+      group="${TX_CREATED_GROUPS[$idx]}"
+      groupdel "$group" >/dev/null 2>&1 || record_rollback_failure "remove created group $group"
+    done
   fi
-  if [[ -f "$UNIT_DOCKER_PUBLISHER" && ! -L "$UNIT_DOCKER_PUBLISHER" ]]; then
-    if [[ "$TX_DOCKER_PUBLISHER_UNIT_EXISTED" -eq 1 && -n "$TX_UNIT_BACKUP_DIR" && -f "$TX_UNIT_BACKUP_DIR/moto-dev-center-docker-publisher.service" ]]; then
-      install -m 0644 -o 0 -g 0 "$TX_UNIT_BACKUP_DIR/moto-dev-center-docker-publisher.service" "$UNIT_DOCKER_PUBLISHER" || true
-    else
-      rm -f -- "$UNIT_DOCKER_PUBLISHER" || true
-    fi
-  fi
-  if [[ "$TX_CURRENT_EXISTED" -eq 1 && -n "$TX_PREVIOUS_CURRENT" ]]; then
-    tmp_link="$DEPLOY_ROOT/.current.rollback.$$"
-    ln -s "$TX_PREVIOUS_CURRENT" "$tmp_link" || true
-    [[ "$(id -u)" -eq 0 ]] && chown -h 0:0 "$tmp_link" || true
-    mv -Tf "$tmp_link" "$DEPLOY_ROOT/current" || true
-  else
-    rm -f -- "$DEPLOY_ROOT/current" || true
-  fi
-  if [[ -n "${TX_ENV_BACKUP_DIR:-}" && -d "$TX_ENV_BACKUP_DIR" ]]; then
-    if [[ -f "$TX_ENV_BACKUP_DIR/api.env" ]]; then
-      install -m 0644 -o 0 -g 0 "$TX_ENV_BACKUP_DIR/api.env" "$API_ENV" || true
-    elif [[ "$TX_CREATED_ENV_API" -eq 1 ]]; then
-      rm -f -- "$API_ENV" || true
-    fi
-    if [[ -f "$TX_ENV_BACKUP_DIR/collector.env" ]]; then
-      install -m 0644 -o 0 -g 0 "$TX_ENV_BACKUP_DIR/collector.env" "$COLLECTOR_ENV" || true
-    elif [[ "$TX_CREATED_ENV_COLLECTOR" -eq 1 ]]; then
-      rm -f -- "$COLLECTOR_ENV" || true
-    fi
-    if [[ -f "$TX_ENV_BACKUP_DIR/publisher.env" ]]; then
-      install -m 0644 -o 0 -g 0 "$TX_ENV_BACKUP_DIR/publisher.env" "$PUBLISHER_ENV" || true
-    elif [[ "$TX_CREATED_ENV_PUBLISHER" -eq 1 ]]; then
-      rm -f -- "$PUBLISHER_ENV" || true
-    fi
-    if [[ -f "$TX_ENV_BACKUP_DIR/docker-publisher.env" ]]; then
-      install -m 0644 -o 0 -g 0 "$TX_ENV_BACKUP_DIR/docker-publisher.env" "$DOCKER_PUBLISHER_ENV" || true
-    elif [[ "$TX_CREATED_ENV_DOCKER_PUBLISHER" -eq 1 ]]; then
-      rm -f -- "$DOCKER_PUBLISHER_ENV" || true
-    fi
-  else
-    [[ "$TX_CREATED_ENV_API" -eq 1 ]] && rm -f -- "$API_ENV" || true
-    [[ "$TX_CREATED_ENV_COLLECTOR" -eq 1 ]] && rm -f -- "$COLLECTOR_ENV" || true
-    [[ "$TX_CREATED_ENV_PUBLISHER" -eq 1 ]] && rm -f -- "$PUBLISHER_ENV" || true
-    [[ "$TX_CREATED_ENV_DOCKER_PUBLISHER" -eq 1 ]] && rm -f -- "$DOCKER_PUBLISHER_ENV" || true
-  fi
-  if [[ "$TX_API_USER_EXISTED" -eq 1 ]]; then
-    usermod -g "$TX_API_PREV_PRIMARY_GROUP" "$API_USER" >/dev/null 2>&1 || true
-    usermod -G "$TX_API_PREV_SUPP_GROUPS" "$API_USER" >/dev/null 2>&1 || true
-  fi
-  if [[ "$TX_COLLECTOR_USER_EXISTED" -eq 1 ]]; then
-    usermod -g "$TX_COLLECTOR_PREV_PRIMARY_GROUP" "$COLLECTOR_USER" >/dev/null 2>&1 || true
-    usermod -G "$TX_COLLECTOR_PREV_SUPP_GROUPS" "$COLLECTOR_USER" >/dev/null 2>&1 || true
-  fi
-  for ((idx=${#TX_CREATED_USERS[@]}-1; idx>=0; idx--)); do
-    user="${TX_CREATED_USERS[$idx]}"
-    userdel "$user" >/dev/null 2>&1 || true
-  done
-  for ((idx=${#TX_CREATED_GROUPS[@]}-1; idx>=0; idx--)); do
-    group="${TX_CREATED_GROUPS[$idx]}"
-    groupdel "$group" >/dev/null 2>&1 || true
-  done
   if [[ "$TX_CREATED_RUNTIME_DIR" -eq 1 ]]; then
-    rmdir "$RUNTIME_DIR" >/dev/null 2>&1 || true
+    rmdir "$RUNTIME_DIR" >/dev/null 2>&1 || record_rollback_failure "remove created runtime directory $RUNTIME_DIR"
   fi
   if [[ "$TX_CREATED_WORKSPACE_METADATA_DIR" -eq 1 ]]; then
-    rmdir "$WORKSPACE_METADATA_DIR" >/dev/null 2>&1 || true
+    rmdir "$WORKSPACE_METADATA_DIR" >/dev/null 2>&1 || record_rollback_failure "remove created workspace metadata directory $WORKSPACE_METADATA_DIR"
   fi
   if [[ "$TX_CREATED_DOCKER_BRIDGE_DIR" -eq 1 ]]; then
-    rmdir "$DOCKER_BRIDGE_DIR" >/dev/null 2>&1 || true
+    rmdir "$DOCKER_BRIDGE_DIR" >/dev/null 2>&1 || record_rollback_failure "remove created Docker bridge directory $DOCKER_BRIDGE_DIR"
   fi
-  if [[ -n "${TX_NEW_RELEASE_DIR:-}" && -d "$TX_NEW_RELEASE_DIR" && "$TX_NEW_RELEASE_DIR" == "$DEPLOY_ROOT/releases/"* ]]; then
-    rm -rf -- "$TX_NEW_RELEASE_DIR" || true
+  if [[ "$TX_CREATED_AI_USAGE_METADATA_DIR" -eq 1 ]]; then
+    rmdir "$AI_USAGE_METADATA_DIR" >/dev/null 2>&1 || record_rollback_failure "remove created AI usage runtime directory $AI_USAGE_METADATA_DIR"
+  fi
+  if [[ "$TX_CREATED_AI_USAGE_CREDENTIAL_DIR" -eq 1 ]]; then
+    rmdir "$AI_USAGE_CREDENTIAL_DIR" >/dev/null 2>&1 || record_rollback_failure "remove created AI usage credential directory $AI_USAGE_CREDENTIAL_DIR"
+  fi
+  if [[ "${TX_ROLLBACK_SCOPE:-all}" != "ai_configure" && -n "${TX_NEW_RELEASE_DIR:-}" && -d "$TX_NEW_RELEASE_DIR" && "$TX_NEW_RELEASE_DIR" == "$DEPLOY_ROOT/releases/"* ]]; then
+    rm -rf -- "$TX_NEW_RELEASE_DIR" || record_rollback_failure "remove staged release $TX_NEW_RELEASE_DIR"
   fi
   restore_service_activity_after_rollback
   cleanup_staging
@@ -456,10 +625,16 @@ rollback_failed_install() {
   if [[ -n "${TX_ENV_BACKUP_DIR:-}" && -d "$TX_ENV_BACKUP_DIR" ]]; then
     rm -rf -- "$TX_ENV_BACKUP_DIR" || true
   fi
-  rmdir "$DEPLOY_ROOT/releases" >/dev/null 2>&1 || true
-  rmdir "$ETC_DIR" >/dev/null 2>&1 || true
-  rmdir "$SYSTEMD_DIR" >/dev/null 2>&1 || true
-  rmdir "$DEPLOY_ROOT" >/dev/null 2>&1 || true
+  if [[ "${TX_ROLLBACK_SCOPE:-all}" != "ai_configure" ]]; then
+    rmdir "$DEPLOY_ROOT/releases" >/dev/null 2>&1 || true
+    rmdir "$ETC_DIR" >/dev/null 2>&1 || true
+    rmdir "$SYSTEMD_DIR" >/dev/null 2>&1 || true
+    rmdir "$DEPLOY_ROOT" >/dev/null 2>&1 || true
+  fi
+  INSTALL_TX_ACTIVE=0
+  if (( ${#ROLLBACK_ERRORS[@]} > 0 )); then
+    echo "ERROR: rollback completed with ${#ROLLBACK_ERRORS[@]} failure(s): ${ROLLBACK_ERRORS[*]}" >&2
+  fi
 }
 
 on_exit() {
@@ -548,23 +723,33 @@ validate_deploy_paths() {
   [[ "$DOCKER_BRIDGE_DIR" != "$WORKSPACE_METADATA_DIR" && "$DOCKER_BRIDGE_DIR" != "$RUNTIME_DIR" ]] || fail "Docker bridge directory must be separate from workspace/runtime directories"
 }
 
+validate_linux_identity_name() {
+  local kind="$1" name="$2"
+  if [[ "$kind" == "service user" ]]; then
+    [[ "$name" =~ ^[a-z_][a-z0-9_-]*$ ]] || fail "invalid service user name: $name"
+    [[ ${#name} -le 32 ]] || fail "service user name must be at most 32 characters for portable Linux useradd: $name"
+    [[ "$name" != "root" ]] || fail "service users must not be root"
+  else
+    [[ "$name" =~ ^[a-z_][a-z0-9_-]*$ ]] || fail "invalid group name: $name"
+    [[ ${#name} -le 32 ]] || fail "group name must be at most 32 characters for portable Linux groupadd: $name"
+    [[ "$name" != "docker" ]] || fail "production groups must not be docker"
+  fi
+}
+
 validate_service_config() {
-  local service_users=("$API_USER" "$COLLECTOR_USER")
+  local service_users=("$API_USER" "$COLLECTOR_USER" "$DOCKER_PUBLISHER_USER" "$AI_USAGE_PUBLISHER_USER")
+  local service_groups=("$SOCKET_GROUP" "$AGENT_GROUP" "$WORKSPACE_METADATA_GROUP" "$DOCKER_BRIDGE_GROUP" "$AI_USAGE_GROUP" "$AI_USAGE_LOCAL_GROUP" "$AI_USAGE_CREDENTIAL_GROUP")
   local name
   for name in "${service_users[@]}"; do
-    [[ "$name" =~ ^[a-z_][a-z0-9_-]*$ ]] || fail "invalid service user name: $name"
-    [[ "$name" != "root" ]] || fail "service users must not be root"
+    validate_linux_identity_name "service user" "$name"
   done
   [[ "$API_USER" != "$COLLECTOR_USER" ]] || fail "API and collector service users must be distinct"
-  for group in "$SOCKET_GROUP" "$AGENT_GROUP" "$WORKSPACE_METADATA_GROUP" "$DOCKER_BRIDGE_GROUP"; do
-    [[ "$group" =~ ^[a-z_][a-z0-9_-]*$ ]] || fail "invalid group name: $group"
-    [[ ${#group} -le 32 ]] || fail "group name must be at most 32 characters for portable Linux groupadd: $group"
-    [[ "$group" != "docker" ]] || fail "production groups must not be docker"
+  for group in "${service_groups[@]}"; do
+    validate_linux_identity_name "group" "$group"
   done
   [[ "$SOCKET_GROUP" != "$AGENT_GROUP" ]] || fail "socket and agent bridge groups must be distinct"
   [[ "$WORKSPACE_METADATA_GROUP" != "$SOCKET_GROUP" && "$WORKSPACE_METADATA_GROUP" != "$AGENT_GROUP" ]] || fail "workspace metadata bridge group must be distinct"
   [[ "$DOCKER_BRIDGE_GROUP" != "$SOCKET_GROUP" && "$DOCKER_BRIDGE_GROUP" != "$AGENT_GROUP" && "$DOCKER_BRIDGE_GROUP" != "$WORKSPACE_METADATA_GROUP" ]] || fail "Docker bridge group must be distinct"
-  [[ "$DOCKER_PUBLISHER_USER" =~ ^[a-z_][a-z0-9_-]*$ ]] || fail "invalid Docker publisher user name: $DOCKER_PUBLISHER_USER"
   [[ "$DOCKER_PUBLISHER_USER" != "root" && "$DOCKER_PUBLISHER_USER" != "$HUMAN_USER" && "$DOCKER_PUBLISHER_USER" != "$API_USER" && "$DOCKER_PUBLISHER_USER" != "$COLLECTOR_USER" && "$DOCKER_PUBLISHER_USER" != "$PUBLISHER_USER" ]] || fail "Docker publisher identity must be distinct from root, human, API, collector, and workspace publisher"
   [[ "$PUBLISHER_USER" == "$HUMAN_USER" ]] || fail "workspace publisher must run as the workspace owner ($HUMAN_USER)"
   [[ "$PUBLISHER_PROJECT_ROOT" == /* && "$PUBLISHER_PROJECT_ROOT" != "/" && "$PUBLISHER_PROJECT_ROOT" != "/home" && "$PUBLISHER_PROJECT_ROOT" != "/home/"*"/../"* ]] || fail "invalid publisher project root: $PUBLISHER_PROJECT_ROOT"
@@ -641,6 +826,11 @@ MOTO_DOCKER_METADATA_GROUP=
 MOTO_DOCKER_METADATA_OWNER_UID=
 MOTO_DOCKER_METADATA_STALE_AFTER_SECS=30
 MOTO_DOCKER_METADATA_MAX_FILE_BYTES=262144
+MOTO_AI_USAGE_METADATA_DIR=
+MOTO_AI_USAGE_METADATA_GROUP=
+MOTO_AI_USAGE_METADATA_OWNER_UID=
+MOTO_AI_USAGE_METADATA_STALE_AFTER_SECS=30
+MOTO_AI_USAGE_METADATA_MAX_FILE_BYTES=262144
 RUST_LOG=moto_dev_center_collector=info,moto_collector=info
 ENV
 }
@@ -677,6 +867,46 @@ RUST_LOG=moto_dev_center_publisher=info,moto_workspace_publisher=info
 ENV
 }
 
+ai_usage_publisher_env_content() {
+  local publisher_uid
+  publisher_uid="$(id -u "$HUMAN_USER" 2>/dev/null || echo 1000)"
+  cat <<ENV
+# Generated by deploy/scripts/deploy-production.sh; root-owned, mode 0644.
+# Provider integrations and local Pi usage remain disabled until explicitly enabled.
+MOTO_AI_USAGE_METADATA_DIR=${AI_USAGE_METADATA_DIR}
+MOTO_AI_USAGE_METADATA_GROUP=${AI_USAGE_GROUP}
+MOTO_AI_USAGE_STATE_DIR=${AI_USAGE_STATE_DIR}
+MOTO_AI_USAGE_PUBLISH_INTERVAL_SECS=30
+MOTO_AI_USAGE_MAX_SNAPSHOT_BYTES=262144
+MOTO_AI_USAGE_RETENTION_DAYS=90
+MOTO_AI_USAGE_MAX_RESPONSE_BYTES=2097152
+MOTO_AI_USAGE_MAX_RETRIES=3
+MOTO_AI_USAGE_BACKOFF_BASE_SECS=15
+MOTO_AI_USAGE_BACKOFF_MAX_SECS=900
+MOTO_AI_USAGE_OPENCODE_ENABLED=false
+MOTO_AI_USAGE_OPENCODE_CREDENTIAL_FILE=${AI_USAGE_OPENCODE_CREDENTIAL_ID}
+MOTO_AI_USAGE_OPENCODE_CREDENTIAL_SOURCE=${AI_USAGE_OPENCODE_CREDENTIAL}
+MOTO_AI_USAGE_OPENCODE_METER_INTERVAL_SECS=300
+MOTO_AI_USAGE_OPENCODE_EXPORT_INTERVAL_SECS=900
+MOTO_AI_USAGE_OPENCODE_EXPORT_RANGES=7d
+MOTO_AI_USAGE_OPENCODE_TIMEOUT_MS=10000
+MOTO_AI_USAGE_CODEX_ENABLED=false
+MOTO_AI_USAGE_CODEX_BIN=${AI_USAGE_CODEX_BIN}
+MOTO_AI_USAGE_CODEX_HOME=${AI_USAGE_STATE_DIR}/codex
+MOTO_AI_USAGE_CODEX_POLL_INTERVAL_SECS=300
+MOTO_AI_USAGE_CODEX_TIMEOUT_MS=5000
+MOTO_AI_USAGE_LOCAL_ENABLED=false
+MOTO_AI_USAGE_LOCAL_DIR=${AI_USAGE_LOCAL_DIR}
+MOTO_AI_USAGE_LOCAL_OWNER_UID=${publisher_uid}
+MOTO_AI_USAGE_LOCAL_GROUP=${AI_USAGE_LOCAL_GROUP}
+MOTO_AI_USAGE_LOCAL_INTERVAL_SECS=60
+MOTO_AI_USAGE_WORKSPACE_BRIDGE_DIR=${WORKSPACE_METADATA_DIR}
+MOTO_AI_USAGE_WORKSPACE_BRIDGE_GROUP=${WORKSPACE_METADATA_GROUP}
+MOTO_AI_USAGE_WORKSPACE_BRIDGE_OWNER_UID=${publisher_uid}
+RUST_LOG=moto_dev_center_ai_usage_publisher=info,moto_ai_usage_publisher=info
+ENV
+}
+
 docker_publisher_env_content() {
   cat <<ENV
 # Generated by deploy/scripts/deploy-production.sh; root-owned, mode 0644.
@@ -702,6 +932,72 @@ migrate_docker_publisher_env_content() {
   fi
   if [[ "$(env_value "$content" MOTO_DOCKER_REQUIRE_ISOLATION)" != "true" ]]; then
     content="$(replace_env_key "$content" MOTO_DOCKER_REQUIRE_ISOLATION true)"
+  fi
+  printf '%s\n' "$content"
+}
+
+migrate_ai_usage_publisher_env_content() {
+  local content="$1" publisher_uid defaults key pair
+  publisher_uid="$(id -u "$HUMAN_USER" 2>/dev/null || echo 1000)"
+  local -a pairs=(
+    "MOTO_AI_USAGE_METADATA_DIR=${AI_USAGE_METADATA_DIR}"
+    "MOTO_AI_USAGE_METADATA_GROUP=${AI_USAGE_GROUP}"
+    "MOTO_AI_USAGE_STATE_DIR=${AI_USAGE_STATE_DIR}"
+    "MOTO_AI_USAGE_PUBLISH_INTERVAL_SECS=30"
+    "MOTO_AI_USAGE_MAX_SNAPSHOT_BYTES=262144"
+    "MOTO_AI_USAGE_RETENTION_DAYS=90"
+    "MOTO_AI_USAGE_MAX_RESPONSE_BYTES=2097152"
+    "MOTO_AI_USAGE_MAX_RETRIES=3"
+    "MOTO_AI_USAGE_BACKOFF_BASE_SECS=15"
+    "MOTO_AI_USAGE_BACKOFF_MAX_SECS=900"
+    "MOTO_AI_USAGE_OPENCODE_ENABLED=false"
+    "MOTO_AI_USAGE_OPENCODE_CREDENTIAL_FILE=${AI_USAGE_OPENCODE_CREDENTIAL_ID}"
+    "MOTO_AI_USAGE_OPENCODE_CREDENTIAL_SOURCE=${AI_USAGE_OPENCODE_CREDENTIAL}"
+    "MOTO_AI_USAGE_OPENCODE_METER_INTERVAL_SECS=300"
+    "MOTO_AI_USAGE_OPENCODE_EXPORT_INTERVAL_SECS=900"
+    "MOTO_AI_USAGE_OPENCODE_EXPORT_RANGES=7d"
+    "MOTO_AI_USAGE_OPENCODE_TIMEOUT_MS=10000"
+    "MOTO_AI_USAGE_CODEX_ENABLED=false"
+    "MOTO_AI_USAGE_CODEX_BIN=${AI_USAGE_CODEX_BIN}"
+    "MOTO_AI_USAGE_CODEX_HOME=${AI_USAGE_STATE_DIR}/codex"
+    "MOTO_AI_USAGE_CODEX_POLL_INTERVAL_SECS=300"
+    "MOTO_AI_USAGE_CODEX_TIMEOUT_MS=5000"
+    "MOTO_AI_USAGE_LOCAL_ENABLED=false"
+    "MOTO_AI_USAGE_LOCAL_DIR=${AI_USAGE_LOCAL_DIR}"
+    "MOTO_AI_USAGE_LOCAL_OWNER_UID=${publisher_uid}"
+    "MOTO_AI_USAGE_LOCAL_GROUP=${AI_USAGE_LOCAL_GROUP}"
+    "MOTO_AI_USAGE_LOCAL_INTERVAL_SECS=60"
+    "MOTO_AI_USAGE_WORKSPACE_BRIDGE_DIR=${WORKSPACE_METADATA_DIR}"
+    "MOTO_AI_USAGE_WORKSPACE_BRIDGE_GROUP=${WORKSPACE_METADATA_GROUP}"
+    "MOTO_AI_USAGE_WORKSPACE_BRIDGE_OWNER_UID=${publisher_uid}"
+    "RUST_LOG=moto_dev_center_ai_usage_publisher=info,moto_ai_usage_publisher=info"
+  )
+  for pair in "${pairs[@]}"; do
+    key="${pair%%=*}"
+    if ! grep -q "^${key}=" <<<"$content"; then
+      content="$(replace_env_key "$content" "$key" "${pair#*=}")"
+    fi
+  done
+  local opencode_ref opencode_source
+  opencode_ref="$(env_value "$content" MOTO_AI_USAGE_OPENCODE_CREDENTIAL_FILE)"
+  opencode_source="$(env_value "$content" MOTO_AI_USAGE_OPENCODE_CREDENTIAL_SOURCE)"
+  if [[ "$opencode_ref" == /* ]]; then
+    # Migrate legacy absolute source paths to systemd LoadCredential ID + explicit root-only source.
+    if [[ -z "$opencode_source" ]]; then opencode_source="$opencode_ref"; fi
+    content="$(replace_env_key "$content" MOTO_AI_USAGE_OPENCODE_CREDENTIAL_SOURCE "$opencode_source")"
+    content="$(replace_env_key "$content" MOTO_AI_USAGE_OPENCODE_CREDENTIAL_FILE "$AI_USAGE_OPENCODE_CREDENTIAL_ID")"
+  elif [[ "$opencode_ref" != "$AI_USAGE_OPENCODE_CREDENTIAL_ID" ]]; then
+    content="$(replace_env_key "$content" MOTO_AI_USAGE_OPENCODE_CREDENTIAL_FILE "$AI_USAGE_OPENCODE_CREDENTIAL_ID")"
+  fi
+  if [[ -z "$opencode_source" ]]; then
+    content="$(replace_env_key "$content" MOTO_AI_USAGE_OPENCODE_CREDENTIAL_SOURCE "$AI_USAGE_OPENCODE_CREDENTIAL")"
+  fi
+  local local_dir local_enabled
+  local_dir="$(env_value "$content" MOTO_AI_USAGE_LOCAL_DIR)"
+  local_enabled="$(env_value "$content" MOTO_AI_USAGE_LOCAL_ENABLED)"
+  if [[ -n "$local_dir" && "$local_enabled" != "true" && "$local_dir" != "$AI_USAGE_LOCAL_DIR" ]]; then
+    # Migrate disabled/local-disabled legacy home paths to the configured non-home input path.
+    content="$(replace_env_key "$content" MOTO_AI_USAGE_LOCAL_DIR "$AI_USAGE_LOCAL_DIR")"
   fi
   printf '%s\n' "$content"
 }
@@ -738,6 +1034,21 @@ migrate_collector_env_content() {
   fi
   if ! grep -q '^MOTO_DOCKER_METADATA_MAX_FILE_BYTES=' <<<"$content"; then
     content="$(replace_env_key "$content" MOTO_DOCKER_METADATA_MAX_FILE_BYTES "262144")"
+  fi
+  if ! grep -q '^MOTO_AI_USAGE_METADATA_DIR=' <<<"$content"; then
+    content="$(replace_env_key "$content" MOTO_AI_USAGE_METADATA_DIR "")"
+  fi
+  if ! grep -q '^MOTO_AI_USAGE_METADATA_GROUP=' <<<"$content"; then
+    content="$(replace_env_key "$content" MOTO_AI_USAGE_METADATA_GROUP "")"
+  fi
+  if ! grep -q '^MOTO_AI_USAGE_METADATA_OWNER_UID=' <<<"$content"; then
+    content="$(replace_env_key "$content" MOTO_AI_USAGE_METADATA_OWNER_UID "")"
+  fi
+  if ! grep -q '^MOTO_AI_USAGE_METADATA_STALE_AFTER_SECS=' <<<"$content"; then
+    content="$(replace_env_key "$content" MOTO_AI_USAGE_METADATA_STALE_AFTER_SECS "30")"
+  fi
+  if ! grep -q '^MOTO_AI_USAGE_METADATA_MAX_FILE_BYTES=' <<<"$content"; then
+    content="$(replace_env_key "$content" MOTO_AI_USAGE_METADATA_MAX_FILE_BYTES "262144")"
   fi
   printf '%s\n' "$content"
 }
@@ -783,6 +1094,7 @@ validate_release_structure() {
   if [[ "$allow_legacy" -ne 1 ]]; then
     [[ -x "$release_dir/bin/moto-workspace-publisher" ]] || fail "missing executable workspace publisher binary"
     [[ -x "$release_dir/bin/moto-docker-publisher" ]] || fail "missing executable Docker publisher binary"
+    [[ -x "$release_dir/bin/moto-ai-usage-publisher" ]] || fail "missing executable AI usage publisher binary"
   fi
   [[ -f "$release_dir/share/web/index.html" ]] || fail "missing static SPA index.html"
 }
@@ -797,6 +1109,9 @@ validate_release_dir() {
   fi
   if [[ -x "$release_dir/bin/moto-docker-publisher" ]]; then
     "$SCRIPT_DIR/check-binary-compat.sh" "$release_dir/bin/moto-docker-publisher" >/dev/null || fail "Docker publisher binary compatibility failed"
+  fi
+  if [[ -x "$release_dir/bin/moto-ai-usage-publisher" ]]; then
+    "$SCRIPT_DIR/check-binary-compat.sh" "$release_dir/bin/moto-ai-usage-publisher" >/dev/null || fail "AI usage publisher binary compatibility failed"
   fi
   if [[ "$(id -u)" -eq 0 || "$DEPLOY_ROOT" == "/opt/moto-dev-center" ]]; then
     if [[ -n "$(find "$release_dir" \( ! -uid 0 -o ! -gid 0 \) -print -quit)" ]]; then
@@ -817,6 +1132,8 @@ validate_artifact_release() {
   "$SCRIPT_DIR/check-binary-compat.sh" "$release_dir/bin/moto-workspace-publisher" >/dev/null || fail "workspace publisher binary compatibility failed"
   [[ -x "$release_dir/bin/moto-docker-publisher" ]] || fail "missing executable Docker publisher binary"
   "$SCRIPT_DIR/check-binary-compat.sh" "$release_dir/bin/moto-docker-publisher" >/dev/null || fail "Docker publisher binary compatibility failed"
+  [[ -x "$release_dir/bin/moto-ai-usage-publisher" ]] || fail "missing executable AI usage publisher binary"
+  "$SCRIPT_DIR/check-binary-compat.sh" "$release_dir/bin/moto-ai-usage-publisher" >/dev/null || fail "AI usage publisher binary compatibility failed"
   info "artifact validation passed: $release_dir"
 }
 
@@ -895,9 +1212,16 @@ validate_api_env_content() {
 
 validate_collector_env_content() {
   local content="$1" check_files="${2:-0}"
+  if grep -Eq '^MOTO_AI_USAGE_(OPENCODE_CREDENTIAL_FILE|OPENCODE_CREDENTIAL_SOURCE|CODEX_HOME|STATE_DIR|LOCAL_DIR)=' <<<"$content"; then
+    fail "collector environment must not include AI credential or private state configuration"
+  fi
+  if grep -q '^LoadCredential=' <<<"$content"; then
+    fail "collector environment must not configure LoadCredential"
+  fi
   local socket_path group mode docker_enabled roots agent_dir agent_group root_abs
   local ws_dir ws_group ws_uid
   local docker_dir docker_group docker_uid docker_stale docker_max
+  local ai_dir ai_group ai_uid ai_stale ai_max
   socket_path="$(env_value "$content" MOTO_COLLECTOR_SOCKET)"
   group="$(env_value "$content" MOTO_COLLECTOR_SOCKET_GROUP)"
   mode="$(env_value "$content" MOTO_COLLECTOR_SOCKET_MODE)"
@@ -913,8 +1237,13 @@ validate_collector_env_content() {
   docker_uid="$(env_value "$content" MOTO_DOCKER_METADATA_OWNER_UID)"
   docker_stale="$(env_value "$content" MOTO_DOCKER_METADATA_STALE_AFTER_SECS)"
   docker_max="$(env_value "$content" MOTO_DOCKER_METADATA_MAX_FILE_BYTES)"
+  ai_dir="$(env_value "$content" MOTO_AI_USAGE_METADATA_DIR)"
+  ai_group="$(env_value "$content" MOTO_AI_USAGE_METADATA_GROUP)"
+  ai_uid="$(env_value "$content" MOTO_AI_USAGE_METADATA_OWNER_UID)"
+  ai_stale="$(env_value "$content" MOTO_AI_USAGE_METADATA_STALE_AFTER_SECS)"
+  ai_max="$(env_value "$content" MOTO_AI_USAGE_METADATA_MAX_FILE_BYTES)"
 
-  [[ "$socket_path" != *$'\n'* && "$group" != *$'\n'* && "$mode" != *$'\n'* && "$roots" != *$'\n'* && "$agent_dir" != *$'\n'* && "$agent_group" != *$'\n'* && "$ws_dir" != *$'\n'* && "$ws_group" != *$'\n'* && "$ws_uid" != *$'\n'* && "$docker_dir" != *$'\n'* && "$docker_group" != *$'\n'* && "$docker_uid" != *$'\n'* && "$docker_stale" != *$'\n'* && "$docker_max" != *$'\n'* ]] || fail "collector environment values must be single-line"
+  [[ "$socket_path" != *$'\n'* && "$group" != *$'\n'* && "$mode" != *$'\n'* && "$roots" != *$'\n'* && "$agent_dir" != *$'\n'* && "$agent_group" != *$'\n'* && "$ws_dir" != *$'\n'* && "$ws_group" != *$'\n'* && "$ws_uid" != *$'\n'* && "$docker_dir" != *$'\n'* && "$docker_group" != *$'\n'* && "$docker_uid" != *$'\n'* && "$docker_stale" != *$'\n'* && "$docker_max" != *$'\n'* && "$ai_dir" != *$'\n'* && "$ai_group" != *$'\n'* && "$ai_uid" != *$'\n'* && "$ai_stale" != *$'\n'* && "$ai_max" != *$'\n'* ]] || fail "collector environment values must be single-line"
   [[ "$socket_path" == "$SOCKET_PATH" ]] || fail "collector socket must be $SOCKET_PATH, got: ${socket_path:-unset}"
   [[ "$group" == "$SOCKET_GROUP" ]] || fail "MOTO_COLLECTOR_SOCKET_GROUP must be $SOCKET_GROUP, got: ${group:-unset}"
   [[ "$group" != "docker" ]] || fail "socket group must not be docker"
@@ -973,6 +1302,28 @@ validate_collector_env_content() {
     fail "collector must configure MOTO_WORKSPACE_METADATA_DIR for production workspace metadata isolation"
   fi
 
+  if [[ -n "$ai_dir" ]]; then
+    [[ "$ai_dir" == "$AI_USAGE_METADATA_DIR" && "$ai_dir" != "$ws_dir" && "$ai_dir" != "$docker_dir" ]] || fail "AI usage metadata bridge directory must be $AI_USAGE_METADATA_DIR and distinct from other bridges"
+    [[ "$ai_group" == "$AI_USAGE_GROUP" && "$ai_group" != "docker" ]] || fail "MOTO_AI_USAGE_METADATA_GROUP must be $AI_USAGE_GROUP"
+    [[ "$ai_uid" =~ ^[0-9]+$ && "$ai_uid" != "0" ]] || fail "MOTO_AI_USAGE_METADATA_OWNER_UID must be a numeric non-zero publisher UID"
+    [[ "$ai_stale" =~ ^[0-9]+$ && "$ai_stale" -gt 0 ]] || fail "MOTO_AI_USAGE_METADATA_STALE_AFTER_SECS must be positive"
+    [[ "$ai_max" =~ ^[0-9]+$ && "$ai_max" -gt 0 && "$ai_max" -le 1048576 ]] || fail "MOTO_AI_USAGE_METADATA_MAX_FILE_BYTES must be between 1 and 1048576"
+    if path_has_symlink_component "$ai_dir"; then
+      fail "AI usage metadata bridge path must not contain symlink components: $ai_dir"
+    fi
+    if [[ "$check_files" -eq 1 ]]; then
+      [[ -d "$ai_dir" && ! -L "$ai_dir" ]] || fail "AI usage metadata bridge directory is missing: $ai_dir"
+      [[ "$(stat -c '%a' "$ai_dir")" == "750" ]] || fail "AI usage metadata bridge directory must have mode 0750: $ai_dir"
+      [[ "$(stat -c '%U' "$ai_dir")" == "$AI_USAGE_PUBLISHER_USER" && "$(stat -c '%G' "$ai_dir")" == "$AI_USAGE_GROUP" ]] || fail "AI usage metadata bridge directory ownership mismatch: $ai_dir"
+      if [[ -e "$ai_dir/snapshot.json" || -L "$ai_dir/snapshot.json" ]]; then
+        [[ -f "$ai_dir/snapshot.json" && ! -L "$ai_dir/snapshot.json" ]] || fail "AI usage bridge snapshot must be a regular non-symlink file"
+        [[ "$(stat -c '%a' "$ai_dir/snapshot.json")" == "640" ]] || fail "AI usage bridge snapshot must have mode 0640"
+        [[ "$(stat -c '%U' "$ai_dir/snapshot.json")" == "$AI_USAGE_PUBLISHER_USER" && "$(stat -c '%G' "$ai_dir/snapshot.json")" == "$AI_USAGE_GROUP" ]] || fail "AI usage bridge snapshot ownership mismatch"
+      fi
+    fi
+  elif [[ "$ai_group" != "" || "$ai_uid" != "" ]]; then
+    fail "AI usage metadata bridge group/owner UID require MOTO_AI_USAGE_METADATA_DIR"
+  fi
   if [[ -n "$docker_dir" ]]; then
     [[ "$docker_dir" == /* && "$docker_dir" != /home* && "$docker_dir" != /srv/pi* ]] || fail "Docker metadata bridge directory must be outside home and /srv/pi: ${docker_dir:-unset}"
     [[ "$docker_dir" != "$ws_dir" ]] || fail "Docker metadata bridge directory must differ from workspace bridge directory"
@@ -1063,6 +1414,190 @@ validate_publisher_env_content() {
   fi
 }
 
+ai_usage_env_enabled() {
+  local content="$1" key
+  for key in MOTO_AI_USAGE_OPENCODE_ENABLED MOTO_AI_USAGE_CODEX_ENABLED MOTO_AI_USAGE_LOCAL_ENABLED; do
+    [[ "$(env_value "$content" "$key")" == "true" ]] && return 0
+  done
+  return 1
+}
+
+ai_usage_configured_for_collector() {
+  if [[ -f "$AI_USAGE_ENV" && ! -L "$AI_USAGE_ENV" ]]; then
+    ai_usage_env_enabled "$(cat "$AI_USAGE_ENV")"
+  else
+    return 1
+  fi
+}
+
+ai_usage_opencode_enabled_for_publisher() {
+  if [[ -f "$AI_USAGE_ENV" && ! -L "$AI_USAGE_ENV" ]]; then
+    [[ "$(env_value "$(cat "$AI_USAGE_ENV")" MOTO_AI_USAGE_OPENCODE_ENABLED)" == "true" ]]
+  else
+    return 1
+  fi
+}
+
+ai_usage_opencode_credential_source() {
+  local content source legacy
+  content="$(cat "$AI_USAGE_ENV")"
+  source="$(env_value "$content" MOTO_AI_USAGE_OPENCODE_CREDENTIAL_SOURCE)"
+  if [[ -z "$source" ]]; then
+    legacy="$(env_value "$content" MOTO_AI_USAGE_OPENCODE_CREDENTIAL_FILE)"
+    if [[ "$legacy" == /* ]]; then source="$legacy"; fi
+  fi
+  printf '%s\n' "$source"
+}
+
+validate_local_input_parent_traversal() {
+  local local_dir="$1"
+  case "$local_dir" in
+    /home|/home/*) fail "Local Pi input dir must be outside /home (ProtectHome=yes; do not modify home permissions or grant ACLs): $local_dir" ;;
+  esac
+  local publisher_uid publisher_gid local_gid current uid gid mode
+  publisher_uid="$(id -u "$AI_USAGE_PUBLISHER_USER" 2>/dev/null || id -u "$HUMAN_USER" 2>/dev/null || echo 1000)"
+  publisher_gid="$(id -g "$AI_USAGE_PUBLISHER_USER" 2>/dev/null || id -g "$HUMAN_USER" 2>/dev/null || echo 1000)"
+  local_gid="$(getent group "$AI_USAGE_LOCAL_GROUP" 2>/dev/null | awk -F: '{print $3}')"
+  [[ "$local_gid" =~ ^[0-9]+$ ]] || local_gid="$(id -g "$HUMAN_USER" 2>/dev/null || echo 1000)"
+  current="$(dirname -- "$local_dir")"
+  while true; do
+    [[ -d "$current" && ! -L "$current" ]] || fail "Local Pi input parent directory is missing or a symlink: $current"
+    read -r uid gid mode <<<"$(stat -c '%u %g %a' "$current")"
+    if (( (8#$mode & 8#001) == 0 )) && ! { [[ "$uid" == "$publisher_uid" ]] && (( (8#$mode & 8#100) != 0 )); } && ! { [[ "$gid" == "$publisher_gid" || "$gid" == "$local_gid" ]] && (( (8#$mode & 8#010) != 0 )); }; then
+      fail "Local Pi input parent directory $current is not traversable by $AI_USAGE_PUBLISHER_USER; use a dedicated path under root-owned 0750/0755 ancestors (for example $AI_USAGE_LOCAL_DIR) and do not modify /home permissions or grant ACLs"
+    fi
+    [[ "$current" == "/" ]] && break
+    current="$(dirname -- "$current")"
+  done
+}
+
+validate_ai_usage_env_content() {
+  local content="$1" check_files="${2:-0}"
+  local meta_dir meta_group state_dir retention snapshot_bytes response_bytes max_retries
+  local backoff_base backoff_max opencode_enabled opencode_cred opencode_meter opencode_export
+  local opencode_ranges opencode_timeout codex_enabled codex_bin codex_home codex_poll codex_timeout
+  local opencode_source source_dir
+  local local_enabled local_dir local_owner local_group local_interval
+  local ws_dir ws_group ws_owner pub_uid
+  meta_dir="$(env_value "$content" MOTO_AI_USAGE_METADATA_DIR)"
+  meta_group="$(env_value "$content" MOTO_AI_USAGE_METADATA_GROUP)"
+  state_dir="$(env_value "$content" MOTO_AI_USAGE_STATE_DIR)"
+  retention="$(env_value "$content" MOTO_AI_USAGE_RETENTION_DAYS)"
+  snapshot_bytes="$(env_value "$content" MOTO_AI_USAGE_MAX_SNAPSHOT_BYTES)"
+  response_bytes="$(env_value "$content" MOTO_AI_USAGE_MAX_RESPONSE_BYTES)"
+  max_retries="$(env_value "$content" MOTO_AI_USAGE_MAX_RETRIES)"
+  backoff_base="$(env_value "$content" MOTO_AI_USAGE_BACKOFF_BASE_SECS)"
+  backoff_max="$(env_value "$content" MOTO_AI_USAGE_BACKOFF_MAX_SECS)"
+  opencode_enabled="$(env_value "$content" MOTO_AI_USAGE_OPENCODE_ENABLED)"
+  opencode_cred="$(env_value "$content" MOTO_AI_USAGE_OPENCODE_CREDENTIAL_FILE)"
+  opencode_source="$(env_value "$content" MOTO_AI_USAGE_OPENCODE_CREDENTIAL_SOURCE)"
+  opencode_meter="$(env_value "$content" MOTO_AI_USAGE_OPENCODE_METER_INTERVAL_SECS)"
+  opencode_export="$(env_value "$content" MOTO_AI_USAGE_OPENCODE_EXPORT_INTERVAL_SECS)"
+  opencode_ranges="$(env_value "$content" MOTO_AI_USAGE_OPENCODE_EXPORT_RANGES)"
+  opencode_timeout="$(env_value "$content" MOTO_AI_USAGE_OPENCODE_TIMEOUT_MS)"
+  codex_enabled="$(env_value "$content" MOTO_AI_USAGE_CODEX_ENABLED)"
+  codex_bin="$(env_value "$content" MOTO_AI_USAGE_CODEX_BIN)"
+  codex_home="$(env_value "$content" MOTO_AI_USAGE_CODEX_HOME)"
+  codex_poll="$(env_value "$content" MOTO_AI_USAGE_CODEX_POLL_INTERVAL_SECS)"
+  codex_timeout="$(env_value "$content" MOTO_AI_USAGE_CODEX_TIMEOUT_MS)"
+  local_enabled="$(env_value "$content" MOTO_AI_USAGE_LOCAL_ENABLED)"
+  local_dir="$(env_value "$content" MOTO_AI_USAGE_LOCAL_DIR)"
+  local_owner="$(env_value "$content" MOTO_AI_USAGE_LOCAL_OWNER_UID)"
+  local_group="$(env_value "$content" MOTO_AI_USAGE_LOCAL_GROUP)"
+  local_interval="$(env_value "$content" MOTO_AI_USAGE_LOCAL_INTERVAL_SECS)"
+  ws_dir="$(env_value "$content" MOTO_AI_USAGE_WORKSPACE_BRIDGE_DIR)"
+  ws_group="$(env_value "$content" MOTO_AI_USAGE_WORKSPACE_BRIDGE_GROUP)"
+  ws_owner="$(env_value "$content" MOTO_AI_USAGE_WORKSPACE_BRIDGE_OWNER_UID)"
+  pub_uid="$(id -u "$HUMAN_USER" 2>/dev/null || echo 1000)"
+  [[ "$meta_dir" != *$'\n'* && "$state_dir" != *$'\n'* && "$opencode_cred" != *$'\n'* && "$opencode_source" != *$'\n'* && "$local_dir" != *$'\n'* ]] || fail "AI usage env values must be single-line"
+  [[ "$meta_dir" == "$AI_USAGE_METADATA_DIR" ]] || fail "AI usage metadata dir must be $AI_USAGE_METADATA_DIR"
+  [[ "$meta_group" == "$AI_USAGE_GROUP" ]] || fail "AI usage metadata group must be $AI_USAGE_GROUP"
+  [[ "$state_dir" == "$AI_USAGE_STATE_DIR" ]] || fail "AI usage state dir must be $AI_USAGE_STATE_DIR"
+  [[ "$state_dir" == /* && "$state_dir" != /home* && "$state_dir" != /srv/pi* ]] || fail "AI usage state dir must be absolute outside home and /srv/pi"
+  [[ "$meta_dir" == /* && "$meta_dir" != /home* && "$meta_dir" != /srv/pi* ]] || fail "AI usage metadata dir must be absolute outside home and /srv/pi"
+  [[ "$meta_dir" != "$state_dir" ]] || fail "AI usage metadata and state dirs must differ"
+  [[ "$retention" =~ ^[0-9]+$ && "$retention" -ge 1 && "$retention" -le 3650 ]] || fail "AI usage retention must be 1..3650 days"
+  [[ "$snapshot_bytes" =~ ^[0-9]+$ && "$snapshot_bytes" -ge 1 && "$snapshot_bytes" -le 1048576 ]] || fail "AI usage snapshot bytes must be 1..1048576"
+  [[ "$response_bytes" =~ ^[0-9]+$ && "$response_bytes" -ge 1024 && "$response_bytes" -le 16777216 ]] || fail "AI usage response bytes must be 1024..16777216"
+  [[ "$max_retries" =~ ^[0-9]+$ && "$max_retries" -ge 1 && "$max_retries" -le 10 ]] || fail "AI usage max retries must be 1..10"
+  [[ "$backoff_base" =~ ^[0-9]+$ && "$backoff_base" -ge 1 && "$backoff_base" -le 86400 ]] || fail "AI usage backoff base out of range"
+  [[ "$backoff_max" =~ ^[0-9]+$ && "$backoff_max" -ge "$backoff_base" && "$backoff_max" -le 86400 ]] || fail "AI usage backoff max out of range"
+  [[ "$opencode_meter" =~ ^[0-9]+$ && "$opencode_meter" -ge 30 && "$opencode_meter" -le 3600 ]] || fail "OpenCode meter interval must be 30..3600s"
+  [[ "$opencode_export" =~ ^[0-9]+$ && "$opencode_export" -ge 60 && "$opencode_export" -le 86400 ]] || fail "OpenCode export interval must be 60..86400s"
+  [[ "$opencode_timeout" =~ ^[0-9]+$ && "$opencode_timeout" -ge 100 && "$opencode_timeout" -le 60000 ]] || fail "OpenCode timeout must be 100..60000ms"
+  [[ "$opencode_ranges" =~ ^(7d|30d|90d)(,(7d|30d|90d))*$ ]] || fail "OpenCode export ranges must be 7d/30d/90d"
+  [[ "$codex_poll" =~ ^[0-9]+$ && "$codex_poll" -ge 30 && "$codex_poll" -le 3600 ]] || fail "Codex poll interval must be 30..3600s"
+  [[ "$codex_timeout" =~ ^[0-9]+$ && "$codex_timeout" -ge 100 && "$codex_timeout" -le 60000 ]] || fail "Codex timeout must be 100..60000ms"
+  [[ "$local_interval" =~ ^[0-9]+$ && "$local_interval" -ge 5 && "$local_interval" -le 3600 ]] || fail "Local usage interval must be 5..3600s"
+  [[ "$ws_dir" == "$WORKSPACE_METADATA_DIR" && "$ws_group" == "$WORKSPACE_METADATA_GROUP" ]] || fail "AI usage workspace bridge configuration mismatch"
+  [[ "$ws_owner" == "$pub_uid" ]] || fail "AI usage workspace bridge owner UID mismatch"
+  [[ "$(env_value "$content" MOTO_AI_USAGE_WORKSPACE_BRIDGE_OWNER_UID)" == "$pub_uid" ]] || fail "AI usage workspace bridge owner UID must be $pub_uid"
+  if [[ "$opencode_enabled" == "true" ]]; then
+    [[ "$opencode_cred" == "$AI_USAGE_OPENCODE_CREDENTIAL_ID" ]] || fail "OpenCode credential reference must be the systemd credential ID $AI_USAGE_OPENCODE_CREDENTIAL_ID"
+    [[ -n "$opencode_source" && "$opencode_source" == /* && "$opencode_source" != /home* && "$opencode_source" != /srv/pi* ]] || fail "OpenCode credential source must be an absolute path outside home and /srv/pi"
+    if path_has_symlink_component "$opencode_source"; then fail "OpenCode credential source must not contain symlink components: $opencode_source"; fi
+    if [[ "$check_files" -eq 1 ]]; then
+      source_dir="$(dirname -- "$opencode_source")"
+      [[ -d "$source_dir" && ! -L "$source_dir" ]] || fail "OpenCode credential source directory is missing or a symlink: $source_dir"
+      [[ "$(stat -c '%a' "$source_dir")" == "700" ]] || fail "OpenCode credential source directory must have mode 0700: $source_dir"
+      if [[ -z "${MOTO_DEPLOY_TEST_NONROOT_ROOT:-}" ]]; then
+        [[ "$(stat -c '%U:%G' "$source_dir")" == "root:root" ]] || fail "OpenCode credential source directory must be owned root:root: $source_dir"
+      else
+        [[ "$(stat -c '%U' "$source_dir")" == "root" || "$(stat -c '%U' "$source_dir")" == "$HUMAN_USER" ]] || fail "OpenCode credential source directory must be owned by root or $HUMAN_USER in test mode: $source_dir"
+      fi
+      [[ -f "$opencode_source" && ! -L "$opencode_source" ]] || fail "OpenCode credential file is missing or a symlink: $opencode_source"
+      [[ "$(stat -c '%a' "$opencode_source")" == "640" || "$(stat -c '%a' "$opencode_source")" == "400" ]] || fail "OpenCode credential file must have restricted mode 0640 or 0400"
+      if [[ -z "${MOTO_DEPLOY_TEST_NONROOT_ROOT:-}" ]]; then
+        [[ "$(stat -c '%U' "$opencode_source")" == "root" ]] || fail "OpenCode credential source file owner must be root"
+      else
+        [[ "$(stat -c '%U' "$opencode_source")" == "root" || "$(stat -c '%U' "$opencode_source")" == "$HUMAN_USER" ]] || fail "OpenCode credential file owner must be root or workspace owner"
+      fi
+      if [[ "$(stat -c '%a' "$opencode_source")" == "640" ]]; then
+        [[ "$(stat -c '%G' "$opencode_source")" == "$AI_USAGE_CREDENTIAL_GROUP" ]] || fail "OpenCode credential file group must be $AI_USAGE_CREDENTIAL_GROUP"
+      fi
+    fi
+  elif [[ "$opencode_enabled" != "false" ]]; then
+    fail "MOTO_AI_USAGE_OPENCODE_ENABLED must be true or false"
+  fi
+  if [[ "$codex_enabled" == "true" ]]; then
+    [[ "$codex_bin" == /* && "$codex_bin" != /srv/pi* ]] || fail "Codex binary path must be absolute outside /srv/pi"
+    [[ "$codex_home" == "$AI_USAGE_STATE_DIR/codex" ]] || fail "Codex home must be the isolated $AI_USAGE_STATE_DIR/codex path"
+    if [[ "$check_files" -eq 1 ]]; then
+      [[ -x "$codex_bin" && ! -L "$codex_bin" ]] || fail "Codex binary is missing or not executable: $codex_bin"
+    fi
+  elif [[ "$codex_enabled" != "false" ]]; then
+    fail "MOTO_AI_USAGE_CODEX_ENABLED must be true or false"
+  fi
+  if [[ "$local_enabled" == "true" ]]; then
+    [[ "$local_dir" == "$AI_USAGE_LOCAL_DIR" ]] || fail "Local Pi input dir must be $AI_USAGE_LOCAL_DIR"
+    [[ "$local_owner" == "$pub_uid" ]] || fail "Local Pi input owner UID must be $pub_uid"
+    [[ "$local_group" == "$AI_USAGE_LOCAL_GROUP" ]] || fail "Local Pi input group must be $AI_USAGE_LOCAL_GROUP"
+    if path_has_symlink_component "$local_dir"; then fail "Local Pi input dir must not contain symlink components: $local_dir"; fi
+    validate_local_input_parent_traversal "$local_dir"
+    if [[ "$check_files" -eq 1 ]]; then
+      [[ -d "$local_dir" && ! -L "$local_dir" ]] || fail "Local Pi input directory is missing: $local_dir"
+      [[ "$(stat -c '%a' "$local_dir")" == "750" ]] || fail "Local Pi input directory must have mode 0750: $local_dir"
+      [[ "$(stat -c '%U' "$local_dir")" == "$HUMAN_USER" ]] || fail "Local Pi input directory must be owned by $HUMAN_USER: $local_dir"
+      [[ "$(stat -c '%G' "$local_dir")" == "$local_group" ]] || fail "Local Pi input directory must belong to group $local_group: $local_dir"
+    fi
+  elif [[ "$local_enabled" != "false" ]]; then
+    fail "MOTO_AI_USAGE_LOCAL_ENABLED must be true or false"
+  fi
+  if [[ "$check_files" -eq 1 ]]; then
+    if [[ -d "$AI_USAGE_METADATA_DIR" ]]; then
+      [[ ! -L "$AI_USAGE_METADATA_DIR" ]] || fail "AI usage metadata runtime directory must not be a symlink"
+      [[ "$(stat -c '%a' "$AI_USAGE_METADATA_DIR")" == "750" ]] || fail "AI usage metadata runtime directory must have mode 0750"
+      [[ "$(stat -c '%U' "$AI_USAGE_METADATA_DIR")" == "$AI_USAGE_PUBLISHER_USER" ]] || fail "AI usage metadata runtime directory owner mismatch"
+      [[ "$(stat -c '%G' "$AI_USAGE_METADATA_DIR")" == "$AI_USAGE_GROUP" ]] || fail "AI usage metadata runtime directory group mismatch"
+    fi
+    if [[ -e "$AI_USAGE_METADATA_DIR/snapshot.json" || -L "$AI_USAGE_METADATA_DIR/snapshot.json" ]]; then
+      [[ -f "$AI_USAGE_METADATA_DIR/snapshot.json" && ! -L "$AI_USAGE_METADATA_DIR/snapshot.json" ]] || fail "AI usage bridge snapshot must be a regular non-symlink file"
+      [[ "$(stat -c '%a' "$AI_USAGE_METADATA_DIR/snapshot.json")" == "640" ]] || fail "AI usage bridge snapshot must have mode 0640"
+      [[ "$(stat -c '%U' "$AI_USAGE_METADATA_DIR/snapshot.json")" == "$AI_USAGE_PUBLISHER_USER" && "$(stat -c '%G' "$AI_USAGE_METADATA_DIR/snapshot.json")" == "$AI_USAGE_GROUP" ]] || fail "AI usage bridge snapshot ownership mismatch"
+    fi
+  fi
+}
+
 validate_docker_publisher_env_content() {
   local content="$1" check_files="${2:-0}"
   local dir group interval timeout max_bytes shared require
@@ -1141,6 +1676,8 @@ validate_installed_units() {
   [[ -f "$UNIT_COLLECTOR" && ! -L "$UNIT_COLLECTOR" ]] || fail "collector unit not installed or is symlink: $UNIT_COLLECTOR"
   [[ -f "$UNIT_PUBLISHER" && ! -L "$UNIT_PUBLISHER" ]] || fail "publisher unit not installed or is symlink: $UNIT_PUBLISHER"
   [[ -f "$UNIT_DOCKER_PUBLISHER" && ! -L "$UNIT_DOCKER_PUBLISHER" ]] || fail "Docker publisher unit not installed or is symlink: $UNIT_DOCKER_PUBLISHER"
+  [[ -f "$UNIT_AI_USAGE" && ! -L "$UNIT_AI_USAGE" ]] || fail "AI usage publisher unit not installed or is symlink: $UNIT_AI_USAGE"
+  [[ "$(stat -c '%u:%g' "$UNIT_AI_USAGE")" == "0:0" ]] || fail "AI usage publisher unit must be root-owned"
   [[ "$(stat -c '%u:%g' "$UNIT_API")" == "0:0" ]] || fail "API unit must be root-owned"
   [[ "$(stat -c '%u:%g' "$UNIT_COLLECTOR")" == "0:0" ]] || fail "collector unit must be root-owned"
   [[ "$(stat -c '%u:%g' "$UNIT_PUBLISHER")" == "0:0" ]] || fail "publisher unit must be root-owned"
@@ -1187,18 +1724,71 @@ validate_installed_units() {
   grep -q "^SupplementaryGroups=${SOCKET_GROUP}$" "$UNIT_API" || fail "API unit socket group mismatch"
   grep -q "^User=${COLLECTOR_USER}$" "$UNIT_COLLECTOR" || fail "collector unit user mismatch"
   grep -q "^Group=${SOCKET_GROUP}$" "$UNIT_COLLECTOR" || fail "collector unit socket group mismatch"
-  if docker_bridge_configured_for_collector; then
-    grep -q "^SupplementaryGroups=${WORKSPACE_METADATA_GROUP} ${DOCKER_BRIDGE_GROUP}$" "$UNIT_COLLECTOR" || fail "collector unit workspace/Docker bridge group mismatch"
-    grep -q "^ReadOnlyPaths=${DEPLOY_ROOT} /run/moto-dev-center-workspace ${DOCKER_BRIDGE_DIR}$" "$UNIT_COLLECTOR" || fail "collector unit Docker bridge read-only path mismatch"
-  else
-    grep -q "^SupplementaryGroups=${WORKSPACE_METADATA_GROUP}$" "$UNIT_COLLECTOR" || fail "collector unit workspace bridge group mismatch"
-  fi
+  local collector_ai_content opencode_source
+  collector_ai_content="$(cat "$AI_USAGE_ENV")"
+  opencode_source="$(env_value "$collector_ai_content" MOTO_AI_USAGE_OPENCODE_CREDENTIAL_SOURCE)"
+  bash "$SCRIPT_DIR/verify-collector-isolation.sh" \
+    --collector-unit "$UNIT_COLLECTOR" \
+    --collector-env "$COLLECTOR_ENV" \
+    --deploy-root "$DEPLOY_ROOT" \
+    --workspace-group "$WORKSPACE_METADATA_GROUP" \
+    --workspace-bridge-dir "/run/moto-dev-center-workspace" \
+    --docker-group "$DOCKER_BRIDGE_GROUP" \
+    --docker-bridge-dir "$DOCKER_BRIDGE_DIR" \
+    --ai-usage-group "$AI_USAGE_GROUP" \
+    --ai-bridge-dir "$AI_USAGE_METADATA_DIR" \
+    --socket-group "$SOCKET_GROUP" \
+    --collector-user "$COLLECTOR_USER" \
+    --credential-group "$AI_USAGE_CREDENTIAL_GROUP" \
+    --ai-local-group "$AI_USAGE_LOCAL_GROUP" \
+    --agent-group "$AGENT_GROUP" \
+    --credential-source "$opencode_source" \
+    --ai-state-dir "$AI_USAGE_STATE_DIR" \
+    --ai-local-dir "$AI_USAGE_LOCAL_DIR" \
+    --collector-unit-name "moto-dev-center-collector.service" \
+    --human-home "$(human_home)" || fail "collector bridge isolation verification failed"
   grep -q "^User=${PUBLISHER_USER}$" "$UNIT_PUBLISHER" || fail "publisher unit user mismatch"
   grep -q "^Group=${WORKSPACE_METADATA_GROUP}$" "$UNIT_PUBLISHER" || fail "publisher unit group mismatch"
   grep -q "^ExecStart=${DEPLOY_ROOT}/current/bin/moto-workspace-publisher$" "$UNIT_PUBLISHER" || fail "publisher unit ExecStart mismatch"
   grep -q "^User=${DOCKER_PUBLISHER_USER}$" "$UNIT_DOCKER_PUBLISHER" || fail "Docker publisher unit user mismatch"
   grep -q "^Group=${DOCKER_BRIDGE_GROUP}$" "$UNIT_DOCKER_PUBLISHER" || fail "Docker publisher unit group mismatch"
   grep -q "^ExecStart=${DEPLOY_ROOT}/current/bin/moto-docker-publisher$" "$UNIT_DOCKER_PUBLISHER" || fail "Docker publisher unit ExecStart mismatch"
+  grep -q '^ProtectHome=yes' "$UNIT_AI_USAGE" || fail "AI usage publisher unit must hide home"
+  grep -q '^ProtectSystem=strict' "$UNIT_AI_USAGE" || fail "AI usage publisher unit must protect system"
+  grep -q '^NoNewPrivileges=yes' "$UNIT_AI_USAGE" || fail "AI usage publisher unit must set no-new-privileges"
+  grep -q '^CapabilityBoundingSet=$' "$UNIT_AI_USAGE" || fail "AI usage publisher unit must drop capabilities"
+  grep -q '^AmbientCapabilities=$' "$UNIT_AI_USAGE" || fail "AI usage publisher unit must have no ambient capabilities"
+  grep -q '^StateDirectory=moto-dev-center-ai-usage$' "$UNIT_AI_USAGE" || fail "AI usage publisher unit missing StateDirectory"
+  grep -q '^RuntimeDirectory=moto-dev-center-ai-usage$' "$UNIT_AI_USAGE" || fail "AI usage publisher unit missing RuntimeDirectory"
+  grep -q '^RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX$' "$UNIT_AI_USAGE" || fail "AI usage publisher unit must restrict provider egress address families"
+  grep -q "^User=${AI_USAGE_PUBLISHER_USER}$" "$UNIT_AI_USAGE" || fail "AI usage publisher unit user mismatch"
+  grep -q "^Group=${AI_USAGE_GROUP}$" "$UNIT_AI_USAGE" || fail "AI usage publisher unit group mismatch"
+  grep -q "^ExecStart=${DEPLOY_ROOT}/current/bin/moto-ai-usage-publisher$" "$UNIT_AI_USAGE" || fail "AI usage publisher unit ExecStart mismatch"
+  if grep -Eq '^User=root|^Group=root' "$UNIT_AI_USAGE"; then fail "AI usage publisher unit must not run as root"; fi
+  if grep -q 'docker.sock' "$UNIT_AI_USAGE"; then fail "AI usage publisher unit must not reference Docker socket"; fi
+  if ai_usage_configured_for_collector; then
+    grep -q "^SupplementaryGroups=.*${AI_USAGE_LOCAL_GROUP}" "$UNIT_AI_USAGE" || fail "AI usage publisher unit missing local Pi input group"
+    grep -q "^SupplementaryGroups=.*${AI_USAGE_CREDENTIAL_GROUP}" "$UNIT_AI_USAGE" || fail "AI usage publisher unit missing credential group"
+  fi
+  if [[ "$(env_value "$collector_ai_content" MOTO_AI_USAGE_OPENCODE_ENABLED)" == "true" ]]; then
+    [[ -n "$opencode_source" && "$opencode_source" == /* && "$opencode_source" != /home* && "$opencode_source" != /srv/pi* ]] || fail "AI usage publisher OpenCode credential source is invalid"
+    [[ "$(grep -c '^LoadCredential=' "$UNIT_AI_USAGE")" -eq 1 ]] || fail "AI usage publisher unit must have exactly one LoadCredential line when OpenCode is enabled"
+    grep -Fxq "LoadCredential=${AI_USAGE_OPENCODE_CREDENTIAL_ID}:${opencode_source}" "$UNIT_AI_USAGE" || fail "AI usage publisher unit LoadCredential mismatch"
+    [[ "$(env_value "$collector_ai_content" MOTO_AI_USAGE_OPENCODE_CREDENTIAL_FILE)" == "$AI_USAGE_OPENCODE_CREDENTIAL_ID" ]] || fail "AI usage publisher OpenCode credential ID mismatch"
+  else
+    if [[ "$(grep -c '^LoadCredential=' "$UNIT_AI_USAGE")" -ne 0 ]]; then
+      fail "AI usage publisher unit must not define LoadCredential while OpenCode is disabled"
+    fi
+  fi
+  local no_credential_unit
+  for no_credential_unit in "$UNIT_API" "$UNIT_COLLECTOR" "$UNIT_PUBLISHER" "$UNIT_DOCKER_PUBLISHER"; do
+    if grep -q '^LoadCredential=' "$no_credential_unit"; then
+      fail "only the AI usage publisher unit may define LoadCredential: $no_credential_unit"
+    fi
+    if [[ -n "$opencode_source" ]] && grep -Fq "$opencode_source" "$no_credential_unit"; then
+      fail "non-AI usage unit references OpenCode credential source path: $no_credential_unit"
+    fi
+  done
   grep -q "^ExecStart=${DEPLOY_ROOT}/current/bin/moto-dev-center-api$" "$UNIT_API" || fail "API unit ExecStart mismatch"
   grep -q "^ExecStart=${DEPLOY_ROOT}/current/bin/moto-collector$" "$UNIT_COLLECTOR" || fail "collector unit ExecStart mismatch"
   if grep -Eq '^User=root|^Group=root' "$UNIT_API" "$UNIT_COLLECTOR" "$UNIT_PUBLISHER" "$UNIT_DOCKER_PUBLISHER"; then
@@ -1220,7 +1810,7 @@ validate_installed_units() {
 
 validate_installed_env_files() {
   local path label label_path
-  for label_path in "API_ENV:$API_ENV" "COLLECTOR_ENV:$COLLECTOR_ENV" "PUBLISHER_ENV:$PUBLISHER_ENV" "DOCKER_PUBLISHER_ENV:$DOCKER_PUBLISHER_ENV"; do
+  for label_path in "API_ENV:$API_ENV" "COLLECTOR_ENV:$COLLECTOR_ENV" "PUBLISHER_ENV:$PUBLISHER_ENV" "DOCKER_PUBLISHER_ENV:$DOCKER_PUBLISHER_ENV" "AI_USAGE_ENV:$AI_USAGE_ENV"; do
     label="${label_path%%:*}"
     path="${label_path#*:}"
     [[ -f "$path" && ! -L "$path" ]] || fail "$label missing or symlink: $path"
@@ -1287,15 +1877,41 @@ docker_bridge_configured_for_collector() {
   [[ -n "$(env_value "$(cat "$COLLECTOR_ENV")" MOTO_DOCKER_METADATA_DIR)" ]]
 }
 
+collector_workspace_bridge_configured_for_collector() {
+  if [[ -f "$COLLECTOR_ENV" && ! -L "$COLLECTOR_ENV" ]]; then
+    [[ -n "$(env_value "$(cat "$COLLECTOR_ENV")" MOTO_WORKSPACE_METADATA_DIR)" ]]
+  else
+    # Fresh production installs default to the workspace metadata bridge.
+    return 0
+  fi
+}
+
 render_unit() {
   local template="$1" output="$2" current_path="${3:-$DEPLOY_ROOT/current}"
-  local home value docker_group_suffix="" docker_readonly_suffix=""
+  local home value ai_usage_load_credential="" opencode_source=""
+  local -a collector_groups=() collector_paths=("$DEPLOY_ROOT")
   home="$(human_home)"
-  if docker_bridge_configured_for_collector; then
-    docker_group_suffix=" ${DOCKER_BRIDGE_GROUP}"
-    docker_readonly_suffix=" ${DOCKER_BRIDGE_DIR}"
+  if collector_workspace_bridge_configured_for_collector; then
+    collector_groups+=("$WORKSPACE_METADATA_GROUP")
+    collector_paths+=("/run/moto-dev-center-workspace")
   fi
-  for value in "$DEPLOY_ROOT" "$ETC_DIR" "$RUNTIME_DIR" "$COLLECTOR_USER" "$API_USER" "$SOCKET_GROUP" "$AGENT_GROUP" "$WORKSPACE_METADATA_GROUP" "$DOCKER_BRIDGE_GROUP" "$DOCKER_BRIDGE_DIR" "$DOCKER_PUBLISHER_USER" "$PUBLISHER_USER" "$current_path" "${home:-/nonexistent}"; do
+  if docker_bridge_configured_for_collector; then
+    collector_groups+=("$DOCKER_BRIDGE_GROUP")
+    collector_paths+=("$DOCKER_BRIDGE_DIR")
+  fi
+  if ai_usage_configured_for_collector; then
+    collector_groups+=("$AI_USAGE_GROUP")
+    collector_paths+=("$AI_USAGE_METADATA_DIR")
+  fi
+  local collector_supplementary_groups="${collector_groups[*]:-}"
+  local collector_readonly_paths="${collector_paths[*]}"
+  if ai_usage_opencode_enabled_for_publisher; then
+    opencode_source="$(ai_usage_opencode_credential_source)"
+    [[ -n "$opencode_source" && "$opencode_source" == /* && "$opencode_source" != /home* && "$opencode_source" != /srv/pi* ]] || fail "invalid OpenCode credential source for systemd LoadCredential: ${opencode_source:-unset}"
+    if path_has_symlink_component "$opencode_source"; then fail "OpenCode credential source must not contain symlinks: $opencode_source"; fi
+    ai_usage_load_credential="LoadCredential=${AI_USAGE_OPENCODE_CREDENTIAL_ID}:${opencode_source}"
+  fi
+  for value in "$DEPLOY_ROOT" "$ETC_DIR" "$RUNTIME_DIR" "$COLLECTOR_USER" "$API_USER" "$SOCKET_GROUP" "$AGENT_GROUP" "$WORKSPACE_METADATA_GROUP" "$DOCKER_BRIDGE_GROUP" "$DOCKER_BRIDGE_DIR" "$DOCKER_PUBLISHER_USER" "$PUBLISHER_USER" "$AI_USAGE_PUBLISHER_USER" "$AI_USAGE_GROUP" "$AI_USAGE_LOCAL_GROUP" "$AI_USAGE_CREDENTIAL_GROUP" "$AI_USAGE_STATE_DIR" "$AI_USAGE_METADATA_DIR" "$AI_USAGE_LOCAL_DIR" "$current_path" "${home:-/nonexistent}" "$collector_supplementary_groups" "$collector_readonly_paths" "$ai_usage_load_credential" "$opencode_source"; do
     [[ "$value" != *$'\n'* && "$value" != *$'\r'* && "$value" != *'|'* && "$value" != *'&'* ]] || fail "unsafe unit template substitution value: $value"
   done
   sed \
@@ -1311,8 +1927,16 @@ render_unit() {
     -e "s|@DOCKER_BRIDGE_GROUP@|${DOCKER_BRIDGE_GROUP}|g" \
     -e "s|@DOCKER_BRIDGE_DIR@|${DOCKER_BRIDGE_DIR}|g" \
     -e "s|@DOCKER_PUBLISHER_USER@|${DOCKER_PUBLISHER_USER}|g" \
-    -e "s|@DOCKER_COLLECTOR_GROUP_SUFFIX@|${docker_group_suffix}|g" \
-    -e "s|@DOCKER_BRIDGE_READONLY_SUFFIX@|${docker_readonly_suffix}|g" \
+    -e "s|@COLLECTOR_SUPPLEMENTARY_GROUPS@|${collector_supplementary_groups}|g" \
+    -e "s|@COLLECTOR_READONLY_PATHS@|${collector_readonly_paths}|g" \
+    -e "s|@AI_USAGE_OPENCODE_LOAD_CREDENTIAL@|${ai_usage_load_credential}|g" \
+    -e "s|@AI_USAGE_PUBLISHER_USER@|${AI_USAGE_PUBLISHER_USER}|g" \
+    -e "s|@AI_USAGE_GROUP@|${AI_USAGE_GROUP}|g" \
+    -e "s|@AI_USAGE_LOCAL_GROUP@|${AI_USAGE_LOCAL_GROUP}|g" \
+    -e "s|@AI_USAGE_CREDENTIAL_GROUP@|${AI_USAGE_CREDENTIAL_GROUP}|g" \
+    -e "s|@AI_USAGE_STATE_DIR@|${AI_USAGE_STATE_DIR}|g" \
+    -e "s|@AI_USAGE_METADATA_DIR@|${AI_USAGE_METADATA_DIR}|g" \
+    -e "s|@AI_USAGE_LOCAL_DIR@|${AI_USAGE_LOCAL_DIR}|g" \
     -e "s|@PUBLISHER_USER@|${PUBLISHER_USER}|g" \
     -e "s|@USER_HOME@|${home:-/nonexistent}|g" \
     "$template" > "$output"
@@ -1323,37 +1947,42 @@ validate_existing_unit_paths() {
   [[ ! -L "$UNIT_COLLECTOR" ]] || fail "existing collector unit must not be a symlink: $UNIT_COLLECTOR"
   [[ ! -L "$UNIT_PUBLISHER" ]] || fail "existing publisher unit must not be a symlink: $UNIT_PUBLISHER"
   [[ ! -L "$UNIT_DOCKER_PUBLISHER" ]] || fail "existing Docker publisher unit must not be a symlink: $UNIT_DOCKER_PUBLISHER"
+  [[ ! -L "$UNIT_AI_USAGE" ]] || fail "existing AI usage publisher unit must not be a symlink: $UNIT_AI_USAGE"
 }
 
 validate_unit_templates() {
-  local tmp_dir api_tmp collector_tmp publisher_tmp docker_tmp
+  local tmp_dir api_tmp collector_tmp publisher_tmp docker_tmp ai_usage_tmp
   tmp_dir="$(mktemp -d)"
   api_tmp="$tmp_dir/moto-dev-center-api.service"
   collector_tmp="$tmp_dir/moto-dev-center-collector.service"
   publisher_tmp="$tmp_dir/moto-dev-center-workspace-publisher.service"
   docker_tmp="$tmp_dir/moto-dev-center-docker-publisher.service"
+  ai_usage_tmp="$tmp_dir/moto-dev-center-ai-usage-publisher.service"
   render_unit "$SCRIPT_DIR/../systemd/moto-dev-center-api.service" "$api_tmp"
   render_unit "$SCRIPT_DIR/../systemd/moto-dev-center-collector.service" "$collector_tmp"
   render_unit "$SCRIPT_DIR/../systemd/moto-dev-center-workspace-publisher.service" "$publisher_tmp"
   render_unit "$SCRIPT_DIR/../systemd/moto-dev-center-docker-publisher.service" "$docker_tmp"
+  render_unit "$SCRIPT_DIR/../systemd/moto-dev-center-ai-usage-publisher.service" "$ai_usage_tmp"
   # Full systemd-analyze verification requires the activated ExecStart path and
   # runs transactionally after release activation (with rollback on failure).
   rm -rf -- "$tmp_dir"
 }
 
 validate_units_for_release() {
-  local release_dir="$1" tmp_dir api_tmp collector_tmp publisher_tmp docker_tmp
+  local release_dir="$1" tmp_dir api_tmp collector_tmp publisher_tmp docker_tmp ai_usage_tmp
   command -v systemd-analyze >/dev/null 2>&1 || return 0
   tmp_dir="$(mktemp -d)"
   api_tmp="$tmp_dir/moto-dev-center-api.service"
   collector_tmp="$tmp_dir/moto-dev-center-collector.service"
   publisher_tmp="$tmp_dir/moto-dev-center-workspace-publisher.service"
   docker_tmp="$tmp_dir/moto-dev-center-docker-publisher.service"
+  ai_usage_tmp="$tmp_dir/moto-dev-center-ai-usage-publisher.service"
   render_unit "$SCRIPT_DIR/../systemd/moto-dev-center-api.service" "$api_tmp" "$release_dir"
   render_unit "$SCRIPT_DIR/../systemd/moto-dev-center-collector.service" "$collector_tmp" "$release_dir"
   render_unit "$SCRIPT_DIR/../systemd/moto-dev-center-workspace-publisher.service" "$publisher_tmp" "$release_dir"
   render_unit "$SCRIPT_DIR/../systemd/moto-dev-center-docker-publisher.service" "$docker_tmp" "$release_dir"
-  if ! systemd-analyze verify "$api_tmp" "$collector_tmp" "$publisher_tmp" "$docker_tmp"; then
+  render_unit "$SCRIPT_DIR/../systemd/moto-dev-center-ai-usage-publisher.service" "$ai_usage_tmp" "$release_dir"
+  if ! systemd-analyze verify "$api_tmp" "$collector_tmp" "$publisher_tmp" "$docker_tmp" "$ai_usage_tmp"; then
     rm -rf -- "$tmp_dir"
     fail "systemd unit verification failed before activation"
   fi
@@ -1415,6 +2044,7 @@ install_env_file_if_missing() {
   elif [[ "$path" == "$COLLECTOR_ENV" ]]; then TX_CREATED_ENV_COLLECTOR=1
   elif [[ "$path" == "$PUBLISHER_ENV" ]]; then TX_CREATED_ENV_PUBLISHER=1
   elif [[ "$path" == "$DOCKER_PUBLISHER_ENV" ]]; then TX_CREATED_ENV_DOCKER_PUBLISHER=1
+  elif [[ "$path" == "$AI_USAGE_ENV" ]]; then TX_CREATED_ENV_AI_USAGE=1
   fi
   install -m 0644 -o 0 -g 0 "$tmp" "$path"
   rm -f -- "$tmp"
@@ -1443,6 +2073,7 @@ write_root_env_file() {
     elif [[ "$path" == "$COLLECTOR_ENV" ]]; then TX_CREATED_ENV_COLLECTOR=1
     elif [[ "$path" == "$PUBLISHER_ENV" ]]; then TX_CREATED_ENV_PUBLISHER=1
     elif [[ "$path" == "$DOCKER_PUBLISHER_ENV" ]]; then TX_CREATED_ENV_DOCKER_PUBLISHER=1
+    elif [[ "$path" == "$AI_USAGE_ENV" ]]; then TX_CREATED_ENV_AI_USAGE=1
     fi
   fi
   install -m 0644 -o 0 -g 0 "$tmp" "$path"
@@ -1450,34 +2081,37 @@ write_root_env_file() {
 }
 
 install_units() {
-  local skip_verify="${1:-0}" tmp_dir api_tmp collector_tmp publisher_tmp docker_tmp
+  local skip_verify="${1:-0}" tmp_dir api_tmp collector_tmp publisher_tmp docker_tmp ai_usage_tmp
   tmp_dir="$(mktemp -d)"
   api_tmp="$tmp_dir/moto-dev-center-api.service"
   collector_tmp="$tmp_dir/moto-dev-center-collector.service"
   publisher_tmp="$tmp_dir/moto-dev-center-workspace-publisher.service"
   docker_tmp="$tmp_dir/moto-dev-center-docker-publisher.service"
+  ai_usage_tmp="$tmp_dir/moto-dev-center-ai-usage-publisher.service"
   render_unit "$SCRIPT_DIR/../systemd/moto-dev-center-api.service" "$api_tmp"
   render_unit "$SCRIPT_DIR/../systemd/moto-dev-center-collector.service" "$collector_tmp"
   render_unit "$SCRIPT_DIR/../systemd/moto-dev-center-workspace-publisher.service" "$publisher_tmp"
   render_unit "$SCRIPT_DIR/../systemd/moto-dev-center-docker-publisher.service" "$docker_tmp"
+  render_unit "$SCRIPT_DIR/../systemd/moto-dev-center-ai-usage-publisher.service" "$ai_usage_tmp"
   if [[ "$skip_verify" -ne 1 ]] && command -v systemd-analyze >/dev/null 2>&1; then
     # Keep all diagnostics/warnings visible; never suppress verification output.
-    if ! systemd-analyze verify "$api_tmp" "$collector_tmp" "$publisher_tmp" "$docker_tmp"; then
+    if ! systemd-analyze verify "$api_tmp" "$collector_tmp" "$publisher_tmp" "$docker_tmp" "$ai_usage_tmp"; then
       rm -rf -- "$tmp_dir"
       fail "systemd unit verification failed"
     fi
   fi
-  if [[ -L "$UNIT_API" || -L "$UNIT_COLLECTOR" || -L "$UNIT_PUBLISHER" || -L "$UNIT_DOCKER_PUBLISHER" ]]; then
+  if [[ -L "$UNIT_API" || -L "$UNIT_COLLECTOR" || -L "$UNIT_PUBLISHER" || -L "$UNIT_DOCKER_PUBLISHER" || -L "$UNIT_AI_USAGE" ]]; then
     rm -rf -- "$tmp_dir"
     fail "existing unit paths must not be symlinks"
   fi
   if [[ "$DRY_RUN" -eq 1 ]]; then
-    info "[dry-run] install $UNIT_API and $UNIT_COLLECTOR and $UNIT_PUBLISHER and $UNIT_DOCKER_PUBLISHER"
+    info "[dry-run] install $UNIT_API and $UNIT_COLLECTOR and $UNIT_PUBLISHER and $UNIT_DOCKER_PUBLISHER and $UNIT_AI_USAGE"
   else
     install -m 0644 -o 0 -g 0 "$api_tmp" "$UNIT_API"
     install -m 0644 -o 0 -g 0 "$collector_tmp" "$UNIT_COLLECTOR"
     install -m 0644 -o 0 -g 0 "$publisher_tmp" "$UNIT_PUBLISHER"
     install -m 0644 -o 0 -g 0 "$docker_tmp" "$UNIT_DOCKER_PUBLISHER"
+    install -m 0644 -o 0 -g 0 "$ai_usage_tmp" "$UNIT_AI_USAGE"
   fi
   rm -rf -- "$tmp_dir"
 }
@@ -1517,8 +2151,23 @@ status_summary() {
     echo "docker_publisher_group=$(env_value "$(cat "$DOCKER_PUBLISHER_ENV")" MOTO_DOCKER_METADATA_GROUP)"
     echo "docker_publisher_interval=$(env_value "$(cat "$DOCKER_PUBLISHER_ENV")" MOTO_DOCKER_PUBLISH_INTERVAL_SECS)"
   fi
+  if [[ -f "$AI_USAGE_ENV" ]]; then
+    local ai_content
+    ai_content="$(cat "$AI_USAGE_ENV")"
+    echo "ai_usage_opencode_enabled=$(env_value "$ai_content" MOTO_AI_USAGE_OPENCODE_ENABLED)"
+    echo "ai_usage_chatgpt_enabled=$(env_value "$ai_content" MOTO_AI_USAGE_CODEX_ENABLED)"
+    echo "ai_usage_local_enabled=$(env_value "$ai_content" MOTO_AI_USAGE_LOCAL_ENABLED)"
+    echo "ai_usage_metadata_dir=$(env_value "$ai_content" MOTO_AI_USAGE_METADATA_DIR)"
+    echo "ai_usage_state_dir=$(env_value "$ai_content" MOTO_AI_USAGE_STATE_DIR)"
+  fi
   if [[ -e "$DOCKER_BRIDGE_DIR" ]]; then
     echo "docker_bridge_dir_mode=$(stat -c '%a' "$DOCKER_BRIDGE_DIR") owner=$(stat -c '%U:%G' "$DOCKER_BRIDGE_DIR")"
+  fi
+  if [[ -e "$AI_USAGE_METADATA_DIR" ]]; then
+    echo "ai_usage_metadata_dir_mode=$(stat -c '%a' "$AI_USAGE_METADATA_DIR") owner=$(stat -c '%U:%G' "$AI_USAGE_METADATA_DIR")"
+  fi
+  if [[ -e "$AI_USAGE_STATE_DIR" ]]; then
+    echo "ai_usage_state_dir_mode=$(stat -c '%a' "$AI_USAGE_STATE_DIR") owner=$(stat -c '%U:%G' "$AI_USAGE_STATE_DIR")"
   fi
   if [[ -e "$RUNTIME_DIR" ]]; then
     echo "runtime_dir_mode=$(stat -c '%a' "$RUNTIME_DIR") owner=$(stat -c '%U:%G' "$RUNTIME_DIR")"
@@ -1529,7 +2178,7 @@ status_summary() {
   if [[ -e "$WORKSPACE_METADATA_DIR" ]]; then
     echo "workspace_metadata_dir_mode=$(stat -c '%a' "$WORKSPACE_METADATA_DIR") owner=$(stat -c '%U:%G' "$WORKSPACE_METADATA_DIR")"
   fi
-  for unit in moto-dev-center-collector.service moto-dev-center-api.service moto-dev-center-workspace-publisher.service moto-dev-center-docker-publisher.service; do
+  for unit in moto-dev-center-collector.service moto-dev-center-api.service moto-dev-center-workspace-publisher.service moto-dev-center-docker-publisher.service moto-dev-center-ai-usage-publisher.service; do
     if command -v systemctl >/dev/null 2>&1; then
       echo "unit_${unit}_enabled=$(systemctl is-enabled "$unit" 2>/dev/null || echo unknown)"
       echo "unit_${unit}_active=$(systemctl is-active "$unit" 2>/dev/null || echo unknown)"
@@ -1541,7 +2190,7 @@ status_summary() {
 }
 
 verify_production() {
-  local release_dir api_content collector_content publisher_content docker_publisher_content docker_active=0 failures=0
+  local release_dir api_content collector_content publisher_content docker_publisher_content ai_usage_content ai_usage_active=0 docker_active=0 failures=0
   release_dir="$(resolve_requested_release)"
   validate_deploy_paths || failures=$((failures + 1))
   validate_service_config || failures=$((failures + 1))
@@ -1551,24 +2200,29 @@ verify_production() {
   [[ -f "$COLLECTOR_ENV" ]] || fail "missing installed collector env: $COLLECTOR_ENV"
   [[ -f "$PUBLISHER_ENV" ]] || fail "missing installed publisher env: $PUBLISHER_ENV"
   [[ -f "$DOCKER_PUBLISHER_ENV" ]] || fail "missing installed Docker publisher env: $DOCKER_PUBLISHER_ENV"
+  [[ -f "$AI_USAGE_ENV" ]] || fail "missing installed AI usage publisher env: $AI_USAGE_ENV"
   api_content="$(cat "$API_ENV")"
   collector_content="$(cat "$COLLECTOR_ENV")"
   publisher_content="$(cat "$PUBLISHER_ENV")"
   docker_publisher_content="$(cat "$DOCKER_PUBLISHER_ENV")"
+  ai_usage_content="$(cat "$AI_USAGE_ENV")"
+  if ai_usage_env_enabled "$ai_usage_content"; then ai_usage_active=1; fi
   if [[ -n "$(env_value "$collector_content" MOTO_DOCKER_METADATA_DIR)" ]]; then docker_active=1; fi
   validate_api_env_content "$api_content" 1 || failures=$((failures + 1))
   validate_collector_env_content "$collector_content" 1 || failures=$((failures + 1))
   validate_publisher_env_content "$publisher_content" 1 || failures=$((failures + 1))
-  validate_docker_publisher_env_content "$docker_publisher_content" "$docker_active" || failures=$((failures + 1))
+  validate_docker_publisher_env_content "$docker_publisher_content" "$docker_active"
+  validate_ai_usage_env_content "$ai_usage_content" 1 || failures=$((failures + 1))
   validate_integration_dropin "$collector_content" || failures=$((failures + 1))
   validate_installed_units || failures=$((failures + 1))
 
-  local api_bin collector_bin publisher_bin docker_publisher_bin port
+  local api_bin collector_bin publisher_bin docker_publisher_bin ai_usage_publisher_bin port
   api_bin="$DEPLOY_ROOT/current/bin/moto-dev-center-api"
   collector_bin="$DEPLOY_ROOT/current/bin/moto-collector"
   publisher_bin="$DEPLOY_ROOT/current/bin/moto-workspace-publisher"
   docker_publisher_bin="$DEPLOY_ROOT/current/bin/moto-docker-publisher"
-  [[ -x "$api_bin" && -x "$collector_bin" && -x "$publisher_bin" && -x "$docker_publisher_bin" ]] || { echo "current release binaries missing" >&2; failures=$((failures + 1)); }
+  ai_usage_publisher_bin="$DEPLOY_ROOT/current/bin/moto-ai-usage-publisher"
+  [[ -x "$api_bin" && -x "$collector_bin" && -x "$publisher_bin" && -x "$docker_publisher_bin" && -x "$ai_usage_publisher_bin" ]] || { echo "current release binaries missing" >&2; failures=$((failures + 1)); }
   port="$(env_value "$api_content" MOTO_DEV_CENTER_PORT)"
 
   local user
@@ -1631,6 +2285,29 @@ verify_production() {
     fi
   fi
 
+  local opencode_source credential_dir service_user
+  opencode_source="$(env_value "$ai_usage_content" MOTO_AI_USAGE_OPENCODE_CREDENTIAL_SOURCE)"
+  credential_dir="$(dirname -- "$opencode_source")"
+  for service_user in "$API_USER" "$COLLECTOR_USER" "$PUBLISHER_USER" "$DOCKER_PUBLISHER_USER"; do
+    if id -u "$service_user" >/dev/null 2>&1; then
+      if id -nG "$service_user" 2>/dev/null | tr ' ' '\n' | grep -Fxq "$AI_USAGE_CREDENTIAL_GROUP"; then
+        echo "unauthorized service user has credential group $AI_USAGE_CREDENTIAL_GROUP: $service_user" >&2; failures=$((failures + 1))
+      fi
+      if id -nG "$service_user" 2>/dev/null | tr ' ' '\n' | grep -Fxq "$AI_USAGE_LOCAL_GROUP"; then
+        echo "unauthorized service user has local Pi input group $AI_USAGE_LOCAL_GROUP: $service_user" >&2; failures=$((failures + 1))
+      fi
+    fi
+  done
+  if [[ "$(id -u)" -eq 0 ]] && command -v runuser >/dev/null 2>&1; then
+    if [[ -n "$opencode_source" && ( -e "$opencode_source" || -e "$credential_dir" ) ]]; then
+      for service_user in "$API_USER" "$COLLECTOR_USER" "$PUBLISHER_USER" "$DOCKER_PUBLISHER_USER"; do
+        id -u "$service_user" >/dev/null 2>&1 || continue
+        if runuser -u "$service_user" -- test -r "$opencode_source" 2>/dev/null || runuser -u "$service_user" -- test -x "$credential_dir" 2>/dev/null; then
+          echo "unauthorized service user can access OpenCode credential source: $service_user" >&2; failures=$((failures + 1))
+        fi
+      done
+    fi
+  fi
   if [[ ! -d "$RUNTIME_DIR" ]]; then
     echo "runtime directory missing: $RUNTIME_DIR" >&2; failures=$((failures + 1))
   else
@@ -1651,31 +2328,32 @@ verify_production() {
     fi
   fi
 
-  if [[ ! -d "$WORKSPACE_METADATA_DIR" ]]; then
-    echo "workspace metadata bridge directory missing: $WORKSPACE_METADATA_DIR" >&2; failures=$((failures + 1))
-  else
-    [[ "$(stat -c '%a' "$WORKSPACE_METADATA_DIR")" == "750" ]] || { echo "workspace bridge directory must be 0750" >&2; failures=$((failures + 1)); }
-    [[ "$(stat -c '%U' "$WORKSPACE_METADATA_DIR")" == "$PUBLISHER_USER" ]] || { echo "workspace bridge owner must be $PUBLISHER_USER" >&2; failures=$((failures + 1)); }
-    [[ "$(stat -c '%G' "$WORKSPACE_METADATA_DIR")" == "$WORKSPACE_METADATA_GROUP" ]] || { echo "workspace bridge group must be $WORKSPACE_METADATA_GROUP" >&2; failures=$((failures + 1)); }
-    if [[ -e "$WORKSPACE_METADATA_DIR/snapshot.json" || -L "$WORKSPACE_METADATA_DIR/snapshot.json" ]]; then
-      [[ -f "$WORKSPACE_METADATA_DIR/snapshot.json" && ! -L "$WORKSPACE_METADATA_DIR/snapshot.json" ]] || { echo "workspace bridge snapshot must be a regular non-symlink file" >&2; failures=$((failures + 1)); }
-      if [[ -f "$WORKSPACE_METADATA_DIR/snapshot.json" && ! -L "$WORKSPACE_METADATA_DIR/snapshot.json" ]]; then
-        [[ "$(stat -c '%a' "$WORKSPACE_METADATA_DIR/snapshot.json")" == "640" ]] || { echo "workspace bridge snapshot must have mode 0640" >&2; failures=$((failures + 1)); }
-        [[ "$(stat -c '%U' "$WORKSPACE_METADATA_DIR/snapshot.json")" == "$PUBLISHER_USER" ]] || { echo "workspace bridge snapshot owner must be $PUBLISHER_USER" >&2; failures=$((failures + 1)); }
-        [[ "$(stat -c '%G' "$WORKSPACE_METADATA_DIR/snapshot.json")" == "$WORKSPACE_METADATA_GROUP" ]] || { echo "workspace bridge snapshot group must be $WORKSPACE_METADATA_GROUP" >&2; failures=$((failures + 1)); }
+  if [[ -n "$(env_value "$collector_content" MOTO_WORKSPACE_METADATA_DIR)" ]]; then
+    if [[ ! -d "$WORKSPACE_METADATA_DIR" ]]; then
+      echo "workspace metadata bridge directory missing: $WORKSPACE_METADATA_DIR" >&2; failures=$((failures + 1))
+    else
+      [[ "$(stat -c '%a' "$WORKSPACE_METADATA_DIR")" == "750" ]] || { echo "workspace bridge directory must be 0750" >&2; failures=$((failures + 1)); }
+      [[ "$(stat -c '%U' "$WORKSPACE_METADATA_DIR")" == "$PUBLISHER_USER" ]] || { echo "workspace bridge owner must be $PUBLISHER_USER" >&2; failures=$((failures + 1)); }
+      [[ "$(stat -c '%G' "$WORKSPACE_METADATA_DIR")" == "$WORKSPACE_METADATA_GROUP" ]] || { echo "workspace bridge group must be $WORKSPACE_METADATA_GROUP" >&2; failures=$((failures + 1)); }
+      if [[ -e "$WORKSPACE_METADATA_DIR/snapshot.json" || -L "$WORKSPACE_METADATA_DIR/snapshot.json" ]]; then
+        [[ -f "$WORKSPACE_METADATA_DIR/snapshot.json" && ! -L "$WORKSPACE_METADATA_DIR/snapshot.json" ]] || { echo "workspace bridge snapshot must be a regular non-symlink file" >&2; failures=$((failures + 1)); }
+        if [[ -f "$WORKSPACE_METADATA_DIR/snapshot.json" && ! -L "$WORKSPACE_METADATA_DIR/snapshot.json" ]]; then
+          [[ "$(stat -c '%a' "$WORKSPACE_METADATA_DIR/snapshot.json")" == "640" ]] || { echo "workspace bridge snapshot must have mode 0640" >&2; failures=$((failures + 1)); }
+          [[ "$(stat -c '%U' "$WORKSPACE_METADATA_DIR/snapshot.json")" == "$PUBLISHER_USER" ]] || { echo "workspace bridge snapshot owner must be $PUBLISHER_USER" >&2; failures=$((failures + 1)); }
+          [[ "$(stat -c '%G' "$WORKSPACE_METADATA_DIR/snapshot.json")" == "$WORKSPACE_METADATA_GROUP" ]] || { echo "workspace bridge snapshot group must be $WORKSPACE_METADATA_GROUP" >&2; failures=$((failures + 1)); }
+        fi
       fi
     fi
-  fi
-  if ! id -nG "$COLLECTOR_USER" 2>/dev/null | tr ' ' '\n' | grep -Fxq "$WORKSPACE_METADATA_GROUP"; then
-    echo "collector must be in workspace metadata bridge group $WORKSPACE_METADATA_GROUP" >&2; failures=$((failures + 1))
+    # Collector runtime workspace bridge membership is verified from live procfs + namespace probes by verify-collector-isolation.sh.
+  else
+    if id -nG "$COLLECTOR_USER" 2>/dev/null | tr ' ' '\n' | grep -Fxq "$WORKSPACE_METADATA_GROUP"; then
+      echo "collector must not retain workspace metadata bridge group when workspace metadata is disabled" >&2; failures=$((failures + 1))
+    fi
   fi
   if id -nG "$COLLECTOR_USER" 2>/dev/null | tr ' ' '\n' | grep -Fxq "$AGENT_GROUP"; then
     echo "collector must not retain raw agent bridge group $AGENT_GROUP in workspace bridge mode" >&2; failures=$((failures + 1))
   fi
   if [[ "$docker_active" -eq 1 ]]; then
-    if ! id -nG "$COLLECTOR_USER" 2>/dev/null | tr ' ' '\n' | grep -Fxq "$DOCKER_BRIDGE_GROUP"; then
-      echo "collector must be in Docker metadata bridge group $DOCKER_BRIDGE_GROUP when enabled" >&2; failures=$((failures + 1))
-    fi
     if id -nG "$COLLECTOR_USER" 2>/dev/null | tr ' ' '\n' | grep -Fxq docker; then
       echo "collector must never be in the docker group" >&2; failures=$((failures + 1))
     fi
@@ -1710,6 +2388,17 @@ verify_production() {
       systemctl is-enabled --quiet "$unit" || { echo "unit is not enabled: $unit" >&2; failures=$((failures + 1)); }
       systemctl is-active --quiet "$unit" || { echo "unit is not active: $unit" >&2; failures=$((failures + 1)); }
     done
+    if [[ "$ai_usage_active" -eq 1 ]]; then
+      systemctl is-enabled --quiet moto-dev-center-ai-usage-publisher.service || { echo "AI usage publisher unit is not enabled" >&2; failures=$((failures + 1)); }
+      systemctl is-active --quiet moto-dev-center-ai-usage-publisher.service || { echo "AI usage publisher unit is not active" >&2; failures=$((failures + 1)); }
+    else
+      if systemctl is-enabled --quiet moto-dev-center-ai-usage-publisher.service 2>/dev/null; then
+        echo "AI usage publisher unit must not be enabled while providers/local are disabled" >&2; failures=$((failures + 1))
+      fi
+      if systemctl is-active --quiet moto-dev-center-ai-usage-publisher.service 2>/dev/null; then
+        echo "AI usage publisher unit must not be active while providers/local are disabled" >&2; failures=$((failures + 1))
+      fi
+    fi
     if [[ "$docker_active" -eq 1 ]]; then
       systemctl is-enabled --quiet moto-dev-center-docker-publisher.service || { echo "Docker publisher unit is not enabled" >&2; failures=$((failures + 1)); }
       systemctl is-active --quiet moto-dev-center-docker-publisher.service || { echo "Docker publisher unit is not active" >&2; failures=$((failures + 1)); }
@@ -1747,6 +2436,10 @@ verify_production() {
     collector_status="$(curl -fsS --max-time 3 "http://127.0.0.1:${port}/api/collector/status" 2>/dev/null || true)"
     if ! grep -q '"environment":"host"' <<<"$collector_status"; then
       echo "native host provenance not confirmed by collector status" >&2; failures=$((failures + 1))
+    fi
+    ai_usage_status="$(curl -fsS --max-time 3 "http://127.0.0.1:${port}/api/ai-usage" 2>/dev/null || true)"
+    if [[ -z "$ai_usage_status" ]] || ! grep -q '"subscriptions"' <<<"$ai_usage_status" || ! grep -q '"project_usage"' <<<"$ai_usage_status" || ! grep -q '"integrations"' <<<"$ai_usage_status"; then
+      echo "AI usage API did not return the expected four-section contract" >&2; failures=$((failures + 1))
     fi
   else
     echo "curl unavailable; cannot verify API health" >&2; failures=$((failures + 1))
@@ -1799,7 +2492,7 @@ do_validate() {
     validate_artifact_release "$source_release"
     return 0
   fi
-  local release_dir api_content collector_content publisher_content docker_publisher_content docker_active=0
+  local release_dir api_content collector_content publisher_content docker_publisher_content ai_usage_content docker_active=0
   validate_deploy_paths
   validate_service_config
   release_dir="$(resolve_requested_release)"
@@ -1807,16 +2500,19 @@ do_validate() {
   validate_env_path_existing "$COLLECTOR_ENV" "collector environment file"
   validate_env_path_existing "$PUBLISHER_ENV" "publisher environment file"
   validate_env_path_existing "$DOCKER_PUBLISHER_ENV" "Docker publisher environment file"
+  validate_env_path_existing "$AI_USAGE_ENV" "AI usage publisher environment file"
   if [[ -f "$API_ENV" ]]; then api_content="$(cat "$API_ENV")"; else api_content="$(api_env_content)"; fi
   if [[ -f "$COLLECTOR_ENV" ]]; then collector_content="$(cat "$COLLECTOR_ENV")"; else collector_content="$(collector_env_content)"; fi
   if [[ -f "$PUBLISHER_ENV" ]]; then publisher_content="$(migrate_publisher_env_content "$(cat "$PUBLISHER_ENV")")"; else publisher_content="$(publisher_env_content)"; fi
   if [[ -f "$DOCKER_PUBLISHER_ENV" ]]; then docker_publisher_content="$(migrate_docker_publisher_env_content "$(cat "$DOCKER_PUBLISHER_ENV")")"; else docker_publisher_content="$(docker_publisher_env_content)"; fi
+  if [[ -f "$AI_USAGE_ENV" ]]; then ai_usage_content="$(migrate_ai_usage_publisher_env_content "$(cat "$AI_USAGE_ENV")")"; else ai_usage_content="$(ai_usage_publisher_env_content)"; fi
   if env_content_has_docker_bridge "$collector_content"; then docker_active=1; fi
   validate_release_dir "$release_dir"
   validate_api_env_content "$api_content" 0
   validate_collector_env_content "$collector_content" 0
   validate_publisher_env_content "$publisher_content" 0
   validate_docker_publisher_env_content "$docker_publisher_content" "$docker_active"
+  validate_ai_usage_env_content "$ai_usage_content" 0
   validate_integration_dropin "$collector_content"
   info "configuration validation passed"
 }
@@ -1825,7 +2521,7 @@ do_install() {
   require_root
   validate_deploy_paths
   validate_service_config
-  local release_dir api_content collector_content publisher_content docker_publisher_content docker_active=0 source_release=""
+  local release_dir api_content collector_content publisher_content docker_publisher_content ai_usage_content ai_usage_publisher_uid docker_active=0 source_release=""
   if [[ "$SOURCE_ROOT_SET" -eq 1 ]]; then
     source_release="$(resolve_source_release "$SOURCE_ROOT")"
     validate_release_structure "$source_release"
@@ -1841,15 +2537,24 @@ do_install() {
   validate_env_path_existing "$COLLECTOR_ENV" "collector environment file"
   validate_env_path_existing "$PUBLISHER_ENV" "publisher environment file"
   validate_env_path_existing "$DOCKER_PUBLISHER_ENV" "Docker publisher environment file"
+  validate_env_path_existing "$AI_USAGE_ENV" "AI usage publisher environment file"
   if [[ -f "$API_ENV" ]]; then api_content="$(cat "$API_ENV")"; else api_content="$(api_env_content)"; fi
   if [[ -f "$COLLECTOR_ENV" ]]; then collector_content="$(cat "$COLLECTOR_ENV")"; else collector_content="$(collector_env_content)"; fi
   if [[ -f "$PUBLISHER_ENV" ]]; then publisher_content="$(migrate_publisher_env_content "$(cat "$PUBLISHER_ENV")")"; else publisher_content="$(publisher_env_content)"; fi
   if [[ -f "$DOCKER_PUBLISHER_ENV" ]]; then docker_publisher_content="$(migrate_docker_publisher_env_content "$(cat "$DOCKER_PUBLISHER_ENV")")"; else docker_publisher_content="$(docker_publisher_env_content)"; fi
+  if [[ -f "$AI_USAGE_ENV" ]]; then ai_usage_content="$(migrate_ai_usage_publisher_env_content "$(cat "$AI_USAGE_ENV")")"; else ai_usage_content="$(ai_usage_publisher_env_content)"; fi
+  if ai_usage_env_enabled "$ai_usage_content"; then
+    ai_usage_publisher_uid="$(id -u "$AI_USAGE_PUBLISHER_USER" 2>/dev/null || id -u "$HUMAN_USER" 2>/dev/null || echo 1000)"
+    collector_content="$(collector_env_with_ai_usage_bridge "$collector_content" "$ai_usage_publisher_uid")"
+  else
+    collector_content="$(collector_env_without_ai_usage_bridge "$collector_content")"
+  fi
   if env_content_has_docker_bridge "$collector_content"; then docker_active=1; fi
   validate_api_env_content "$api_content" 0
   validate_collector_env_content "$collector_content" 0
   validate_publisher_env_content "$publisher_content" 0
   validate_docker_publisher_env_content "$docker_publisher_content" 0
+  validate_ai_usage_env_content "$ai_usage_content" 0
   validate_integration_dropin "$collector_content"
   validate_existing_unit_paths
   validate_unit_templates
@@ -1879,10 +2584,14 @@ do_install() {
   ensure_group "$AGENT_GROUP"
   ensure_group "$WORKSPACE_METADATA_GROUP"
   ensure_group "$DOCKER_BRIDGE_GROUP"
+  ensure_group "$AI_USAGE_GROUP"
+  ensure_group "$AI_USAGE_LOCAL_GROUP"
+  ensure_group "$AI_USAGE_CREDENTIAL_GROUP"
   ensure_group "$API_USER"
   ensure_user "$COLLECTOR_USER" "$SOCKET_GROUP"
   ensure_user "$API_USER" "$API_USER"
   ensure_user "$DOCKER_PUBLISHER_USER" "$DOCKER_BRIDGE_GROUP"
+  ensure_user "$AI_USAGE_PUBLISHER_USER" "$AI_USAGE_GROUP"
   run_or_print usermod -g "$SOCKET_GROUP" "$COLLECTOR_USER"
   run_or_print usermod -aG "$SOCKET_GROUP" "$API_USER"
   run_or_print usermod -aG "$WORKSPACE_METADATA_GROUP" "$COLLECTOR_USER"
@@ -1891,16 +2600,28 @@ do_install() {
     TX_CREATED_WORKSPACE_METADATA_DIR=1
   fi
   run_or_print install -d -m 0750 -o "$PUBLISHER_USER" -g "$WORKSPACE_METADATA_GROUP" "$WORKSPACE_METADATA_DIR"
+  if [[ ! -e "$AI_USAGE_METADATA_DIR" && ! -L "$AI_USAGE_METADATA_DIR" ]]; then
+    TX_CREATED_AI_USAGE_METADATA_DIR=1
+    run_or_print install -d -m 0750 -o "$AI_USAGE_PUBLISHER_USER" -g "$AI_USAGE_GROUP" "$AI_USAGE_METADATA_DIR"
+  fi
+  if [[ ! -e "$AI_USAGE_CREDENTIAL_DIR" && ! -L "$AI_USAGE_CREDENTIAL_DIR" ]]; then
+    TX_CREATED_AI_USAGE_CREDENTIAL_DIR=1
+  fi
+  run_or_print install -d -m 0700 -o 0 -g 0 "$AI_USAGE_CREDENTIAL_DIR"
   install_env_file_if_missing "$API_ENV" "$api_content"
   install_env_file_if_missing "$COLLECTOR_ENV" "$collector_content"
   install_env_file_if_missing "$PUBLISHER_ENV" "$publisher_content"
   install_env_file_if_missing "$DOCKER_PUBLISHER_ENV" "$docker_publisher_content"
+  install_env_file_if_missing "$AI_USAGE_ENV" "$ai_usage_content"
   activate_release "$release_dir"
   install_units
   if [[ "$NO_START" -ne 1 && "$DRY_RUN" -ne 1 ]]; then
     command -v systemctl >/dev/null 2>&1 || fail "systemctl is required to enable services"
     systemctl daemon-reload
     systemctl enable --now moto-dev-center-collector.service moto-dev-center-api.service moto-dev-center-workspace-publisher.service
+    if ai_usage_env_enabled "$ai_usage_content"; then
+      systemctl enable --now moto-dev-center-ai-usage-publisher.service
+    fi
   elif [[ "$DRY_RUN" -eq 1 ]]; then
     if [[ "$NO_START" -eq 1 ]]; then
       info "[dry-run] --no-start: skip systemctl daemon-reload/enable/start"
@@ -1921,13 +2642,14 @@ do_upgrade() {
   require_root
   validate_deploy_paths
   validate_service_config
-  local release_dir source_release="" api_content collector_content publisher_content docker_publisher_content docker_active=0
+  local release_dir source_release="" api_content collector_content publisher_content docker_publisher_content ai_usage_content ai_usage_publisher_uid docker_active=0
   [[ -f "$API_ENV" ]] || fail "not installed: missing $API_ENV"
   [[ -f "$COLLECTOR_ENV" ]] || fail "not installed: missing $COLLECTOR_ENV"
   validate_env_path_existing "$API_ENV" "API environment file"
   validate_env_path_existing "$COLLECTOR_ENV" "collector environment file"
   validate_env_path_existing "$PUBLISHER_ENV" "publisher environment file"
   validate_env_path_existing "$DOCKER_PUBLISHER_ENV" "Docker publisher environment file"
+  validate_env_path_existing "$AI_USAGE_ENV" "AI usage publisher environment file"
   if [[ "$SOURCE_ROOT_SET" -eq 1 ]]; then
     source_release="$(resolve_source_release "$SOURCE_ROOT")"
     validate_release_structure "$source_release"
@@ -1943,11 +2665,19 @@ do_upgrade() {
   collector_content="$(migrate_collector_env_content "$(cat "$COLLECTOR_ENV")")"
   if [[ -f "$PUBLISHER_ENV" ]]; then publisher_content="$(migrate_publisher_env_content "$(cat "$PUBLISHER_ENV")")"; else publisher_content="$(publisher_env_content)"; fi
   if [[ -f "$DOCKER_PUBLISHER_ENV" ]]; then docker_publisher_content="$(migrate_docker_publisher_env_content "$(cat "$DOCKER_PUBLISHER_ENV")")"; else docker_publisher_content="$(docker_publisher_env_content)"; fi
+  if [[ -f "$AI_USAGE_ENV" ]]; then ai_usage_content="$(migrate_ai_usage_publisher_env_content "$(cat "$AI_USAGE_ENV")")"; else ai_usage_content="$(ai_usage_publisher_env_content)"; fi
+  if ai_usage_env_enabled "$ai_usage_content"; then
+    ai_usage_publisher_uid="$(id -u "$AI_USAGE_PUBLISHER_USER" 2>/dev/null || id -u "$HUMAN_USER" 2>/dev/null || echo 1000)"
+    collector_content="$(collector_env_with_ai_usage_bridge "$collector_content" "$ai_usage_publisher_uid")"
+  else
+    collector_content="$(collector_env_without_ai_usage_bridge "$collector_content")"
+  fi
   if env_content_has_docker_bridge "$collector_content"; then docker_active=1; fi
   validate_api_env_content "$api_content" 0
   validate_collector_env_content "$collector_content" 0
   validate_publisher_env_content "$publisher_content" 0
   validate_docker_publisher_env_content "$docker_publisher_content" 0
+  validate_ai_usage_env_content "$ai_usage_content" 0
   validate_integration_dropin "$collector_content"
   validate_existing_unit_paths
   validate_unit_templates
@@ -1977,7 +2707,11 @@ do_upgrade() {
   validate_release_dir "$release_dir"
   ensure_group "$WORKSPACE_METADATA_GROUP"
   ensure_group "$DOCKER_BRIDGE_GROUP"
+  ensure_group "$AI_USAGE_GROUP"
+  ensure_group "$AI_USAGE_LOCAL_GROUP"
+  ensure_group "$AI_USAGE_CREDENTIAL_GROUP"
   ensure_user "$DOCKER_PUBLISHER_USER" "$DOCKER_BRIDGE_GROUP"
+  ensure_user "$AI_USAGE_PUBLISHER_USER" "$AI_USAGE_GROUP"
   run_or_print usermod -aG "$WORKSPACE_METADATA_GROUP" "$COLLECTOR_USER"
   if id -nG "$COLLECTOR_USER" 2>/dev/null | tr ' ' '\n' | grep -Fxq "$AGENT_GROUP"; then
     run_or_print usermod -rG "$AGENT_GROUP" "$COLLECTOR_USER" || true
@@ -1986,10 +2720,19 @@ do_upgrade() {
     TX_CREATED_WORKSPACE_METADATA_DIR=1
   fi
   install -d -m 0750 -o "$PUBLISHER_USER" -g "$WORKSPACE_METADATA_GROUP" "$WORKSPACE_METADATA_DIR"
+  if [[ ! -e "$AI_USAGE_METADATA_DIR" && ! -L "$AI_USAGE_METADATA_DIR" ]]; then
+    TX_CREATED_AI_USAGE_METADATA_DIR=1
+    install -d -m 0750 -o "$AI_USAGE_PUBLISHER_USER" -g "$AI_USAGE_GROUP" "$AI_USAGE_METADATA_DIR"
+  fi
+  if [[ ! -e "$AI_USAGE_CREDENTIAL_DIR" && ! -L "$AI_USAGE_CREDENTIAL_DIR" ]]; then
+    TX_CREATED_AI_USAGE_CREDENTIAL_DIR=1
+  fi
+  install -d -m 0700 -o 0 -g 0 "$AI_USAGE_CREDENTIAL_DIR"
   # Bridge/isolation keys are added additively while preserving existing operator keys.
   write_root_env_file "$COLLECTOR_ENV" "$collector_content" "collector environment file"
   write_root_env_file "$PUBLISHER_ENV" "$publisher_content" "publisher environment file"
   write_root_env_file "$DOCKER_PUBLISHER_ENV" "$docker_publisher_content" "Docker publisher environment file"
+  write_root_env_file "$AI_USAGE_ENV" "$ai_usage_content" "AI usage publisher environment file"
   # Validate all rendered units against the staged release before touching current.
   validate_units_for_release "$release_dir"
   activate_release "$release_dir"
@@ -1999,12 +2742,22 @@ do_upgrade() {
     TX_SERVICE_STATE_MODIFIED=1
     systemctl daemon-reload
     if [[ "$TX_PREV_COLLECTOR_ENABLED" -eq 1 && "$TX_PREV_API_ENABLED" -eq 1 ]]; then
+      mark_service_modified publisher
       systemctl enable moto-dev-center-workspace-publisher.service
     fi
     if [[ "$docker_active" -eq 1 ]]; then
+      mark_service_modified docker_publisher
       systemctl enable moto-dev-center-docker-publisher.service
       systemctl restart moto-dev-center-docker-publisher.service
     fi
+    if ai_usage_env_enabled "$ai_usage_content"; then
+      mark_service_modified ai_usage
+      systemctl enable moto-dev-center-ai-usage-publisher.service
+      systemctl restart moto-dev-center-ai-usage-publisher.service
+    fi
+    mark_service_modified collector
+    mark_service_modified api
+    mark_service_modified publisher
     systemctl restart moto-dev-center-collector.service moto-dev-center-api.service moto-dev-center-workspace-publisher.service
   fi
   mark_install_tx_success
@@ -2030,15 +2783,16 @@ do_rollback() {
     done < <(find "$DEPLOY_ROOT/releases" -mindepth 1 -maxdepth 1 -type d ! -name '.*' -printf '%T@ %f\n' 2>/dev/null | sort -rn | awk '{print $2}')
   fi
   [[ -n "$target" && -d "$target" ]] || fail "no retained rollback release found"
-  local target_has_publisher=0 target_has_docker_publisher=0
+  local target_has_publisher=0 target_has_docker_publisher=0 target_has_ai_usage_publisher=0
   if [[ -x "$target/bin/moto-workspace-publisher" ]]; then target_has_publisher=1; fi
   if [[ -x "$target/bin/moto-docker-publisher" ]]; then target_has_docker_publisher=1; fi
-  if [[ "$target_has_publisher" -eq 1 && "$target_has_docker_publisher" -eq 1 ]]; then
+  if [[ -x "$target/bin/moto-ai-usage-publisher" ]]; then target_has_ai_usage_publisher=1; fi
+  if [[ "$target_has_publisher" -eq 1 && "$target_has_docker_publisher" -eq 1 && "$target_has_ai_usage_publisher" -eq 1 ]]; then
     validate_release_dir "$target"
   else
     validate_release_dir "$target" 1
   fi
-  local api_content collector_content publisher_content docker_publisher_content
+  local api_content collector_content publisher_content docker_publisher_content ai_usage_content
   local collector_validation_content current_docker_active=0 collector_disable_content
   [[ -f "$API_ENV" ]] && api_content="$(cat "$API_ENV")" || api_content="$(api_env_content)"
   [[ -f "$COLLECTOR_ENV" ]] && collector_content="$(cat "$COLLECTOR_ENV")" || collector_content="$(collector_env_content)"
@@ -2053,34 +2807,55 @@ do_rollback() {
   if [[ "$target_has_docker_publisher" -eq 0 ]]; then
     collector_validation_content="$collector_disable_content"
   fi
+  if [[ "$target_has_ai_usage_publisher" -eq 0 ]]; then
+    collector_validation_content="$(collector_env_without_ai_usage_bridge "$collector_validation_content")"
+    collector_disable_content="$(collector_env_without_ai_usage_bridge "$collector_disable_content")"
+  fi
   if [[ -f "$PUBLISHER_ENV" ]]; then publisher_content="$(cat "$PUBLISHER_ENV")"; else publisher_content="$(publisher_env_content)"; fi
   if [[ -f "$DOCKER_PUBLISHER_ENV" ]]; then docker_publisher_content="$(migrate_docker_publisher_env_content "$(cat "$DOCKER_PUBLISHER_ENV")")"; else docker_publisher_content="$(docker_publisher_env_content)"; fi
+  if [[ -f "$AI_USAGE_ENV" ]]; then ai_usage_content="$(migrate_ai_usage_publisher_env_content "$(cat "$AI_USAGE_ENV")")"; else ai_usage_content="$(ai_usage_publisher_env_content)"; fi
+  if [[ "$target_has_ai_usage_publisher" -eq 0 ]]; then
+    ai_usage_content="$(replace_env_key "$ai_usage_content" MOTO_AI_USAGE_OPENCODE_ENABLED false)"
+    ai_usage_content="$(replace_env_key "$ai_usage_content" MOTO_AI_USAGE_CODEX_ENABLED false)"
+    ai_usage_content="$(replace_env_key "$ai_usage_content" MOTO_AI_USAGE_LOCAL_ENABLED false)"
+  fi
   validate_api_env_content "$api_content" 0
   validate_collector_env_content "$collector_validation_content" 0
   if [[ "$target_has_publisher" -eq 1 ]]; then
     validate_publisher_env_content "$publisher_content" 0
   fi
+  validate_ai_usage_env_content "$ai_usage_content" 0
   if [[ "$target_has_docker_publisher" -eq 1 && "$current_docker_active" -eq 1 ]]; then
     validate_docker_publisher_env_content "$docker_publisher_content" 0
   fi
-  if [[ "$target_has_publisher" -eq 0 ]] || [[ "$target_has_docker_publisher" -eq 0 && "$current_docker_active" -eq 1 ]]; then
+  if [[ "$target_has_publisher" -eq 0 ]] || [[ "$target_has_docker_publisher" -eq 0 && "$current_docker_active" -eq 1 ]] || [[ "$target_has_ai_usage_publisher" -eq 0 ]]; then
     if [[ "$DRY_RUN" -eq 1 ]]; then
       [[ "$target_has_publisher" -eq 0 ]] && info "[dry-run] stop and disable moto-dev-center-workspace-publisher.service for legacy system-only release"
       [[ "$target_has_docker_publisher" -eq 0 && "$current_docker_active" -eq 1 ]] && info "[dry-run] stop and disable moto-dev-center-docker-publisher.service and remove collector Docker bridge additions for legacy Docker-disabled release"
+      [[ "$target_has_ai_usage_publisher" -eq 0 ]] && info "[dry-run] stop and disable moto-dev-center-ai-usage-publisher.service for release without AI usage publisher; preserve state/credentials"
     elif [[ "$NO_START" -eq 1 ]]; then
       [[ "$target_has_publisher" -eq 0 ]] && info "no-start: skipping workspace publisher stop/disable for legacy rollback"
       [[ "$target_has_docker_publisher" -eq 0 && "$current_docker_active" -eq 1 ]] && info "no-start: skipping Docker publisher stop/disable for legacy rollback"
+      [[ "$target_has_ai_usage_publisher" -eq 0 ]] && info "no-start: skipping AI usage publisher stop/disable for legacy rollback"
     else
       if command -v systemctl >/dev/null 2>&1; then
         [[ "$target_has_publisher" -eq 0 ]] && systemctl disable --now moto-dev-center-workspace-publisher.service 2>/dev/null || true
         [[ "$target_has_docker_publisher" -eq 0 && "$current_docker_active" -eq 1 ]] && systemctl disable --now moto-dev-center-docker-publisher.service 2>/dev/null || true
+        [[ "$target_has_ai_usage_publisher" -eq 0 ]] && systemctl disable --now moto-dev-center-ai-usage-publisher.service 2>/dev/null || true
       fi
     fi
   fi
   activate_release "$target"
-  if [[ "$DRY_RUN" -ne 1 && "$target_has_docker_publisher" -eq 0 && "$current_docker_active" -eq 1 ]]; then
+  if [[ "$DRY_RUN" -ne 1 && "$target_has_ai_usage_publisher" -eq 0 ]]; then
+    write_root_env_file "$AI_USAGE_ENV" "$ai_usage_content" "AI usage publisher environment file"
+  fi
+  if [[ "$DRY_RUN" -ne 1 && ( ( "$target_has_docker_publisher" -eq 0 && "$current_docker_active" -eq 1 ) || "$target_has_ai_usage_publisher" -eq 0 ) ]]; then
     write_root_env_file "$COLLECTOR_ENV" "$collector_disable_content" "collector environment file"
-    reinstall_collector_unit_only
+    if [[ "$target_has_ai_usage_publisher" -eq 0 ]]; then
+      reinstall_ai_usage_units
+    else
+      reinstall_collector_unit_only
+    fi
   fi
   if [[ "$NO_START" -ne 1 ]]; then
     if [[ "$DRY_RUN" -eq 1 ]]; then
@@ -2102,7 +2877,13 @@ do_rollback() {
       if [[ "$target_has_docker_publisher" -eq 1 && "$current_docker_active" -eq 1 ]]; then
         systemctl restart moto-dev-center-docker-publisher.service
       fi
+      if [[ "$target_has_ai_usage_publisher" -eq 1 ]] && ai_usage_env_enabled "$ai_usage_content"; then
+        systemctl restart moto-dev-center-ai-usage-publisher.service
+      fi
     fi
+  fi
+  if [[ "$target_has_ai_usage_publisher" -eq 0 ]]; then
+    info "AI usage publisher disabled for rollback target; AI usage state/credentials preserved and unavailable/disabled"
   fi
   if [[ "$target_has_publisher" -eq 0 ]]; then
     info "rollback complete to $(basename -- "$target") (legacy system-only release; workspace publisher disabled, workspace metadata unavailable)"
@@ -2135,6 +2916,26 @@ reinstall_collector_unit_only() {
   rm -rf -- "$tmp_dir"
 }
 
+collector_env_with_ai_usage_bridge() {
+  local content="$1" publisher_uid="$2"
+  content="$(replace_env_key "$content" MOTO_AI_USAGE_METADATA_DIR "$AI_USAGE_METADATA_DIR")"
+  content="$(replace_env_key "$content" MOTO_AI_USAGE_METADATA_GROUP "$AI_USAGE_GROUP")"
+  content="$(replace_env_key "$content" MOTO_AI_USAGE_METADATA_OWNER_UID "$publisher_uid")"
+  content="$(replace_env_key "$content" MOTO_AI_USAGE_METADATA_STALE_AFTER_SECS "30")"
+  content="$(replace_env_key "$content" MOTO_AI_USAGE_METADATA_MAX_FILE_BYTES "262144")"
+  printf '%s\n' "$content"
+}
+
+collector_env_without_ai_usage_bridge() {
+  local content="$1"
+  content="$(replace_env_key "$content" MOTO_AI_USAGE_METADATA_DIR "")"
+  content="$(replace_env_key "$content" MOTO_AI_USAGE_METADATA_GROUP "")"
+  content="$(replace_env_key "$content" MOTO_AI_USAGE_METADATA_OWNER_UID "")"
+  content="$(replace_env_key "$content" MOTO_AI_USAGE_METADATA_STALE_AFTER_SECS "30")"
+  content="$(replace_env_key "$content" MOTO_AI_USAGE_METADATA_MAX_FILE_BYTES "262144")"
+  printf '%s\n' "$content"
+}
+
 collector_env_with_docker_bridge() {
   local content="$1" publisher_uid="$2"
   content="$(replace_env_key "$content" MOTO_DOCKER_ENABLED false)"
@@ -2156,7 +2957,7 @@ collector_env_without_docker_bridge() {
 }
 
 configure_docker_monitoring() {
-  local release_dir api_content collector_content publisher_content docker_publisher_content
+  local release_dir api_content collector_content publisher_content docker_publisher_content ai_usage_content
   local publisher_uid collector_new
   release_dir="$(resolve_requested_release)"
   [[ -x "$release_dir/bin/moto-docker-publisher" ]] || fail "current release lacks moto-docker-publisher binary"
@@ -2164,10 +2965,12 @@ configure_docker_monitoring() {
   [[ -f "$API_ENV" && ! -L "$API_ENV" ]] || fail "API env is not installed: $API_ENV"
   validate_env_path_existing "$COLLECTOR_ENV" "collector environment file"
   validate_env_path_existing "$DOCKER_PUBLISHER_ENV" "Docker publisher environment file"
+  validate_env_path_existing "$AI_USAGE_ENV" "AI usage publisher environment file"
   api_content="$(cat "$API_ENV")"
   collector_content="$(cat "$COLLECTOR_ENV")"
   if [[ -f "$PUBLISHER_ENV" ]]; then publisher_content="$(cat "$PUBLISHER_ENV")"; else publisher_content="$(publisher_env_content)"; fi
   if [[ -f "$DOCKER_PUBLISHER_ENV" ]]; then docker_publisher_content="$(migrate_docker_publisher_env_content "$(cat "$DOCKER_PUBLISHER_ENV")")"; else docker_publisher_content="$(docker_publisher_env_content)"; fi
+  if [[ -f "$AI_USAGE_ENV" ]]; then ai_usage_content="$(cat "$AI_USAGE_ENV")"; else ai_usage_content="$(ai_usage_publisher_env_content)"; fi
   publisher_uid="$(id -u "$DOCKER_PUBLISHER_USER" 2>/dev/null || true)"
   [[ "$publisher_uid" =~ ^[0-9]+$ && "$publisher_uid" != "0" ]] || publisher_uid="1000"
   collector_new="$(collector_env_with_docker_bridge "$collector_content" "$publisher_uid")"
@@ -2175,6 +2978,7 @@ configure_docker_monitoring() {
   validate_collector_env_content "$collector_new" 0
   validate_publisher_env_content "$publisher_content" 0
   validate_docker_publisher_env_content "$docker_publisher_content" 0
+  validate_ai_usage_env_content "$ai_usage_content" 0
 
   if [[ "$DRY_RUN" -eq 1 ]]; then
     info "[dry-run] validate Docker publisher account $DOCKER_PUBLISHER_USER, bridge group $DOCKER_BRIDGE_GROUP, and bridge directory $DOCKER_BRIDGE_DIR (0750)"
@@ -2234,9 +3038,538 @@ disable_docker_monitoring() {
   info "Docker monitoring disabled; publisher stopped/disabled and collector bridge removed"
 }
 
+deploy_proc_root() {
+  if [[ -n "${MOTO_DEPLOY_TEST_NONROOT_ROOT:-}" ]]; then
+    printf '%s/proc' "$MOTO_DEPLOY_TEST_NONROOT_ROOT"
+  else
+    printf '/proc'
+  fi
+}
+
+decode_systemd_escape() {
+  local value="$1" index="$2" next char hex decoded
+  next=$((index + 1))
+  if (( next >= ${#value} )); then
+    DECODE_RESULT='\'
+    DECODE_NEXT_INDEX=$next
+    return 0
+  fi
+  char="${value:next:1}"
+  case "$char" in
+    n) DECODE_RESULT=$'\n'; DECODE_NEXT_INDEX=$((next + 1)) ;;
+    r) DECODE_RESULT=$'\r'; DECODE_NEXT_INDEX=$((next + 1)) ;;
+    t) DECODE_RESULT=$'\t'; DECODE_NEXT_INDEX=$((next + 1)) ;;
+    s) DECODE_RESULT=' '; DECODE_NEXT_INDEX=$((next + 1)) ;;
+    x)
+      hex="${value:next+1:2}"
+      if [[ "$hex" =~ ^[0-9A-Fa-f]{2}$ ]]; then
+        printf -v decoded '%b' "\\x${hex}"
+        DECODE_RESULT="$decoded"
+        DECODE_NEXT_INDEX=$((next + 3))
+      else
+        DECODE_RESULT='x'
+        DECODE_NEXT_INDEX=$((next + 1))
+      fi
+      ;;
+    *) DECODE_RESULT="$char"; DECODE_NEXT_INDEX=$((next + 1)) ;;
+  esac
+}
+
+parse_systemd_environment_content() {
+  local content="$1" line logical="" raw
+  local -a logical_lines=()
+  declare -gA SYS_ENV=()
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    logical+="$line"
+    local trailing_slashes=0 len i
+    len=${#logical}
+    i=$len
+    while (( i > 0 )) && [[ "${logical:i-1:1}" == '\' ]]; do
+      trailing_slashes=$((trailing_slashes + 1))
+      i=$((i - 1))
+    done
+    if (( trailing_slashes % 2 == 1 )); then
+      logical="${logical%\\}"
+    else
+      logical_lines+=("$logical")
+      logical=""
+    fi
+  done <<<"$content"
+  if [[ -n "$logical" ]]; then
+    logical_lines+=("$logical")
+  fi
+  for raw in "${logical_lines[@]}"; do
+    local trimmed="${raw#"${raw%%[![:space:]]*}"}"
+    [[ -z "$trimmed" || "$trimmed" == \#* || "$trimmed" == \;* ]] && continue
+    [[ "$trimmed" == *=* ]] || fail "saved AI usage environment file contains an invalid assignment line"
+    local key="${trimmed%%=*}"
+    key="${key%"${key##*[![:space:]]}"}"
+    [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || fail "saved AI usage environment file contains an invalid variable name"
+    local value="${trimmed#*=}"
+    local out="" quote="" ch pending_space=0 j=0 vlen
+    vlen=${#value}
+    while (( j < vlen )) && [[ "${value:j:1}" == [[:space:]] ]]; do
+      j=$((j + 1))
+    done
+    while (( j < vlen )); do
+      ch="${value:j:1}"
+      if [[ -z "$quote" ]]; then
+        case "$ch" in
+          ' '|$'\t')
+            pending_space=1
+            j=$((j + 1))
+            ;;
+          '"')
+            if (( pending_space == 1 )); then out+=' '; pending_space=0; fi
+            quote="double"
+            j=$((j + 1))
+            ;;
+          "'")
+            if (( pending_space == 1 )); then out+=' '; pending_space=0; fi
+            quote="single"
+            j=$((j + 1))
+            ;;
+          '\')
+            if (( pending_space == 1 )); then out+=' '; pending_space=0; fi
+            decode_systemd_escape "$value" "$j"
+            out+="$DECODE_RESULT"
+            j=$DECODE_NEXT_INDEX
+            ;;
+          *)
+            if (( pending_space == 1 )); then out+=' '; pending_space=0; fi
+            out+="$ch"
+            j=$((j + 1))
+            ;;
+        esac
+      elif [[ "$quote" == "single" ]]; then
+        if [[ "$ch" == "'" ]]; then
+          quote=""
+        else
+          out+="$ch"
+        fi
+        j=$((j + 1))
+      else
+        case "$ch" in
+          '"')
+            quote=""
+            j=$((j + 1))
+            ;;
+          '\')
+            decode_systemd_escape "$value" "$j"
+            out+="$DECODE_RESULT"
+            j=$DECODE_NEXT_INDEX
+            ;;
+          *)
+            out+="$ch"
+            j=$((j + 1))
+            ;;
+        esac
+      fi
+    done
+    [[ -z "$quote" ]] || fail "saved AI usage environment file contains an unterminated quote"
+    SYS_ENV["$key"]="$out"
+  done
+}
+
+resolve_service_main_pid() {
+  local unit="$1" pid
+  pid="$(systemctl show -p MainPID --value "$unit" 2>/dev/null || true)"
+  pid="$(tr -d '[:space:]' <<<"$pid")"
+  [[ "$pid" =~ ^[0-9]+$ && "$pid" -ne 0 ]] || return 1
+  printf '%s' "$pid"
+}
+
+pid_matches_service() {
+  local unit="$1" pid="$2" proc_root="$3" current
+  current="$(resolve_service_main_pid "$unit" || true)"
+  [[ "$current" == "$pid" ]] || return 1
+  systemctl is-active --quiet "$unit" 2>/dev/null || return 1
+  local cgroup_path="$proc_root/$pid/cgroup"
+  if [[ -f "$cgroup_path" && ! -L "$cgroup_path" ]]; then
+    grep -Fq "$unit" "$cgroup_path" 2>/dev/null || return 1
+  elif [[ "$proc_root" == "/proc" ]]; then
+    return 1
+  fi
+  return 0
+}
+
+read_process_environment() {
+  local proc_root="$1" pid="$2" environ_path="$proc_root/$pid/environ" entry key value total=0
+  declare -gA ACTUAL_ENV=()
+  READ_ENV_STATUS=""
+  READ_ENV_ENTRIES=0
+  if [[ ! -f "$environ_path" || -L "$environ_path" ]]; then
+    READ_ENV_STATUS="unreadable"
+    return 0
+  fi
+  if ! { exec 9<"$environ_path"; } 2>/dev/null; then
+    READ_ENV_STATUS="unreadable"
+    return 0
+  fi
+  while IFS= read -r -d '' entry <&9 || [[ -n "$entry" ]]; do
+    total=$((total + 1))
+    if [[ "$entry" == *=* ]]; then
+      key="${entry%%=*}"
+      value="${entry#*=}"
+      ACTUAL_ENV["$key"]="$value"
+    fi
+    entry=""
+  done <&9
+  exec 9<&-
+  READ_ENV_ENTRIES=$total
+  if (( total == 0 )); then
+    READ_ENV_STATUS="empty"
+  else
+    READ_ENV_STATUS="ok"
+  fi
+}
+
+verify_ai_usage_effective_config() {
+  local active="$1" content="$2"
+  local unit="moto-dev-center-ai-usage-publisher.service"
+  local proc_root attempts interval attempt pid last_kind="" last_pid="" key
+  local -a bad=()
+  if [[ "$active" -eq 0 ]]; then
+    if systemctl is-enabled --quiet "$unit" 2>/dev/null; then
+      fail "AI usage publisher unit is still enabled after disabling all integrations"
+    fi
+    if systemctl is-active --quiet "$unit" 2>/dev/null; then
+      fail "AI usage publisher unit is still active after disabling all integrations"
+    fi
+    return 0
+  fi
+  parse_systemd_environment_content "$content"
+  declare -A expected_ai=()
+  for key in "${!SYS_ENV[@]}"; do
+    if [[ "$key" == MOTO_AI_USAGE_* ]]; then
+      expected_ai["$key"]="${SYS_ENV[$key]}"
+    fi
+  done
+  attempts="${MOTO_DEPLOY_RUNTIME_VERIFY_ATTEMPTS:-25}"
+  interval="${MOTO_DEPLOY_RUNTIME_VERIFY_INTERVAL_SECS:-0.2}"
+  if [[ ! "$attempts" =~ ^[0-9]+$ || "$attempts" -lt 1 || "$attempts" -gt 100 ]]; then attempts=25; fi
+  if [[ ! "$interval" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then interval="0.2"; fi
+  proc_root="$(deploy_proc_root)"
+  for ((attempt = 1; attempt <= attempts; attempt++)); do
+    bad=()
+    pid=""
+    if ! systemctl is-active --quiet "$unit" 2>/dev/null; then
+      last_kind="inactive"
+      last_pid=""
+    elif ! pid="$(resolve_service_main_pid "$unit")"; then
+      last_kind="unavailable"
+      last_pid=""
+    elif ! pid_matches_service "$unit" "$pid" "$proc_root"; then
+      last_kind="association"
+      last_pid="$pid"
+    else
+      read_process_environment "$proc_root" "$pid"
+      if [[ "$READ_ENV_STATUS" == "unreadable" ]]; then
+        last_kind="unreadable"
+        last_pid="$pid"
+      elif [[ "$READ_ENV_STATUS" == "empty" ]]; then
+        last_kind="empty"
+        last_pid="$pid"
+      elif ! pid_matches_service "$unit" "$pid" "$proc_root"; then
+        last_kind="association"
+        last_pid="$pid"
+      else
+        declare -A compare_keys=()
+        for key in "${!expected_ai[@]}"; do compare_keys["$key"]=1; done
+        local actual_ai_count=0
+        for key in "${!ACTUAL_ENV[@]}"; do
+          if [[ "$key" == MOTO_AI_USAGE_* ]]; then
+            compare_keys["$key"]=1
+            actual_ai_count=$((actual_ai_count + 1))
+          fi
+        done
+        for key in "${!compare_keys[@]}"; do
+          if [[ ! -v "expected_ai[$key]" || ! -v "ACTUAL_ENV[$key]" ]]; then
+            bad+=("$key")
+          elif [[ "${expected_ai[$key]}" != "${ACTUAL_ENV[$key]}" ]]; then
+            bad+=("$key")
+          fi
+        done
+        if (( ${#bad[@]} == 0 )); then
+          return 0
+        fi
+        mapfile -t bad < <(printf '%s\n' "${bad[@]}" | LC_ALL=C sort -u)
+        last_kind="mismatch"
+        last_pid="$pid"
+        if (( actual_ai_count > 0 )); then
+          break
+        fi
+      fi
+    fi
+    if (( attempt < attempts )); then
+      sleep "$interval" 2>/dev/null || true
+    fi
+  done
+  case "$last_kind" in
+    unreadable)
+      fail "AI usage publisher runtime environment is unreadable after activation (MainPID ${last_pid:-unknown})"
+      ;;
+    empty)
+      fail "AI usage publisher runtime environment is empty after activation (MainPID ${last_pid:-unknown})"
+      ;;
+    inactive)
+      fail "AI usage publisher unit is not active after configuration"
+      ;;
+    unavailable)
+      fail "AI usage publisher MainPID is unavailable after configuration"
+      ;;
+    association)
+      fail "AI usage publisher MainPID could not be confirmed as the active service process after configuration (MainPID ${last_pid:-unknown})"
+      ;;
+    mismatch)
+      fail "saved and effective runtime AI usage configuration disagree for key(s): ${bad[*]-unknown}"
+      ;;
+    *)
+      fail "AI usage publisher runtime configuration could not be confirmed after activation"
+      ;;
+  esac
+}
+
+configure_ai_usage() {
+  if [[ "$ENABLE_DOCKER_MONITORING" -eq 1 || "$DISABLE_DOCKER_MONITORING" -eq 1 || "$ENABLE_DOCKER" -eq 1 ]] || [[ "$CONFIG_PROJECT_ROOTS_SET" -eq 1 || "$CONFIG_AGENT_SET" -eq 1 || "$CLEAR_PROJECTS" -eq 1 || "$CLEAR_AGENT" -eq 1 ]]; then
+    fail "cannot combine AI usage configuration with Docker/project/agent bridge options"
+  fi
+  local enabled=0 disabled=0
+  for value in "$ENABLE_AI_USAGE_OPENCODE" "$ENABLE_AI_USAGE_CHATGPT" "$ENABLE_AI_USAGE_LOCAL" "$DISABLE_AI_USAGE_OPENCODE" "$DISABLE_AI_USAGE_CHATGPT" "$DISABLE_AI_USAGE_LOCAL"; do
+    [[ "$value" -eq 1 ]] && enabled=1
+  done
+  [[ "$ENABLE_AI_USAGE_OPENCODE" -eq 1 && "$DISABLE_AI_USAGE_OPENCODE" -eq 1 ]] && fail "cannot combine enable/disable for OpenCode AI usage"
+  [[ "$ENABLE_AI_USAGE_CHATGPT" -eq 1 && "$DISABLE_AI_USAGE_CHATGPT" -eq 1 ]] && fail "cannot combine enable/disable for ChatGPT AI usage"
+  [[ "$ENABLE_AI_USAGE_LOCAL" -eq 1 && "$DISABLE_AI_USAGE_LOCAL" -eq 1 ]] && fail "cannot combine enable/disable for local Pi usage"
+  require_root
+  validate_deploy_paths
+  validate_service_config
+  [[ -f "$AI_USAGE_ENV" && ! -L "$AI_USAGE_ENV" ]] || fail "AI usage publisher env is not installed: $AI_USAGE_ENV"
+  [[ -f "$UNIT_AI_USAGE" && ! -L "$UNIT_AI_USAGE" ]] || fail "AI usage publisher unit is not installed: $UNIT_AI_USAGE"
+  [[ -f "$COLLECTOR_ENV" && ! -L "$COLLECTOR_ENV" ]] || fail "collector env is not installed: $COLLECTOR_ENV"
+  [[ -f "$UNIT_COLLECTOR" && ! -L "$UNIT_COLLECTOR" ]] || fail "collector unit is not installed: $UNIT_COLLECTOR"
+  validate_env_path_existing "$AI_USAGE_ENV" "AI usage publisher environment file"
+  validate_env_path_existing "$COLLECTOR_ENV" "collector environment file"
+  local old_ai_content old_collector_content old_ai_unit old_collector_unit content
+  old_ai_content="$(cat "$AI_USAGE_ENV")"
+  old_collector_content="$(cat "$COLLECTOR_ENV")"
+  old_ai_unit="$(cat "$UNIT_AI_USAGE")"
+  old_collector_unit="$(cat "$UNIT_COLLECTOR")"
+  content="$(migrate_ai_usage_publisher_env_content "$old_ai_content")"
+  if [[ "$ENABLE_AI_USAGE_OPENCODE" -eq 1 ]]; then
+    local cred
+    if [[ -n "$CONFIG_AI_USAGE_CREDENTIAL" ]]; then
+      cred="$CONFIG_AI_USAGE_CREDENTIAL"
+    elif [[ -n "${MOTO_DEPLOY_AI_USAGE_CREDENTIAL_FILE:-}" ]]; then
+      cred="$MOTO_DEPLOY_AI_USAGE_CREDENTIAL_FILE"
+    else
+      cred="$(env_value "$content" MOTO_AI_USAGE_OPENCODE_CREDENTIAL_SOURCE)"
+    fi
+    [[ -n "$cred" ]] || cred="$AI_USAGE_OPENCODE_CREDENTIAL"
+    [[ "$cred" == /* && "$cred" != /home* && "$cred" != /srv/pi* ]] || fail "OpenCode credential file must be absolute outside home and /srv/pi"
+    if path_has_symlink_component "$cred"; then fail "OpenCode credential path must not contain symlinks: $cred"; fi
+    [[ -f "$cred" && ! -L "$cred" ]] || fail "OpenCode credential file is missing or a symlink: $cred"
+    local cred_mode cred_owner cred_group_name cred_source_dir
+    cred_source_dir="$(dirname -- "$cred")"
+    [[ -d "$cred_source_dir" && ! -L "$cred_source_dir" ]] || fail "OpenCode credential source directory is missing or a symlink: $cred_source_dir"
+    [[ "$(stat -c '%a' "$cred_source_dir")" == "700" ]] || fail "OpenCode credential source directory must have mode 0700: $cred_source_dir"
+    if [[ -z "${MOTO_DEPLOY_TEST_NONROOT_ROOT:-}" ]]; then
+      [[ "$(stat -c '%U:%G' "$cred_source_dir")" == "root:root" ]] || fail "OpenCode credential source directory must be owned root:root: $cred_source_dir"
+    else
+      [[ "$(stat -c '%U' "$cred_source_dir")" == "root" || "$(stat -c '%U' "$cred_source_dir")" == "$HUMAN_USER" ]] || fail "OpenCode credential source directory owner must be root or $HUMAN_USER: $cred_source_dir"
+    fi
+    cred_mode="$(stat -c '%a' "$cred")"
+    cred_owner="$(stat -c '%U' "$cred")"
+    [[ "$cred_mode" == "640" || "$cred_mode" == "400" ]] || fail "OpenCode credential file must have restricted mode 0640 or 0400: $cred"
+    if [[ -z "${MOTO_DEPLOY_TEST_NONROOT_ROOT:-}" ]]; then
+      [[ "$cred_owner" == "root" ]] || fail "OpenCode credential source file owner must be root: $cred"
+    else
+      [[ "$cred_owner" == "root" || "$cred_owner" == "$HUMAN_USER" ]] || fail "OpenCode credential file owner must be root or $HUMAN_USER: $cred"
+    fi
+    if [[ "$cred_mode" == "640" ]]; then
+      cred_group_name="$(stat -c '%G' "$cred")"
+      [[ "$cred_group_name" == "$AI_USAGE_CREDENTIAL_GROUP" ]] || fail "OpenCode credential file group must be $AI_USAGE_CREDENTIAL_GROUP: $cred"
+    fi
+    content="$(replace_env_key "$content" MOTO_AI_USAGE_OPENCODE_CREDENTIAL_FILE "$AI_USAGE_OPENCODE_CREDENTIAL_ID")"
+    content="$(replace_env_key "$content" MOTO_AI_USAGE_OPENCODE_CREDENTIAL_SOURCE "$cred")"
+    content="$(replace_env_key "$content" MOTO_AI_USAGE_OPENCODE_ENABLED true)"
+  elif [[ "$DISABLE_AI_USAGE_OPENCODE" -eq 1 ]]; then
+    content="$(replace_env_key "$content" MOTO_AI_USAGE_OPENCODE_ENABLED false)"
+  fi
+  if [[ "$ENABLE_AI_USAGE_CHATGPT" -eq 1 ]]; then
+    local codex_bin
+    codex_bin="$(env_value "$content" MOTO_AI_USAGE_CODEX_BIN)"
+    [[ "$codex_bin" == "$AI_USAGE_CODEX_BIN" ]] || fail "Codex binary path mismatch: $codex_bin"
+    [[ "$codex_bin" == /* && "$codex_bin" != /srv/pi* ]] || fail "Codex binary path must be absolute outside /srv/pi"
+    if path_has_symlink_component "$codex_bin"; then fail "Codex binary path must not contain symlinks: $codex_bin"; fi
+    [[ -x "$codex_bin" && ! -L "$codex_bin" ]] || fail "Codex binary is missing or not executable: $codex_bin (manual prerequisite)"
+    content="$(replace_env_key "$content" MOTO_AI_USAGE_CODEX_ENABLED true)"
+  elif [[ "$DISABLE_AI_USAGE_CHATGPT" -eq 1 ]]; then
+    content="$(replace_env_key "$content" MOTO_AI_USAGE_CODEX_ENABLED false)"
+  fi
+  if [[ "$ENABLE_AI_USAGE_LOCAL" -eq 1 ]]; then
+    local local_dir local_group
+    local_dir="$(env_value "$content" MOTO_AI_USAGE_LOCAL_DIR)"
+    local_group="$(env_value "$content" MOTO_AI_USAGE_LOCAL_GROUP)"
+    [[ "$local_dir" == "$AI_USAGE_LOCAL_DIR" ]] || fail "Local Pi input dir must be $AI_USAGE_LOCAL_DIR"
+    validate_local_input_parent_traversal "$local_dir"
+    if path_has_symlink_component "$local_dir"; then fail "Local Pi input dir must not contain symlinks: $local_dir"; fi
+    [[ -d "$local_dir" && ! -L "$local_dir" ]] || fail "Local Pi input directory must be manually provisioned before enabling: $local_dir"
+    [[ "$(stat -c '%a' "$local_dir")" == "750" ]] || fail "Local Pi input directory must have mode 0750: $local_dir"
+    [[ "$(stat -c '%U' "$local_dir")" == "$HUMAN_USER" ]] || fail "Local Pi input directory must be owned by $HUMAN_USER: $local_dir"
+    [[ "$(stat -c '%G' "$local_dir")" == "$local_group" ]] || fail "Local Pi input directory must belong to group $local_group: $local_dir"
+    content="$(replace_env_key "$content" MOTO_AI_USAGE_LOCAL_ENABLED true)"
+  elif [[ "$DISABLE_AI_USAGE_LOCAL" -eq 1 ]]; then
+    content="$(replace_env_key "$content" MOTO_AI_USAGE_LOCAL_ENABLED false)"
+  fi
+  local active=0
+  if ai_usage_env_enabled "$content"; then active=1; fi
+  validate_ai_usage_env_content "$content" "$active"
+  local ai_publisher_uid collector_content
+  ai_publisher_uid="$(id -u "$AI_USAGE_PUBLISHER_USER" 2>/dev/null || id -u "$HUMAN_USER" 2>/dev/null || echo 1000)"
+  collector_content="$(migrate_collector_env_content "$old_collector_content")"
+  if [[ "$active" -eq 1 ]]; then
+    collector_content="$(collector_env_with_ai_usage_bridge "$collector_content" "$ai_publisher_uid")"
+  else
+    collector_content="$(collector_env_without_ai_usage_bridge "$collector_content")"
+  fi
+  validate_collector_env_content "$collector_content" 0
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    info "[dry-run] update $AI_USAGE_ENV (AI usage provider/local opt-in; active=$active)"
+    info "[dry-run] update $COLLECTOR_ENV (AI usage bridge read-only access active=$active)"
+    info "[dry-run] re-render AI usage publisher and collector units; apply effective runtime config"
+    return 0
+  fi
+
+  local ai_env_changed=0 collector_env_changed=0
+  [[ "$old_ai_content" != "$content" ]] && ai_env_changed=1
+  [[ "$old_collector_content" != "$collector_content" ]] && collector_env_changed=1
+  local metadata_dir_missing=0
+  [[ "$active" -eq 1 && ! -d "$AI_USAGE_METADATA_DIR" ]] && metadata_dir_missing=1
+  local tmp_dir ai_tmp collector_tmp
+  tmp_dir="$(mktemp -d)"
+  ai_tmp="$tmp_dir/moto-dev-center-ai-usage-publisher.service"
+  collector_tmp="$tmp_dir/moto-dev-center-collector.service"
+  local ai_unit_changed=0 collector_unit_changed=0
+  if [[ "$ai_env_changed" -eq 0 && "$collector_env_changed" -eq 0 ]]; then
+    render_unit "$SCRIPT_DIR/../systemd/moto-dev-center-ai-usage-publisher.service" "$ai_tmp"
+    render_unit "$SCRIPT_DIR/../systemd/moto-dev-center-collector.service" "$collector_tmp"
+    cmp -s "$ai_tmp" "$UNIT_AI_USAGE" || ai_unit_changed=1
+    cmp -s "$collector_tmp" "$UNIT_COLLECTOR" || collector_unit_changed=1
+  else
+    # Environment changes require effective runtime update; unit diffs are recomputed after writes.
+    ai_unit_changed=1
+    if [[ "$collector_env_changed" -eq 1 ]]; then collector_unit_changed=1; fi
+  fi
+
+  local publisher_state_change=0
+  if [[ "$NO_START" -ne 1 ]]; then
+    command -v systemctl >/dev/null 2>&1 || fail "systemctl is required to apply AI usage configuration"
+    if [[ "$active" -eq 1 ]]; then
+      if ! systemctl is-enabled --quiet moto-dev-center-ai-usage-publisher.service || ! systemctl is-active --quiet moto-dev-center-ai-usage-publisher.service; then
+        publisher_state_change=1
+      fi
+    else
+      if systemctl is-enabled --quiet moto-dev-center-ai-usage-publisher.service 2>/dev/null || systemctl is-active --quiet moto-dev-center-ai-usage-publisher.service 2>/dev/null; then
+        publisher_state_change=1
+      fi
+    fi
+  fi
+
+  if [[ "$ai_env_changed" -eq 0 && "$collector_env_changed" -eq 0 && "$ai_unit_changed" -eq 0 && "$collector_unit_changed" -eq 0 && "$metadata_dir_missing" -eq 0 && "$publisher_state_change" -eq 0 ]]; then
+    rm -rf -- "$tmp_dir"
+    info "AI usage configuration unchanged; active=$active; no service restart required"
+    return 0
+  fi
+
+  begin_install_tx
+  TX_ROLLBACK_SCOPE="ai_configure"
+  if [[ "$NO_START" -ne 1 ]]; then
+    capture_service_state_for_upgrade
+    TX_SERVICE_STATE_MODIFIED=1
+  fi
+  if [[ "$metadata_dir_missing" -eq 1 ]]; then
+    TX_CREATED_AI_USAGE_METADATA_DIR=1
+    install -d -m 0750 -o "$AI_USAGE_PUBLISHER_USER" -g "$AI_USAGE_GROUP" "$AI_USAGE_METADATA_DIR"
+  fi
+  if [[ "$ai_env_changed" -eq 1 ]]; then
+    TX_MODIFIED_ENV_AI_USAGE=1
+    write_root_env_file "$AI_USAGE_ENV" "$content" "AI usage publisher environment file"
+  fi
+  if [[ "$collector_env_changed" -eq 1 ]]; then
+    TX_MODIFIED_ENV_COLLECTOR=1
+    write_root_env_file "$COLLECTOR_ENV" "$collector_content" "collector environment file"
+  fi
+  render_unit "$SCRIPT_DIR/../systemd/moto-dev-center-ai-usage-publisher.service" "$ai_tmp"
+  render_unit "$SCRIPT_DIR/../systemd/moto-dev-center-collector.service" "$collector_tmp"
+  ai_unit_changed=0
+  collector_unit_changed=0
+  cmp -s "$ai_tmp" "$UNIT_AI_USAGE" || ai_unit_changed=1
+  cmp -s "$collector_tmp" "$UNIT_COLLECTOR" || collector_unit_changed=1
+  if [[ "$ai_unit_changed" -eq 1 ]]; then
+    TX_MODIFIED_UNIT_AI_USAGE=1
+    install -m 0644 -o 0 -g 0 "$ai_tmp" "$UNIT_AI_USAGE"
+  fi
+  if [[ "$collector_unit_changed" -eq 1 ]]; then
+    TX_MODIFIED_UNIT_COLLECTOR=1
+    install -m 0644 -o 0 -g 0 "$collector_tmp" "$UNIT_COLLECTOR"
+  fi
+
+  if [[ "$NO_START" -ne 1 ]]; then
+    systemctl daemon-reload
+    if [[ "$active" -eq 1 ]]; then
+      if ! systemctl is-enabled --quiet moto-dev-center-ai-usage-publisher.service; then
+        mark_service_modified ai_usage
+        systemctl enable moto-dev-center-ai-usage-publisher.service
+      fi
+      if [[ "$ai_env_changed" -eq 1 || "$ai_unit_changed" -eq 1 ]]; then
+        mark_service_modified ai_usage
+        systemctl restart moto-dev-center-ai-usage-publisher.service
+      elif ! systemctl is-active --quiet moto-dev-center-ai-usage-publisher.service; then
+        mark_service_modified ai_usage
+        systemctl start moto-dev-center-ai-usage-publisher.service
+      fi
+    else
+      if systemctl is-enabled --quiet moto-dev-center-ai-usage-publisher.service 2>/dev/null || systemctl is-active --quiet moto-dev-center-ai-usage-publisher.service 2>/dev/null; then
+        mark_service_modified ai_usage
+        systemctl disable --now moto-dev-center-ai-usage-publisher.service
+      fi
+    fi
+    if [[ "$collector_env_changed" -eq 1 || "$collector_unit_changed" -eq 1 ]]; then
+      mark_service_modified collector
+      systemctl restart moto-dev-center-collector.service
+    fi
+    verify_ai_usage_effective_config "$active" "$content"
+  fi
+  mark_install_tx_success
+  rm -rf -- "$tmp_dir"
+  info "AI usage configuration updated: active=$active (opencode=$(env_value "$content" MOTO_AI_USAGE_OPENCODE_ENABLED), chatgpt=$(env_value "$content" MOTO_AI_USAGE_CODEX_ENABLED), local=$(env_value "$content" MOTO_AI_USAGE_LOCAL_ENABLED)); effective runtime verified; state/credentials preserved"
+}
+
+reinstall_ai_usage_units() {
+  local tmp_dir ai_tmp collector_tmp
+  tmp_dir="$(mktemp -d)"
+  ai_tmp="$tmp_dir/moto-dev-center-ai-usage-publisher.service"
+  collector_tmp="$tmp_dir/moto-dev-center-collector.service"
+  render_unit "$SCRIPT_DIR/../systemd/moto-dev-center-ai-usage-publisher.service" "$ai_tmp"
+  render_unit "$SCRIPT_DIR/../systemd/moto-dev-center-collector.service" "$collector_tmp"
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    info "[dry-run] re-render $UNIT_AI_USAGE and $UNIT_COLLECTOR"
+  else
+    install -m 0644 -o 0 -g 0 "$ai_tmp" "$UNIT_AI_USAGE"
+    install -m 0644 -o 0 -g 0 "$collector_tmp" "$UNIT_COLLECTOR"
+  fi
+  rm -rf -- "$tmp_dir"
+}
+
 do_configure() {
   [[ "$SOURCE_ROOT_SET" -eq 0 ]] || fail "--source-root is only supported by install"
   [[ "$ENABLE_DOCKER" -eq 0 ]] || fail "Docker opt-in is not supported via --enable-docker; use --enable-docker-monitoring --accept-docker-socket-risk"
+  if [[ "$ENABLE_AI_USAGE_OPENCODE" -eq 1 || "$DISABLE_AI_USAGE_OPENCODE" -eq 1 || "$ENABLE_AI_USAGE_CHATGPT" -eq 1 || "$DISABLE_AI_USAGE_CHATGPT" -eq 1 || "$ENABLE_AI_USAGE_LOCAL" -eq 1 || "$DISABLE_AI_USAGE_LOCAL" -eq 1 || -n "$CONFIG_AI_USAGE_CREDENTIAL" ]]; then
+    configure_ai_usage
+    return 0
+  fi
   if [[ "$ENABLE_DOCKER_MONITORING" -eq 1 && "$DISABLE_DOCKER_MONITORING" -eq 1 ]]; then
     fail "cannot combine --enable-docker-monitoring and --disable-docker-monitoring"
   fi
@@ -2359,11 +3692,12 @@ do_uninstall() {
     info "[dry-run] stop/disable and remove deployment units only; preserve releases/env/accounts unless explicitly requested"
   else
     if command -v systemctl >/dev/null 2>&1; then
-      systemctl disable --now moto-dev-center-docker-publisher.service moto-dev-center-workspace-publisher.service moto-dev-center-api.service moto-dev-center-collector.service 2>/dev/null || true
+      systemctl disable --now moto-dev-center-ai-usage-publisher.service moto-dev-center-docker-publisher.service moto-dev-center-workspace-publisher.service moto-dev-center-api.service moto-dev-center-collector.service 2>/dev/null || true
     fi
-    rm -f -- "$UNIT_API" "$UNIT_COLLECTOR" "$UNIT_PUBLISHER" "$UNIT_DOCKER_PUBLISHER"
+    rm -f -- "$UNIT_API" "$UNIT_COLLECTOR" "$UNIT_PUBLISHER" "$UNIT_DOCKER_PUBLISHER" "$UNIT_AI_USAGE"
     rmdir "$WORKSPACE_METADATA_DIR" >/dev/null 2>&1 || true
     rmdir "$DOCKER_BRIDGE_DIR" >/dev/null 2>&1 || true
+    rmdir "$AI_USAGE_METADATA_DIR" >/dev/null 2>&1 || true
     if command -v systemctl >/dev/null 2>&1; then systemctl daemon-reload || true; fi
   fi
   if [[ "$PURGE_RELEASE_ROOT" -eq 1 ]]; then
@@ -2377,6 +3711,10 @@ do_uninstall() {
     run_or_print userdel "$API_USER"
     run_or_print userdel "$COLLECTOR_USER"
     run_or_print userdel "$DOCKER_PUBLISHER_USER"
+    run_or_print userdel "$AI_USAGE_PUBLISHER_USER"
+    run_or_print groupdel "$AI_USAGE_LOCAL_GROUP"
+    run_or_print groupdel "$AI_USAGE_CREDENTIAL_GROUP"
+    run_or_print groupdel "$AI_USAGE_GROUP"
     run_or_print groupdel "$API_USER"
     run_or_print groupdel "$SOCKET_GROUP"
     run_or_print groupdel "$AGENT_GROUP"

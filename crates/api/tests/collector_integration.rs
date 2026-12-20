@@ -286,6 +286,8 @@ async fn handle_fake_connection(mut stream: UnixStream, behavior: FakeBehavior) 
                     containers: None,
                     workspace_metadata: None,
                     docker_metadata: None,
+                    ai_usage: None,
+                    ai_usage_metadata: None,
                 },
             };
             write_protocol_response(&mut stream, &response).await;

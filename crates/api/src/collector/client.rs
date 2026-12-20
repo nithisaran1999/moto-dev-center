@@ -7,10 +7,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use moto_dev_center_core::{
-    AgentMonitoringSnapshot, ContainerSnapshot, DockerMetadataStatus, HostSnapshot,
-    MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, OpenSpecSnapshot, PROTOCOL_VERSION,
-    ProjectDiscoverySnapshot, ProtocolErrorCode, ProtocolMethod, ProtocolRequest, ProtocolResponse,
-    ProtocolResult, SystemSnapshot, WorkspaceMetadataStatus,
+    AgentMonitoringSnapshot, AiUsageBridgeFile, AiUsageMetadataStatus, ContainerSnapshot,
+    DockerMetadataStatus, HostSnapshot, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, OpenSpecSnapshot,
+    PROTOCOL_VERSION, ProjectDiscoverySnapshot, ProtocolErrorCode, ProtocolMethod, ProtocolRequest,
+    ProtocolResponse, ProtocolResult, SystemSnapshot, WorkspaceMetadataStatus,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
@@ -73,6 +73,15 @@ pub struct WorkspaceDomainResponse<T> {
     pub snapshot: Option<T>,
     /// Additive workspace publisher/bridge status.
     pub workspace_metadata: Option<WorkspaceMetadataStatus>,
+}
+
+/// AI usage fetch result including dedicated bridge metadata.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AiUsageDomainResponse {
+    /// Published dedicated usage snapshot when available.
+    pub snapshot: Option<AiUsageBridgeFile>,
+    /// Additive AI usage metadata status.
+    pub ai_usage_metadata: Option<AiUsageMetadataStatus>,
 }
 
 /// Container fetch result including additive Docker metadata bridge status.
@@ -214,6 +223,21 @@ impl CollectorClient {
         }
     }
 
+    /// Fetch dedicated hybrid AI usage snapshot and metadata.
+    pub async fn fetch_ai_usage_with_status(
+        &self,
+    ) -> Result<AiUsageDomainResponse, CollectorClientError> {
+        match tokio::time::timeout(
+            self.request_timeout,
+            self.fetch_ai_usage_with_status_inner(),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => Err(CollectorClientError::Timeout),
+        }
+    }
+
     async fn fetch_snapshot_inner(&self) -> Result<HostSnapshot, CollectorClientError> {
         let response = self.request(ProtocolMethod::GetSnapshot).await?;
         match response.result {
@@ -296,6 +320,32 @@ impl CollectorClient {
                 Ok(WorkspaceDomainResponse {
                     snapshot: agents.map(|value| *value),
                     workspace_metadata,
+                })
+            }
+            ProtocolResult::Error { code, message } => {
+                Err(CollectorClientError::Protocol { code, message })
+            }
+        }
+    }
+
+    async fn fetch_ai_usage_with_status_inner(
+        &self,
+    ) -> Result<AiUsageDomainResponse, CollectorClientError> {
+        let response = self.request(ProtocolMethod::GetAiUsage).await?;
+        match response.result {
+            ProtocolResult::Ok {
+                ai_usage,
+                ai_usage_metadata,
+                ..
+            } => {
+                if ai_usage.is_none() && ai_usage_metadata.is_none() {
+                    return Err(CollectorClientError::InvalidResponse(
+                        "protocol response did not include AI usage metadata".to_owned(),
+                    ));
+                }
+                Ok(AiUsageDomainResponse {
+                    snapshot: ai_usage.map(|value| *value),
+                    ai_usage_metadata,
                 })
             }
             ProtocolResult::Error { code, message } => {

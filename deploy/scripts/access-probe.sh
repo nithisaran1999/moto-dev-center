@@ -22,7 +22,7 @@ shift 4
 [[ "$expected_uid" =~ ^[0-9]+$ && "$expected_uid" -ne 0 ]] || fail_probe invalid_expected_uid
 [[ "$expected_gid" =~ ^[0-9]+$ && "$expected_gid" -ne 0 ]] || fail_probe invalid_expected_gid
 case "$mode" in
-  denied-path|socket-denied) ;;
+  denied-path|socket-denied|readable-path) ;;
   *) fail_probe unknown_mode ;;
 esac
 
@@ -89,6 +89,18 @@ if [[ "$mode" == "denied-path" ]]; then
     fi
   done
   printf 'PROBE_CONFIRMED_DENIED\n'
+  exit 0
+fi
+
+if [[ "$mode" == "readable-path" ]]; then
+  [[ $# -gt 0 ]] || fail_probe no_paths
+  for path in "$@"; do
+    if [[ -r "$path" ]]; then
+      printf 'PROBE_CONFIRMED_READABLE\n'
+      exit 0
+    fi
+  done
+  printf 'PROBE_INACCESSIBLE\n'
   exit 0
 fi
 

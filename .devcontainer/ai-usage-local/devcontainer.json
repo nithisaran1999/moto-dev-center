@@ -1,0 +1,65 @@
+{
+  "name": "Moto Dev Center + Local AI Usage (opt-in)",
+  "build": {
+    "dockerfile": "../Dockerfile",
+    "context": ".."
+  },
+  "remoteUser": "vscode",
+  "updateRemoteUserUID": true,
+  "init": true,
+  "shutdownAction": "none",
+  "runArgs": [
+    "--name=dev-moto-dev-center",
+    "--group-add=${localEnv:MOTO_AI_USAGE_LOCAL_GROUP_GID}"
+  ],
+  "workspaceMount": "source=${localWorkspaceFolder},target=${localWorkspaceFolder},type=bind",
+  "workspaceFolder": "${localWorkspaceFolder}",
+  "initializeCommand": "bash \"${localWorkspaceFolder}/scripts/ai-usage-local-host-check.sh\" && install -d -m 700 \"$HOME/.local/state/moto-dev-center/agent-status\"",
+  "mounts": [
+    "source=${localWorkspaceFolder}/../moto-dev-center-worktrees,target=/home/moto/projects/moto-dev-center-worktrees,type=bind",
+    "source=/srv/pi,target=/srv/pi,type=bind,readonly",
+    "source=${localEnv:SSH_AUTH_SOCK},target=/tmp/ssh-auth.sock,type=bind",
+    "source=/home/moto/.local/state/moto-dev-center/agent-status,target=/run/moto-dev-center/agent-status,type=bind",
+    "source=/var/lib/moto-dev-center-ai-usage-local,target=/var/lib/moto-dev-center-ai-usage-local,type=bind"
+  ],
+  "containerEnv": {
+    "SSH_AUTH_SOCK": "/tmp/ssh-auth.sock",
+    "MOTO_AGENT_STATUS_DIR": "/run/moto-dev-center/agent-status",
+    "MOTO_AI_USAGE_DIR": "/var/lib/moto-dev-center-ai-usage-local",
+    "MOTO_AI_USAGE_GROUP": "${localEnv:MOTO_AI_USAGE_LOCAL_GROUP_GID}"
+  },
+  "forwardPorts": [
+    3000,
+    5173
+  ],
+  "portsAttributes": {
+    "3000": {
+      "label": "Rust Backend"
+    },
+    "5173": {
+      "label": "SvelteKit Frontend"
+    }
+  },
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "rust-lang.rust-analyzer",
+        "svelte.svelte-vscode",
+        "bradlc.vscode-tailwindcss",
+        "tamasfe.even-better-toml",
+        "esbenp.prettier-vscode",
+        "GitHub.vscode-pull-request-github"
+      ],
+      "settings": {
+        "editor.formatOnSave": true,
+        "rust-analyzer.check.command": "clippy",
+        "files.watcherExclude": {
+          "**/target/**": true,
+          "**/node_modules/**": true,
+          "**/.svelte-kit/**": true
+        }
+      }
+    }
+  },
+  "postCreateCommand": "just doctor"
+}

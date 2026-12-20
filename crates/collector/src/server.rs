@@ -19,14 +19,14 @@ use tokio::time::timeout;
 
 use crate::agents::AgentMonitoringConfig;
 use crate::config::{
-    DEFAULT_SOCKET_MODE, DockerConfig, PRODUCTION_SOCKET_DIR_MODE, PRODUCTION_SOCKET_MODE,
-    SocketAccessConfig, SystemConfig, WorkspaceMetadataConfig,
+    AiUsageMetadataConfig, DEFAULT_SOCKET_MODE, DockerConfig, PRODUCTION_SOCKET_DIR_MODE,
+    PRODUCTION_SOCKET_MODE, SocketAccessConfig, SystemConfig, WorkspaceMetadataConfig,
 };
 use crate::discovery::ProjectDiscoveryConfig;
 use crate::openspec::OpenSpecCollectionConfig;
 use crate::protocol::{
     ReadLineError, encode_response, log_response,
-    process_request_with_infrastructure_and_workspace, read_bounded_line,
+    process_request_with_infrastructure_workspace_and_ai_usage, read_bounded_line,
 };
 
 /// Default per-connection I/O timeout.
@@ -57,6 +57,8 @@ pub struct ServerConfig {
     pub docker_collection: DockerConfig,
     /// Workspace metadata bridge configuration.
     pub workspace_metadata: WorkspaceMetadataConfig,
+    /// Dedicated AI usage metadata bridge configuration.
+    pub ai_usage_metadata: AiUsageMetadataConfig,
 }
 
 impl ServerConfig {
@@ -74,6 +76,7 @@ impl ServerConfig {
             system_collection: SystemConfig::default(),
             docker_collection: DockerConfig::default(),
             workspace_metadata: WorkspaceMetadataConfig::default(),
+            ai_usage_metadata: AiUsageMetadataConfig::default(),
         }
     }
 
@@ -140,6 +143,13 @@ impl ServerConfig {
     #[must_use]
     pub fn with_workspace_metadata(mut self, workspace_metadata: WorkspaceMetadataConfig) -> Self {
         self.workspace_metadata = workspace_metadata;
+        self
+    }
+
+    /// Configure dedicated AI usage metadata bridge collection.
+    #[must_use]
+    pub fn with_ai_usage_metadata(mut self, ai_usage_metadata: AiUsageMetadataConfig) -> Self {
+        self.ai_usage_metadata = ai_usage_metadata;
         self
     }
 }
@@ -340,6 +350,7 @@ pub struct CollectorServer {
     system_collection: SystemConfig,
     docker_collection: DockerConfig,
     workspace_metadata: WorkspaceMetadataConfig,
+    ai_usage_metadata: AiUsageMetadataConfig,
 }
 
 impl CollectorServer {
@@ -440,6 +451,7 @@ impl CollectorServer {
             system_collection: config.system_collection.clone(),
             docker_collection: config.docker_collection.clone(),
             workspace_metadata: config.workspace_metadata.clone(),
+            ai_usage_metadata: config.ai_usage_metadata.clone(),
         })
     }
 
@@ -465,6 +477,7 @@ impl CollectorServer {
             system_collection,
             docker_collection,
             workspace_metadata,
+            ai_usage_metadata,
         } = self;
         let mut tasks = JoinSet::new();
         let mut shutdown = std::pin::pin!(shutdown);
@@ -487,6 +500,7 @@ impl CollectorServer {
                                 system_collection.clone(),
                                 docker_collection.clone(),
                                 workspace_metadata.clone(),
+                                ai_usage_metadata.clone(),
                             ));
                         }
                         Err(error) => {
@@ -540,6 +554,7 @@ async fn handle_connection(
     system_collection: SystemConfig,
     docker_collection: DockerConfig,
     workspace_metadata: WorkspaceMetadataConfig,
+    ai_usage_metadata: AiUsageMetadataConfig,
 ) {
     match timeout(
         io_timeout,
@@ -551,6 +566,7 @@ async fn handle_connection(
             &system_collection,
             &docker_collection,
             &workspace_metadata,
+            &ai_usage_metadata,
         ),
     )
     .await
@@ -585,6 +601,7 @@ impl fmt::Display for ConnectionError {
 
 impl std::error::Error for ConnectionError {}
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_connection_inner(
     stream: &mut UnixStream,
     project_discovery: &ProjectDiscoveryConfig,
@@ -593,6 +610,7 @@ async fn handle_connection_inner(
     system_collection: &SystemConfig,
     docker_collection: &DockerConfig,
     workspace_metadata: &WorkspaceMetadataConfig,
+    ai_usage_metadata: &AiUsageMetadataConfig,
 ) -> Result<(), ConnectionError> {
     let request_bytes = match read_bounded_line(stream, MAX_REQUEST_BYTES).await {
         Ok(bytes) => bytes,
@@ -614,7 +632,7 @@ async fn handle_connection_inner(
         Err(ReadLineError::Io(error)) => return Err(ConnectionError::Io(error)),
     };
 
-    let response = process_request_with_infrastructure_and_workspace(
+    let response = process_request_with_infrastructure_workspace_and_ai_usage(
         &request_bytes,
         project_discovery,
         agent_monitoring,
@@ -622,6 +640,7 @@ async fn handle_connection_inner(
         system_collection,
         docker_collection,
         workspace_metadata,
+        ai_usage_metadata,
     )
     .await;
     log_response(&response);

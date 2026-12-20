@@ -5,9 +5,26 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod ai_usage;
 pub mod collector;
 pub mod workspace;
 
+pub use ai_usage::{
+    AI_USAGE_BRIDGE_FILE_NAME, AI_USAGE_BRIDGE_SCHEMA_VERSION, AI_USAGE_BUCKET_TIMEZONE,
+    AI_USAGE_COVERAGE, AI_USAGE_INTEGRATION_LOCAL, AI_USAGE_PROVIDER_CODEX,
+    AI_USAGE_PROVIDER_OPENCODE, AI_USAGE_SCHEMA_VERSION, AiUsageAccountDailyRow,
+    AiUsageAccountProvider, AiUsageAccountSummary, AiUsageAccountUsageSection, AiUsageAvailability,
+    AiUsageAvailableFilters, AiUsageBreakdown, AiUsageBridgeFile, AiUsageBucket, AiUsageCostBasis,
+    AiUsageCostStatus, AiUsageCostSummary, AiUsageDailyRow, AiUsageEventRecord, AiUsageIntegration,
+    AiUsageLimitWindow, AiUsageMetadataStatus, AiUsageMetrics, AiUsagePeriod,
+    AiUsageProjectUsageResponse, AiUsageProjectUsageSection, AiUsageQueryEcho, AiUsageSource,
+    AiUsageSourceKind, AiUsageStatusResponse, AiUsageSubscriptionCharges,
+    AiUsageSubscriptionProvider, AiUsageSubscriptionsSection, AiUsageSummary,
+    AiUsageWorkspaceMatch, DEFAULT_AI_USAGE_MAX_EVENT_BYTES, DEFAULT_AI_USAGE_MAX_FILE_BYTES,
+    DEFAULT_AI_USAGE_MAX_RECORDS, DEFAULT_AI_USAGE_RETENTION_DAYS, DEFAULT_AI_USAGE_TIMEOUT_MS,
+    MAX_AI_USAGE_MAX_FILE_BYTES, MAX_AI_USAGE_MAX_RECORDS, MAX_AI_USAGE_RETENTION_DAYS,
+    MAX_AI_USAGE_TIMEOUT_MS, MIN_AI_USAGE_RETENTION_DAYS, validate_day,
+};
 pub use collector::{
     AgentIntegration, AgentIntegrationKind, AgentIntegrationStatus, AgentMonitoringSnapshot,
     AgentRecord, AgentState, AgentWorkspaceAssociation, AgentWorkspaceMatch, AgentsStatusResponse,
