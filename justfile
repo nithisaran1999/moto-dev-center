@@ -128,7 +128,7 @@ clean:
 
 # Validate deployment scripts and fixtures without modifying host state
 deploy-check:
-    bash -n deploy/scripts/check-binary-compat.sh deploy/scripts/package-release.sh deploy/scripts/access-manage.sh deploy/scripts/deploy-production.sh deploy/scripts/verify-publisher-isolation.sh deploy/scripts/verify-docker-publisher-isolation.sh deploy/scripts/unit-grants-docker-group.sh deploy/scripts/access-probe.sh
+    bash -n deploy/scripts/check-binary-compat.sh deploy/scripts/package-release.sh deploy/scripts/access-manage.sh deploy/scripts/deploy-production.sh deploy/scripts/verify-publisher-isolation.sh deploy/scripts/verify-collector-isolation.sh deploy/scripts/verify-docker-publisher-isolation.sh deploy/scripts/unit-grants-docker-group.sh deploy/scripts/access-probe.sh scripts/ai-usage-local-host-check.sh scripts/ai-usage-local-verify.sh scripts/container-pi scripts/pi-workspace.sh scripts/workspace-verify.sh
     bun test tests/deployment.test.ts
 
 # Verify workspace paths, mounts, permissions, Git metadata, and SSH forwarding

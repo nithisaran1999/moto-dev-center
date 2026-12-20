@@ -95,7 +95,8 @@ async fn main() {
         .with_openspec_collection(openspec_collection)
         .with_system_collection(config.system.clone())
         .with_docker_collection(config.docker.clone())
-        .with_workspace_metadata(config.workspace_metadata.clone());
+        .with_workspace_metadata(config.workspace_metadata.clone())
+        .with_ai_usage_metadata(config.ai_usage_metadata.clone());
     let server = match CollectorServer::bind(server_config) {
         Ok(server) => server,
         Err(error) => {

@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+REPO_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd -P)"
 WORKSPACE_DIR="$(pwd -P)"
 SHARED_DIR="${PI_SHARED_DIR:-/srv/pi}"
 errors=0
@@ -166,6 +168,17 @@ for forbidden_socket in /var/run/docker.sock /run/docker.sock; do
     fail "forbidden Docker socket is present inside the container: $forbidden_socket"
   fi
 done
+
+if [[ -n "${MOTO_AI_USAGE_DIR:-}" && -n "${MOTO_AI_USAGE_GROUP:-}" ]]; then
+  if bash "$SCRIPT_DIR/ai-usage-local-verify.sh" \
+    --input-dir "${MOTO_AI_USAGE_DIR:-}" \
+    --group "${MOTO_AI_USAGE_GROUP:-}" \
+    --expected-uid "$(id -u)" >/dev/null; then
+    ok "Local AI usage input verified (effective UID/groups and sanitized event permissions): ${MOTO_AI_USAGE_DIR:-}"
+  else
+    fail "Local AI usage input verification failed for ${MOTO_AI_USAGE_DIR:-unset}"
+  fi
+fi
 
 if [[ "$errors" -ne 0 ]]; then
   printf 'Workspace verification failed with %d error(s); no automatic repair was attempted.\n' "$errors" >&2

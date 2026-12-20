@@ -28,6 +28,16 @@ if [[ "$SESSIONS_REAL" == "$REPO_REAL" || "$SESSIONS_REAL" == "$REPO_REAL"/* ]];
   exit 1
 fi
 
+if [[ -n "${MOTO_AI_USAGE_DIR:-}" && -n "${MOTO_AI_USAGE_GROUP:-}" ]]; then
+  if ! bash "$SCRIPT_DIR/ai-usage-local-verify.sh" \
+    --input-dir "${MOTO_AI_USAGE_DIR:-}" \
+    --group "${MOTO_AI_USAGE_GROUP:-}" \
+    --expected-uid "$(id -u)" >/dev/null; then
+    echo "ERROR: refusing to start Pi because local AI usage input verification failed; check the opt-in DevContainer mount, supplementary GID, UID match, and event file permissions." >&2
+    exit 1
+  fi
+fi
+
 PI_SHARED_DIR="$SHARED_DIR" PI_LOCAL_AGENT_DIR="$LOCAL_AGENT_DIR" "$SCRIPT_DIR/pi-profile-init.sh"
 
 workspace_hash="$(printf '%s' "$WORKSPACE_DIR" | sha256sum)"

@@ -133,17 +133,6 @@ state_dir="\${FAKE_SYSTEMCTL_STATE_DIR:-$(dirname "$FAKE_LOG")/systemctl-state}"
 mkdir -p "$state_dir"
 cmd="\${1:-}"
 shift || true
-now=0
-quiet=0
-units=()
-for arg in "$@"; do
-  case "$arg" in
-    --now) now=1 ;;
-    --quiet) quiet=1 ;;
-    -*) ;;
-    *) units+=("$arg") ;;
-  esac
-done
 read_state() {
   local unit="$1" kind="$2" default="$3" value
   if [[ -f "$state_dir/\${unit}.\${kind}" ]]; then
@@ -153,6 +142,117 @@ read_state() {
   fi
   printf '%s' "$value"
 }
+fake_fail_if() {
+  local var="FAKE_SYSTEMCTL_\${1}_FAIL"
+  if [[ "\${!var:-0}" == "1" ]]; then
+    exit 1
+  fi
+}
+unit_pid() {
+  case "$1" in
+    moto-dev-center-ai-usage-publisher.service)
+      if [[ -n "\${FAKE_AI_USAGE_PID_SEQUENCE:-}" ]]; then
+        IFS=, read -r -a pid_list <<< "$FAKE_AI_USAGE_PID_SEQUENCE"
+        local counter_file="$state_dir/ai-pid-seq-index" idx=0 next
+        [[ -f "$counter_file" ]] && idx="$(cat "$counter_file")"
+        if (( idx >= \${#pid_list[@]} )); then idx=$((\${#pid_list[@]} - 1)); fi
+        printf '%s\\n' "\${pid_list[$idx]}"
+        next=$((idx + 1))
+        if (( next < \${#pid_list[@]} )); then printf '%s\\n' "$next" > "$counter_file"; else printf '%s\\n' "$idx" > "$counter_file"; fi
+      else
+        echo "\${FAKE_AI_USAGE_PID:-7001}"
+      fi
+      ;;
+    moto-dev-center-collector.service) echo "\${FAKE_COLLECTOR_PID:-7002}" ;;
+    *) echo 7003 ;;
+  esac
+}
+resolve_ai_env_pid() {
+  if [[ -n "\${FAKE_AI_USAGE_RESTART_PID:-}" ]]; then
+    echo "$FAKE_AI_USAGE_RESTART_PID"
+  elif [[ -n "\${FAKE_AI_USAGE_PID_SEQUENCE:-}" ]]; then
+    echo "\${FAKE_AI_USAGE_PID_SEQUENCE##*,}"
+  else
+    echo "\${FAKE_AI_USAGE_PID:-7001}"
+  fi
+}
+write_proc_environ() {
+  local unit="$1" mode="\${2:-normal}" pid env_file proc_root line key proc_root_cgroup
+  case "$unit" in
+    moto-dev-center-ai-usage-publisher.service) pid="$(resolve_ai_env_pid)"; env_file="\${MOTO_DEPLOY_ETC_DIR}/ai-usage-publisher.env" ;;
+    moto-dev-center-collector.service) pid="\${FAKE_COLLECTOR_PID:-7002}"; env_file="\${MOTO_DEPLOY_ETC_DIR}/collector.env" ;;
+    *) return 0 ;;
+  esac
+  proc_root="\${FAKE_PROC_ROOT:-\${MOTO_DEPLOY_TEST_NONROOT_ROOT}/proc}"
+  mkdir -p "$proc_root/$pid"
+  proc_root_cgroup="$proc_root/$pid/cgroup"
+  printf '0::/system.slice/%s\\n' "$unit" > "$proc_root_cgroup"
+  if [[ "$unit" == "moto-dev-center-ai-usage-publisher.service" && "\${FAKE_AI_USAGE_ENV_MISSING:-0}" == "1" ]]; then
+    rm -f "$proc_root/$pid/environ"
+    return 0
+  fi
+  : > "$proc_root/$pid/environ"
+  if [[ "$unit" == "moto-dev-center-ai-usage-publisher.service" && "$mode" == "normal" && "\${FAKE_AI_USAGE_STARTUP_EMPTY_SHOWS:-0}" != "0" ]]; then
+    printf '%s\\n' "\${FAKE_AI_USAGE_STARTUP_EMPTY_SHOWS}" > "$state_dir/ai-startup-empty-remaining"
+    return 0
+  fi
+  if [[ -f "$env_file" ]]; then
+    while IFS= read -r line; do
+      [[ -z "$line" || "$line" == \\#* ]] && continue
+      key="\${line%%=*}"
+      if [[ -n "\${FAKE_AI_USAGE_ENV_MISMATCH_KEY:-}" && "$key" == "$FAKE_AI_USAGE_ENV_MISMATCH_KEY" ]]; then
+        line="\${key}=\${FAKE_AI_USAGE_ENV_MISMATCH_VALUE:-mismatch}"
+      fi
+      printf '%s\\0' "$line" >> "$proc_root/$pid/environ"
+    done < "$env_file"
+  fi
+}
+advance_startup_env() {
+  local remaining_file="$state_dir/ai-startup-empty-remaining" count
+  [[ -f "$remaining_file" ]] || return 0
+  count="$(cat "$remaining_file")"
+  if (( count > 1 )); then
+    printf '%s\\n' "$((count - 1))" > "$remaining_file"
+  else
+    rm -f "$remaining_file"
+    write_proc_environ moto-dev-center-ai-usage-publisher.service reveal
+  fi
+}
+if [[ "$cmd" == "show" ]]; then
+  prop=""
+  unit=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -p|--property) prop="\${2:-}"; shift 2 ;;
+      --value) shift ;;
+      -*) shift ;;
+      *) unit="$1"; shift ;;
+    esac
+  done
+  if [[ "$prop" == "MainPID" ]]; then
+    if [[ "$(read_state "$unit" active inactive)" == "active" ]]; then
+      if [[ "$unit" == "moto-dev-center-ai-usage-publisher.service" ]]; then
+        advance_startup_env
+      fi
+      echo "$(unit_pid "$unit")"
+    else
+      echo 0
+    fi
+  fi
+  exit 0
+fi
+now=0
+quiet=0
+units=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --now) now=1 ;;
+    --quiet) quiet=1 ;;
+    -*) ;;
+    *) units+=("$1") ;;
+  esac
+  shift
+done
 case "$cmd" in
   is-enabled)
     unit="\${units[0]:-}"
@@ -167,30 +267,42 @@ case "$cmd" in
     [[ "$value" == "active" ]]
     ;;
   enable)
+    fake_fail_if ENABLE
     for unit in "\${units[@]}"; do
-      printf 'enabled\n' > "$state_dir/\${unit}.enabled"
-      if [[ "$now" -eq 1 ]]; then printf 'active\n' > "$state_dir/\${unit}.active"; fi
+      printf 'enabled\\n' > "$state_dir/\${unit}.enabled"
+      if [[ "$now" -eq 1 ]]; then
+        printf 'active\\n' > "$state_dir/\${unit}.active"
+        write_proc_environ "$unit"
+      fi
     done
     ;;
   disable)
+    fake_fail_if DISABLE
     for unit in "\${units[@]}"; do
-      printf 'disabled\n' > "$state_dir/\${unit}.enabled"
-      if [[ "$now" -eq 1 ]]; then printf 'inactive\n' > "$state_dir/\${unit}.active"; fi
+      printf 'disabled\\n' > "$state_dir/\${unit}.enabled"
+      if [[ "$now" -eq 1 ]]; then printf 'inactive\\n' > "$state_dir/\${unit}.active"; fi
     done
     ;;
   start)
-    for unit in "\${units[@]}"; do printf 'active\n' > "$state_dir/\${unit}.active"; done
+    fake_fail_if START
+    for unit in "\${units[@]}"; do
+      printf 'active\\n' > "$state_dir/\${unit}.active"
+      write_proc_environ "$unit"
+    done
     ;;
   stop)
-    for unit in "\${units[@]}"; do printf 'inactive\n' > "$state_dir/\${unit}.active"; done
+    fake_fail_if STOP
+    for unit in "\${units[@]}"; do printf 'inactive\\n' > "$state_dir/\${unit}.active"; done
     ;;
   restart)
-    if [[ "\${FAKE_SYSTEMCTL_RESTART_FAIL:-0}" == "1" ]]; then
-      exit 1
-    fi
-    for unit in "\${units[@]}"; do printf 'active\n' > "$state_dir/\${unit}.active"; done
+    fake_fail_if RESTART
+    for unit in "\${units[@]}"; do
+      printf 'active\\n' > "$state_dir/\${unit}.active"
+      write_proc_environ "$unit"
+    done
     ;;
   daemon-reload)
+    fake_fail_if DAEMON_RELOAD
     ;;
 esac
 `
@@ -236,6 +348,8 @@ function packageRelease(root: string, version: string, commit: string, activate 
     "--publisher-bin",
     compatibleStub(),
     "--docker-publisher-bin",
+    compatibleStub(),
+    "--ai-usage-publisher-bin",
     compatibleStub(),
     "--static-dir",
     path.join(root, "web-build"),
@@ -319,6 +433,8 @@ describe("production packaging and compatibility", () => {
       compatibleStub(),
       "--docker-publisher-bin",
       compatibleStub(),
+      "--ai-usage-publisher-bin",
+      compatibleStub(),
       "--static-dir",
       path.join(root, "web-build"),
       "--version",
@@ -358,6 +474,8 @@ describe("production packaging and compatibility", () => {
       "--publisher-bin",
       compatibleStub(),
       "--docker-publisher-bin",
+      compatibleStub(),
+      "--ai-usage-publisher-bin",
       compatibleStub(),
       "--static-dir",
       path.join(root, "web-build"),
@@ -724,11 +842,19 @@ describe("systemd fresh installation and recovery", () => {
     expect(fs.existsSync(path.join(env.MOTO_DEPLOY_ETC_DIR, "collector.env"))).toBe(false);
     expect(fs.existsSync(path.join(env.MOTO_DEPLOY_SYSTEMD_DIR, "moto-dev-center-api.service"))).toBe(false);
     expect(fs.existsSync(path.join(env.MOTO_DEPLOY_SYSTEMD_DIR, "moto-dev-center-collector.service"))).toBe(false);
+    expect(fs.existsSync(path.join(env.MOTO_DEPLOY_SYSTEMD_DIR, "moto-dev-center-ai-usage-publisher.service"))).toBe(false);
+    expect(fs.existsSync(path.join(env.MOTO_DEPLOY_ETC_DIR, "ai-usage-publisher.env"))).toBe(false);
     expect(fs.existsSync(env.MOTO_DEPLOY_RUNTIME_DIR)).toBe(false);
+    expect(fs.existsSync(path.join(root, "moto-dev-center-ai-usage"))).toBe(false);
+    expect(fs.existsSync(path.join(env.MOTO_DEPLOY_ETC_DIR, "credentials"))).toBe(false);
     const log = fakeLog(root);
     expect(log).toContain("systemd-analyze verify");
     expect(log).toContain("userdel moto-dev-center-api");
     expect(log).toContain("groupdel moto-dev-center-api");
+    expect(log).toContain("userdel moto-dev-center-ai-usage");
+    expect(log).toContain("groupdel moto-dev-center-ai-usage");
+    expect(log).toContain("groupdel moto-dev-center-ai-usage-local");
+    expect(log).toContain("groupdel moto-dev-center-ai-usage-creds");
   });
 
   test("--no-start is honored while normal install invokes systemctl enable/start", () => {
@@ -1098,6 +1224,8 @@ describe("workspace metadata publisher deployment", () => {
       symlinkPublisher,
       "--docker-publisher-bin",
       compatibleStub(),
+      "--ai-usage-publisher-bin",
+      compatibleStub(),
       "--static-dir",
       path.join(root, "web-build"),
       "--version",
@@ -1320,6 +1448,714 @@ describe("workspace metadata publisher deployment", () => {
   });
 });
 
+
+describe("AI usage credential delivery and collector bridge verification", () => {
+  function writeFileExecutable(path: string, body: string) {
+    fs.writeFileSync(path, body);
+    fs.chmodSync(path, 0o755);
+  }
+
+  function writeCollectorFixture(
+    label: string,
+    options: {
+      workspace: boolean;
+      docker: boolean;
+      ai: boolean;
+      unitGroups?: string;
+      unitPaths?: string;
+      envExtra?: string;
+      unitExtra?: string;
+      accountGroups?: string;
+      runtimeGroups?: string;
+      uid?: string;
+      gid?: string;
+      pid?: string;
+      omitPid?: boolean;
+      omitStatus?: boolean;
+      statusRaw?: string;
+    }
+  ) {
+    const dir = makeTemp(label);
+    const envPath = path.join(dir, "collector.env");
+    const unitPath = path.join(dir, "collector.service");
+    const bin = path.join(dir, "bin");
+    const procRoot = path.join(dir, "proc");
+    const nsenterLog = path.join(dir, "nsenter.log");
+    fs.mkdirSync(bin, { recursive: true });
+    const pid = options.pid ?? "4242";
+    const uid = options.uid ?? "967";
+    const gid = options.gid ?? "967";
+    const bridgeGids = [
+      options.workspace ? "963" : null,
+      options.docker ? "964" : null,
+      options.ai ? "962" : null,
+    ].filter((value): value is string => value !== null);
+    const defaultRuntimeGroups = [...bridgeGids, gid].join(" ");
+    const accountGroups = options.accountGroups ?? "963 964 967";
+    const runtimeGroups = options.runtimeGroups ?? defaultRuntimeGroups;
+    const deployRoot = "/opt/moto-dev-center";
+    const wsDir = "/run/moto-dev-center-workspace";
+    const dockerDir = "/run/moto-dev-center-docker";
+    const aiDir = "/run/moto-dev-center-ai-usage";
+    const groups = [
+      options.workspace ? "moto-dev-center-workspace" : null,
+      options.docker ? "moto-dev-center-docker" : null,
+      options.ai ? "moto-dev-center-ai-usage" : null,
+    ]
+      .filter((value): value is string => value !== null)
+      .join(" ");
+    const paths = [
+      deployRoot,
+      options.workspace ? wsDir : null,
+      options.docker ? dockerDir : null,
+      options.ai ? aiDir : null,
+    ]
+      .filter((value): value is string => value !== null)
+      .join(" ");
+    fs.writeFileSync(
+      envPath,
+      [
+        "MOTO_COLLECTOR_SOCKET=/run/moto-dev-center/collector.sock",
+        "MOTO_COLLECTOR_SOCKET_GROUP=moto-dev-center-collector",
+        "MOTO_COLLECTOR_SOCKET_MODE=0660",
+        `MOTO_WORKSPACE_METADATA_DIR=${options.workspace ? wsDir : ""}`,
+        `MOTO_DOCKER_ENABLED=false`,
+        `MOTO_DOCKER_METADATA_DIR=${options.docker ? dockerDir : ""}`,
+        `MOTO_AI_USAGE_METADATA_DIR=${options.ai ? aiDir : ""}`,
+        options.envExtra ?? "",
+      ].join("\n") + "\n"
+    );
+    fs.writeFileSync(
+      unitPath,
+      `[Service]\nUser=moto-dev-center-collector\nGroup=moto-dev-center-collector\nSupplementaryGroups=${
+        options.unitGroups ?? groups
+      }\nReadOnlyPaths=${options.unitPaths ?? paths}\nInaccessiblePaths=-/home/moto/.ssh -/home/moto/.pi -/home/moto/.gnupg -/srv/pi\n${
+        options.unitExtra ?? ""
+      }\n`
+    );
+    const procPidDir = path.join(procRoot, pid);
+    if (!options.omitStatus) {
+      fs.mkdirSync(procPidDir, { recursive: true });
+      const status =
+        options.statusRaw ??
+        [
+          "Name:\tmoto-collector",
+          `Uid:\t${uid}\t${uid}\t${uid}\t${uid}`,
+          `Gid:\t${gid}\t${gid}\t${gid}\t${gid}`,
+          `Groups:\t${runtimeGroups}`,
+          "CapInh:\t0000000000000000",
+          "CapPrm:\t0000000000000000",
+          "CapEff:\t0000000000000000",
+          "CapBnd:\t0000000000000000",
+          "CapAmb:\t0000000000000000",
+          "NoNewPrivs:\t1",
+        ].join("\n") + "\n";
+      fs.writeFileSync(path.join(procPidDir, "status"), status);
+    }
+    writeFileExecutable(
+      path.join(bin, "getent"),
+      `#!/usr/bin/env bash
+if [[ "\${1:-}" == "group" ]]; then
+  case "\${2:-}" in
+    moto-dev-center-ai-usage) echo "moto-dev-center-ai-usage:x:962:" ;;
+    moto-dev-center-workspace) echo "moto-dev-center-workspace:x:963:" ;;
+    moto-dev-center-docker) echo "moto-dev-center-docker:x:964:" ;;
+    moto-dev-center-collector) echo "moto-dev-center-collector:x:967:" ;;
+    moto-dev-center-ai-usage-creds) echo "moto-dev-center-ai-usage-creds:x:961:" ;;
+    moto-dev-center-ai-usage-local) echo "moto-dev-center-ai-usage-local:x:960:" ;;
+    moto-dev-center-agent-status) echo "moto-dev-center-agent-status:x:959:" ;;
+    docker) echo "docker:x:999:" ;;
+    *) exit 2 ;;
+  esac
+  exit 0
+fi
+exit 2
+`
+    );
+    writeFileExecutable(
+      path.join(bin, "id"),
+      `#!/usr/bin/env bash
+if [[ "\${1:-}" == "-u" && "\${2:-}" == "moto-dev-center-collector" ]]; then
+  echo 967
+  exit 0
+fi
+if [[ "\${1:-}" == "-G" && "\${2:-}" == "moto-dev-center-collector" ]]; then
+  echo "${accountGroups}"
+  exit 0
+fi
+exec /usr/bin/id "$@"
+`
+    );
+    writeFileExecutable(
+      path.join(bin, "systemctl"),
+      `#!/usr/bin/env bash
+if [[ "$*" == *"MainPID"* ]]; then
+  echo "\${FAKE_COLLECTOR_MAINPID:-4242}"
+  exit 0
+fi
+exit 1
+`
+    );
+    writeFileExecutable(
+      path.join(bin, "nsenter"),
+      `#!/usr/bin/env bash
+set -euo pipefail
+if [[ -n "\${FAKE_NSENTER_LOG:-}" ]]; then
+  printf '%s\n' "$*" >> "\${FAKE_NSENTER_LOG}"
+fi
+for arg in "$@"; do
+  if [[ "$arg" == "true" ]]; then
+    [[ "\${FAKE_NSENTER_PREFLIGHT_FAIL:-0}" == "1" ]] && exit 1
+    exit 0
+  fi
+done
+if [[ -n "\${FAKE_NSENTER_PROBE_EXIT:-}" ]]; then
+  exit "\${FAKE_NSENTER_PROBE_EXIT}"
+fi
+mode=""
+for arg in "$@"; do
+  case "$arg" in
+    readable-path|denied-path) mode="$arg" ;;
+  esac
+done
+if [[ -n "\${FAKE_PROBE_INCONCLUSIVE:-}" ]]; then
+  echo "PROBE_INCONCLUSIVE \${FAKE_PROBE_INCONCLUSIVE}"
+  exit 0
+fi
+if [[ "$mode" == "readable-path" ]]; then
+  if [[ "\${FAKE_READABLE_INACCESSIBLE:-0}" == "1" ]]; then
+    echo "PROBE_INACCESSIBLE"
+  else
+    echo "PROBE_CONFIRMED_READABLE"
+  fi
+  exit 0
+fi
+if [[ "$mode" == "denied-path" ]]; then
+  if [[ "\${FAKE_DENIED_ACCESSIBLE:-0}" == "1" ]]; then
+    echo "PROBE_ACCESSIBLE /etc/moto-dev-center/credentials/opencode-api-key"
+  else
+    echo "PROBE_CONFIRMED_DENIED"
+  fi
+  exit 0
+fi
+echo "PROBE_INCONCLUSIVE unknown_mode"
+exit 0
+`
+    );
+    return {
+      dir,
+      envPath,
+      unitPath,
+      deployRoot,
+      wsDir,
+      dockerDir,
+      aiDir,
+      bin,
+      procRoot,
+      nsenterLog,
+      pid,
+      omitPid: options.omitPid ?? false,
+    };
+  }
+
+  function runCollectorVerifier(
+    fixture: ReturnType<typeof writeCollectorFixture>,
+    extra: string[] = [],
+    env: Record<string, string> = {}
+  ) {
+    const args = [
+      "--collector-unit",
+      fixture.unitPath,
+      "--collector-env",
+      fixture.envPath,
+      "--deploy-root",
+      fixture.deployRoot,
+      "--workspace-group",
+      "moto-dev-center-workspace",
+      "--workspace-bridge-dir",
+      fixture.wsDir,
+      "--docker-group",
+      "moto-dev-center-docker",
+      "--docker-bridge-dir",
+      fixture.dockerDir,
+      "--ai-usage-group",
+      "moto-dev-center-ai-usage",
+      "--ai-bridge-dir",
+      fixture.aiDir,
+      "--socket-group",
+      "moto-dev-center-collector",
+      "--collector-user",
+      "moto-dev-center-collector",
+      "--proc-root",
+      fixture.procRoot,
+      "--credential-group",
+      "moto-dev-center-ai-usage-creds",
+      "--ai-local-group",
+      "moto-dev-center-ai-usage-local",
+      "--agent-group",
+      "moto-dev-center-agent-status",
+      "--credential-source",
+      "/etc/moto-dev-center/credentials/opencode-api-key",
+      "--ai-state-dir",
+      "/var/lib/moto-dev-center-ai-usage",
+      "--ai-local-dir",
+      "/home/moto/.local/state/moto-dev-center/ai-usage",
+      "--human-home",
+      "/home/moto",
+    ];
+    if (!fixture.omitPid) args.push("--collector-pid", fixture.pid);
+    args.push(...extra);
+    return runScript("verify-collector-isolation.sh", args, {
+      PATH: `${fixture.bin}:${process.env.PATH ?? ""}`,
+      FAKE_NSENTER_LOG: fixture.nsenterLog,
+      ...env,
+    });
+  }
+
+  test("collector bridge verifier accepts every workspace/Docker/AI enablement combination and rejects unexpected groups", () => {
+    for (const workspace of [false, true]) {
+      for (const docker of [false, true]) {
+        for (const ai of [false, true]) {
+          const fixture = writeCollectorFixture(`collector-combo-${workspace}-${docker}-${ai}`, {
+            workspace,
+            docker,
+            ai,
+          });
+          const result = runCollectorVerifier(fixture);
+          expect(
+            result.code,
+            `workspace=${workspace} docker=${docker} ai=${ai}: ${result.stderr}`
+          ).toBe(0);
+          expect(result.stdout).toContain("collector bridge isolation verified");
+        }
+      }
+    }
+
+    // Native RC3 evidence: AI group GID 962 is supplied only via systemd SupplementaryGroups at
+    // runtime and is NOT present in account-level groups (963 964 967). The collector must pass.
+    const runtimeOnly = writeCollectorFixture("collector-runtime-only-groups", {
+      workspace: true,
+      docker: true,
+      ai: true,
+      accountGroups: "963 964 967",
+      runtimeGroups: "962 963 964 967",
+    });
+    const runtimeOnlyResult = runCollectorVerifier(runtimeOnly);
+    expect(runtimeOnlyResult.code, runtimeOnlyResult.stderr).toBe(0);
+    expect(runtimeOnlyResult.stdout).toContain("runtime_gids=[962,963,964,967]");
+    expect(runtimeOnlyResult.stdout).toContain("uid=967 gid=967");
+    const nsenterLog = fs.readFileSync(runtimeOnly.nsenterLog, "utf8");
+    expect(nsenterLog).toContain(
+      "--reuid 967 --regid 967 --groups 962,963,964,967"
+    );
+    expect(nsenterLog).toContain("readable-path 967 967 962,963,964,967");
+    expect(nsenterLog).toContain("denied-path 967 967 962,963,964,967");
+
+    // No systemd-only bridge group needs permanent account assignment (only primary GID 967).
+    const noAccountBridgeGroups = writeCollectorFixture("collector-account-primary-only", {
+      workspace: true,
+      docker: true,
+      ai: true,
+      accountGroups: "967",
+      runtimeGroups: "962 963 964 967",
+    });
+    expect(runCollectorVerifier(noAccountBridgeGroups).code).toBe(0);
+
+    // Runtime Groups may omit the primary GID while still matching the exact enabled bridge set.
+    const runtimeWithoutPrimary = writeCollectorFixture("collector-runtime-no-primary-listed", {
+      workspace: true,
+      docker: false,
+      ai: true,
+      accountGroups: "967",
+      runtimeGroups: "962 963",
+    });
+    expect(runCollectorVerifier(runtimeWithoutPrimary).code).toBe(0);
+
+    const extraRuntime = writeCollectorFixture("collector-extra-runtime-group", {
+      workspace: true,
+      docker: false,
+      ai: true,
+      runtimeGroups: "962 963 967 998",
+    });
+    const extraRuntimeResult = runCollectorVerifier(extraRuntime);
+    expect(extraRuntimeResult.code).not.toBe(0);
+    expect(extraRuntimeResult.stderr).toContain("unexpected supplementary group GID 998");
+
+    const missingRuntime = writeCollectorFixture("collector-missing-runtime-group", {
+      workspace: true,
+      docker: false,
+      ai: true,
+      runtimeGroups: "963 967",
+    });
+    const missingRuntimeResult = runCollectorVerifier(missingRuntime);
+    expect(missingRuntimeResult.code).not.toBe(0);
+    expect(missingRuntimeResult.stderr).toContain("missing expected bridge group GID 962");
+
+    const forbiddenRuntime = writeCollectorFixture("collector-forbidden-runtime-group", {
+      workspace: true,
+      docker: false,
+      ai: true,
+      runtimeGroups: "962 963 967 961",
+    });
+    const forbiddenRuntimeResult = runCollectorVerifier(forbiddenRuntime);
+    expect(forbiddenRuntimeResult.code).not.toBe(0);
+    expect(forbiddenRuntimeResult.stderr).toContain("forbidden credential-group GID 961");
+
+    for (const [forbiddenGid, label] of [
+      ["961", "credential-group"],
+      ["960", "local-input-group"],
+      ["999", "docker-group"],
+    ] as const) {
+      const forbiddenAccount = writeCollectorFixture(`collector-account-forbidden-${forbiddenGid}`, {
+        workspace: true,
+        docker: false,
+        ai: true,
+        accountGroups: `963 964 967 ${forbiddenGid}`,
+      });
+      const forbiddenAccountResult = runCollectorVerifier(forbiddenAccount);
+      expect(forbiddenAccountResult.code).not.toBe(0);
+      expect(forbiddenAccountResult.stderr).toContain(
+        `collector account retains forbidden ${label} GID ${forbiddenGid}`
+      );
+    }
+
+    const extraGroup = writeCollectorFixture("collector-rogue-group", {
+      workspace: true,
+      docker: false,
+      ai: true,
+      unitGroups: "moto-dev-center-workspace moto-dev-center-ai-usage rogue-group",
+    });
+    const extraResult = runCollectorVerifier(extraGroup);
+    expect(extraResult.code).not.toBe(0);
+    expect(extraResult.stderr).toContain("collector unit bridge group mismatch");
+
+    const missingAi = writeCollectorFixture("collector-missing-ai-group", {
+      workspace: true,
+      docker: false,
+      ai: true,
+      unitGroups: "moto-dev-center-workspace",
+      unitPaths: "/opt/moto-dev-center /run/moto-dev-center-workspace",
+    });
+    expect(runCollectorVerifier(missingAi).code).not.toBe(0);
+
+    const disabledButPresent = writeCollectorFixture("collector-disabled-ai-present", {
+      workspace: true,
+      docker: false,
+      ai: false,
+      unitGroups: "moto-dev-center-workspace moto-dev-center-ai-usage",
+      unitPaths:
+        "/opt/moto-dev-center /run/moto-dev-center-workspace /run/moto-dev-center-ai-usage",
+    });
+    const disabledResult = runCollectorVerifier(disabledButPresent);
+    expect(disabledResult.code).not.toBe(0);
+    expect(disabledResult.stderr).toContain("collector unit bridge group mismatch");
+
+    const credentialEnv = writeCollectorFixture("collector-credential-env", {
+      workspace: true,
+      docker: false,
+      ai: true,
+      envExtra: "MOTO_AI_USAGE_OPENCODE_CREDENTIAL_SOURCE=/etc/moto-dev-center/credentials/opencode-api-key",
+    });
+    const credentialEnvResult = runCollectorVerifier(credentialEnv);
+    expect(credentialEnvResult.code).not.toBe(0);
+    expect(credentialEnvResult.stderr).toContain("must not expose AI credential/private state configuration");
+
+    const credentialSourcePath = writeCollectorFixture("collector-credential-path-env", {
+      workspace: true,
+      docker: false,
+      ai: true,
+      envExtra: "CUSTOM_KEY=/etc/moto-dev-center/credentials/opencode-api-key",
+    });
+    const credentialSourcePathResult = runCollectorVerifier(credentialSourcePath);
+    expect(credentialSourcePathResult.code).not.toBe(0);
+    expect(credentialSourcePathResult.stderr).toContain("must not contain the credential source path");
+
+    const forbiddenGroup = writeCollectorFixture("collector-forbidden-group", {
+      workspace: true,
+      docker: false,
+      ai: true,
+      unitExtra: "InaccessiblePaths=-/moto-dev-center-ai-usage-creds",
+    });
+    const forbiddenGroupResult = runCollectorVerifier(forbiddenGroup);
+    expect(forbiddenGroupResult.code).not.toBe(0);
+    expect(forbiddenGroupResult.stderr).toContain("forbidden credential/private group");
+
+    const forbiddenPath = writeCollectorFixture("collector-forbidden-path", {
+      workspace: true,
+      docker: false,
+      ai: true,
+      unitExtra: "ReadWritePaths=/etc/moto-dev-center/credentials/opencode-api-key",
+    });
+    const forbiddenPathResult = runCollectorVerifier(forbiddenPath);
+    expect(forbiddenPathResult.code).not.toBe(0);
+    expect(forbiddenPathResult.stderr).toContain("forbidden credential/private path");
+  });
+
+  test("collector runtime procfs, PID, namespace, and structured access probes fail closed", () => {
+    const valid = () =>
+      writeCollectorFixture("collector-runtime-fail-closed", {
+        workspace: true,
+        docker: false,
+        ai: true,
+        runtimeGroups: "962 963 967",
+      });
+
+    // Missing MainPID resolution / missing or invalid procfs data.
+    const pidResolutionFixture = writeCollectorFixture("collector-pid-resolution", {
+      workspace: true,
+      docker: false,
+      ai: true,
+      omitPid: true,
+    });
+    expect(runCollectorVerifier(pidResolutionFixture, [], { FAKE_COLLECTOR_MAINPID: "0" }).code).not.toBe(0);
+    expect(runCollectorVerifier(pidResolutionFixture).code).toBe(0);
+
+    const missingProc = writeCollectorFixture("collector-missing-proc", {
+      workspace: true,
+      docker: false,
+      ai: true,
+      omitStatus: true,
+    });
+    const missingProcResult = runCollectorVerifier(missingProc);
+    expect(missingProcResult.code).not.toBe(0);
+    expect(missingProcResult.stderr).toContain("process status is unavailable");
+
+    const wrongUid = writeCollectorFixture("collector-wrong-uid", {
+      workspace: true,
+      docker: false,
+      ai: true,
+      uid: "1234",
+      runtimeGroups: "962 963 1234",
+    });
+    expect(runCollectorVerifier(wrongUid).stderr).toContain("runtime UID mismatch");
+
+    const wrongGid = writeCollectorFixture("collector-wrong-gid", {
+      workspace: true,
+      docker: false,
+      ai: true,
+      gid: "1234",
+      runtimeGroups: "962 963 1234",
+    });
+    expect(runCollectorVerifier(wrongGid).stderr).toContain("runtime GID mismatch");
+
+    const malformedStatus = writeCollectorFixture("collector-malformed-status", {
+      workspace: true,
+      docker: false,
+      ai: true,
+      statusRaw: "Name:\tmoto-collector\nUid:\t967\t967\nGid:\t967\t967\t967\t967\nGroups:\t962 963 967\n",
+    });
+    expect(runCollectorVerifier(malformedStatus).stderr).toContain("invalid procfs Uid fields");
+
+    const nonNumericGroups = writeCollectorFixture("collector-nonnumeric-groups", {
+      workspace: true,
+      docker: false,
+      ai: true,
+      statusRaw:
+        "Name:\tmoto-collector\nUid:\t967\t967\t967\t967\nGid:\t967\t967\t967\t967\nGroups:\t962 abc 967\n",
+    });
+    expect(runCollectorVerifier(nonNumericGroups).stderr).toContain("invalid procfs Groups token");
+
+    const duplicateGroups = writeCollectorFixture("collector-duplicate-groups", {
+      workspace: true,
+      docker: false,
+      ai: true,
+      runtimeGroups: "962 962 963 967",
+    });
+    expect(runCollectorVerifier(duplicateGroups).stderr).toContain("duplicate group GID");
+
+    // Namespace preflight/probe failures and unsafe access results.
+    const namespaceFail = runCollectorVerifier(valid(), [], { FAKE_NSENTER_PREFLIGHT_FAIL: "1" });
+    expect(namespaceFail.code).not.toBe(0);
+    expect(namespaceFail.stderr).toContain("cannot enter collector mount namespace");
+
+    const probeExecFail = runCollectorVerifier(valid(), [], { FAKE_NSENTER_PROBE_EXIT: "126" });
+    expect(probeExecFail.code).not.toBe(0);
+    expect(probeExecFail.stderr).toContain("probe execution failure");
+
+    const probeInconclusive = runCollectorVerifier(valid(), [], {
+      FAKE_PROBE_INCONCLUSIVE: "credential_gid_mismatch",
+    });
+    expect(probeInconclusive.code).not.toBe(0);
+    expect(probeInconclusive.stderr).toContain("inconclusive collector");
+
+    const readableFail = runCollectorVerifier(valid(), [], { FAKE_READABLE_INACCESSIBLE: "1" });
+    expect(readableFail.code).not.toBe(0);
+    expect(readableFail.stderr).toContain("cannot read required bridge path");
+
+    const deniedAccess = runCollectorVerifier(valid(), [], { FAKE_DENIED_ACCESSIBLE: "1" });
+    expect(deniedAccess.code).not.toBe(0);
+    expect(deniedAccess.stderr).toContain("can access forbidden credential/private path");
+  });
+
+  test("LoadCredential production delivery, source permissions, migration, activation/deactivation, and upgrade preservation", () => {
+    const root = makeTemp("credential-load-delivery");
+    const artifact = makeTemp("credential-load-artifact");
+    const admin = makeFakeAdmin(root);
+    makeStaticDir(artifact);
+    const artifactEnv = testEnv(artifact);
+    expect(packageRelease(artifact, "1.0.0", "ld111").code).toBe(0);
+    expect(packageRelease(artifact, "2.0.0", "ld222").code).toBe(0);
+    const humanUser = run("id", ["-un"]).stdout.trim();
+    const primaryGroup = run("id", ["-gn"]).stdout.trim();
+    const aiDir = path.join(root, "ai-runtime");
+    const stateDir = path.join(root, "ai-state");
+    const localDir = path.join(root, "ai-local");
+    const credentialDir = path.join(root, "credentials");
+    const credentialFile = path.join(credentialDir, "opencode-api-key");
+    fs.mkdirSync(credentialDir, { recursive: true });
+    fs.chmodSync(credentialDir, 0o755);
+    fs.writeFileSync(credentialFile, "synthetic-credential-not-real\n");
+    fs.chmodSync(credentialFile, 0o640);
+    const env = admin.env(root, {
+      MOTO_AI_USAGE_GROUP: primaryGroup,
+      MOTO_AI_USAGE_LOCAL_GROUP: primaryGroup,
+      MOTO_AI_USAGE_CREDENTIAL_GROUP: primaryGroup,
+      MOTO_SERVICE_USER_AI_USAGE_PUBLISHER: humanUser,
+      MOTO_DEPLOY_AI_USAGE_METADATA_DIR: aiDir,
+      MOTO_DEPLOY_AI_USAGE_STATE_DIR: stateDir,
+      MOTO_DEPLOY_AI_USAGE_LOCAL_DIR: localDir,
+      MOTO_DEPLOY_AI_USAGE_CREDENTIAL_FILE: credentialFile,
+    });
+    const install = runScript(
+      "deploy-production.sh",
+      [
+        "install",
+        "--source-root",
+        artifactEnv.MOTO_DEPLOY_ROOT,
+        "--release",
+        "1.0.0-ld111",
+        "--no-start",
+      ],
+      env
+    );
+    expect(install.code).toBe(0);
+    const envPath = path.join(env.MOTO_DEPLOY_ETC_DIR, "ai-usage-publisher.env");
+    const aiEnv = () => fs.readFileSync(envPath, "utf8");
+    const aiUnit = () =>
+      fs.readFileSync(
+        path.join(env.MOTO_DEPLOY_SYSTEMD_DIR, "moto-dev-center-ai-usage-publisher.service"),
+        "utf8"
+      );
+    // Disabled default has no LoadCredential; enabling validates root/group-restricted source dir 0700.
+    expect(aiUnit()).not.toContain("LoadCredential=");
+    fs.writeFileSync(path.join(root, "fake-admin.log"), "");
+    const insecureDir = runScript(
+      "deploy-production.sh",
+      ["configure", "--enable-ai-usage-opencode", "--no-start"],
+      env
+    );
+    expect(insecureDir.code).not.toBe(0);
+    expect(insecureDir.stderr).toContain("source directory must have mode 0700");
+    expect(aiEnv()).toContain("MOTO_AI_USAGE_OPENCODE_ENABLED=false");
+    expect(fakeLog(root)).toBe("");
+    fs.chmodSync(credentialDir, 0o700);
+    const sourceLinkDir = path.join(root, "credentials-link");
+    fs.symlinkSync(credentialDir, sourceLinkDir);
+    const symlinkSourceDir = runScript(
+      "deploy-production.sh",
+      ["configure", "--enable-ai-usage-opencode", "--no-start"],
+      { ...env, MOTO_DEPLOY_AI_USAGE_CREDENTIAL_FILE: path.join(sourceLinkDir, "opencode-api-key") }
+    );
+    expect(symlinkSourceDir.code).not.toBe(0);
+    expect(symlinkSourceDir.stderr.toLowerCase()).toContain("symlink");
+    fs.rmSync(sourceLinkDir);
+    fs.chmodSync(credentialFile, 0o644);
+    const insecureFile = runScript(
+      "deploy-production.sh",
+      ["configure", "--enable-ai-usage-opencode", "--no-start"],
+      env
+    );
+    expect(insecureFile.code).not.toBe(0);
+    expect(insecureFile.stderr).toContain("restricted mode 0640 or 0400");
+    fs.chmodSync(credentialFile, 0o640);
+    const enable = runScript(
+      "deploy-production.sh",
+      ["configure", "--enable-ai-usage-opencode", "--no-start"],
+      env
+    );
+    expect(enable.code).toBe(0);
+    expect(aiEnv()).toContain("MOTO_AI_USAGE_OPENCODE_ENABLED=true");
+    expect(aiEnv()).toContain("MOTO_AI_USAGE_OPENCODE_CREDENTIAL_FILE=opencode-api-key");
+    expect(aiEnv()).toContain(`MOTO_AI_USAGE_OPENCODE_CREDENTIAL_SOURCE=${credentialFile}`);
+    expect(aiUnit()).toContain(`LoadCredential=opencode-api-key:${credentialFile}`);
+    // Credential source is referenced only by the AI publisher unit; all other units/envs deny it.
+    for (const name of [
+      "moto-dev-center-api.service",
+      "moto-dev-center-collector.service",
+      "moto-dev-center-workspace-publisher.service",
+      "moto-dev-center-docker-publisher.service",
+    ]) {
+      const content = fs.readFileSync(path.join(env.MOTO_DEPLOY_SYSTEMD_DIR, name), "utf8");
+      expect(content, name).not.toContain("LoadCredential=");
+      expect(content, name).not.toContain(credentialFile);
+    }
+    for (const name of ["api.env", "collector.env", "publisher.env", "docker-publisher.env"]) {
+      const content = fs.readFileSync(path.join(env.MOTO_DEPLOY_ETC_DIR, name), "utf8");
+      expect(content, name).not.toContain("MOTO_AI_USAGE_OPENCODE_CREDENTIAL_SOURCE");
+      expect(content, name).not.toContain(credentialFile);
+    }
+    const deploySource = fs.readFileSync(path.join(SCRIPTS, "deploy-production.sh"), "utf8");
+    expect(deploySource).toContain("OpenCode credential source directory must be owned root:root");
+    expect(deploySource).toContain("unauthorized service user can access OpenCode credential source");
+    expect(deploySource).toContain("verify-collector-isolation.sh");
+    expect(deploySource).not.toContain("collector unit workspace/Docker bridge group mismatch");
+    expect(deploySource).toContain("LoadCredential=${AI_USAGE_OPENCODE_CREDENTIAL_ID}");
+
+    // Simulate RC2 legacy absolute credential path and upgrade: migrate to ID + source and preserve LoadCredential.
+    const marker = path.join(stateDir, "usage.sqlite3");
+    fs.mkdirSync(stateDir, { recursive: true });
+    fs.chmodSync(stateDir, 0o700);
+    fs.writeFileSync(marker, "persisted-ai-state");
+    const legacyEnv = aiEnv()
+      .split("\n")
+      .filter((line) => !line.startsWith("MOTO_AI_USAGE_OPENCODE_CREDENTIAL_SOURCE="))
+      .map((line) =>
+        line.startsWith("MOTO_AI_USAGE_OPENCODE_CREDENTIAL_FILE=")
+          ? `MOTO_AI_USAGE_OPENCODE_CREDENTIAL_FILE=${credentialFile}`
+          : line
+      )
+      .join("\n");
+    fs.writeFileSync(envPath, legacyEnv);
+    const upgrade = runScript(
+      "deploy-production.sh",
+      [
+        "upgrade",
+        "--source-root",
+        artifactEnv.MOTO_DEPLOY_ROOT,
+        "--release",
+        "2.0.0-ld222",
+        "--no-start",
+      ],
+      env
+    );
+    expect(upgrade.code).toBe(0);
+    expect(aiEnv()).toContain("MOTO_AI_USAGE_OPENCODE_ENABLED=true");
+    expect(aiEnv()).toContain("MOTO_AI_USAGE_OPENCODE_CREDENTIAL_FILE=opencode-api-key");
+    expect(aiEnv()).toContain(`MOTO_AI_USAGE_OPENCODE_CREDENTIAL_SOURCE=${credentialFile}`);
+    expect(aiUnit()).toContain(`LoadCredential=opencode-api-key:${credentialFile}`);
+    expect(fs.readFileSync(marker, "utf8")).toBe("persisted-ai-state");
+    expect(fs.existsSync(credentialFile)).toBe(true);
+
+    const disable = runScript(
+      "deploy-production.sh",
+      ["configure", "--disable-ai-usage-opencode", "--no-start"],
+      env
+    );
+    expect(disable.code).toBe(0);
+    expect(aiEnv()).toContain("MOTO_AI_USAGE_OPENCODE_ENABLED=false");
+    expect(aiUnit()).not.toContain("LoadCredential=");
+    expect(fs.existsSync(credentialFile)).toBe(true);
+    expect(fs.readFileSync(marker, "utf8")).toBe("persisted-ai-state");
+    const reenable = runScript(
+      "deploy-production.sh",
+      ["configure", "--enable-ai-usage-opencode", "--no-start"],
+      env
+    );
+    expect(reenable.code).toBe(0);
+    expect(aiUnit()).toContain(`LoadCredential=opencode-api-key:${credentialFile}`);
+    expect(aiEnv()).toContain(`MOTO_AI_USAGE_OPENCODE_CREDENTIAL_SOURCE=${credentialFile}`);
+  }, 30000);
+});
 
 describe("publisher least-privilege execution strategy", () => {
   test("unit uses startup capability drop and fail-closed isolation rather than SupplementaryGroups", () => {
@@ -1592,6 +2428,139 @@ describe("bridge group name validation", () => {
     );
     expect(valid.code).toBe(0);
     expect(valid.stdout).toContain("moto-dev-center-workspace");
+  });
+});
+
+describe("AI usage portable service account and group names", () => {
+  test("audits all new identities against 32 characters and rejects invalid/overlong names before mutations", () => {
+    const defaultIdentities = [
+      "moto-dev-center-ai-usage",
+      "moto-dev-center-ai-usage-local",
+      "moto-dev-center-ai-usage-creds",
+      "moto-dev-center-docker-publisher",
+      "moto-dev-center-api",
+      "moto-dev-center-collector",
+      "moto-dev-center-agent-status",
+      "moto-dev-center-workspace",
+      "moto-dev-center-docker",
+    ];
+    for (const identity of defaultIdentities) {
+      expect(identity.length, identity).toBeLessThanOrEqual(32);
+    }
+    const root = makeTemp("ai-identity-validation");
+    const artifact = makeTemp("ai-identity-artifact");
+    const admin = makeFakeAdmin(root);
+    makeStaticDir(artifact);
+    const artifactEnv = testEnv(artifact);
+    expect(packageRelease(artifact, "1.0.0", "nam111").code).toBe(0);
+    const env = admin.env(root);
+    const invalidCases: Array<[Record<string, string>, string]> = [
+      [
+        { MOTO_AI_USAGE_CREDENTIAL_GROUP: ["moto-dev-center-ai-usage", "credentials"].join("-") },
+        "group name must be at most 32 characters",
+      ],
+      [
+        { MOTO_AI_USAGE_GROUP: "moto-dev-center-ai-usage-primary-group-overlong" },
+        "group name must be at most 32 characters",
+      ],
+      [
+        { MOTO_AI_USAGE_LOCAL_GROUP: "moto-dev-center-ai-usage-local-group-overlong" },
+        "group name must be at most 32 characters",
+      ],
+      [
+        { MOTO_AI_USAGE_CREDENTIAL_GROUP: "Bad Group!" },
+        "invalid group name",
+      ],
+      [
+        { MOTO_SERVICE_USER_AI_USAGE_PUBLISHER: "moto-dev-center-ai-usage-publisher-account" },
+        "service user name must be at most 32 characters",
+      ],
+      [
+        { MOTO_SERVICE_USER_AI_USAGE_PUBLISHER: "Bad User" },
+        "invalid service user name",
+      ],
+      [
+        { MOTO_SERVICE_USER_DOCKER_PUBLISHER: "moto-dev-center-docker-publisher-account" },
+        "service user name must be at most 32 characters",
+      ],
+    ];
+    const args = [
+      "install",
+      "--source-root",
+      artifactEnv.MOTO_DEPLOY_ROOT,
+      "--release",
+      "1.0.0-nam111",
+      "--no-start",
+    ];
+    for (const [extra, expectedError] of invalidCases) {
+      const result = runScript("deploy-production.sh", args, { ...env, ...extra });
+      expect(result.code, JSON.stringify(extra)).not.toBe(0);
+      expect(result.stderr, JSON.stringify(extra)).toContain(expectedError);
+      expect(fakeLog(root), JSON.stringify(extra)).toBe("");
+      expect(fs.existsSync(env.MOTO_DEPLOY_ROOT), JSON.stringify(extra)).toBe(false);
+      expect(fs.existsSync(env.MOTO_DEPLOY_ETC_DIR), JSON.stringify(extra)).toBe(false);
+      expect(fs.existsSync(env.MOTO_DEPLOY_SYSTEMD_DIR), JSON.stringify(extra)).toBe(false);
+    }
+    // Valid default names pass validation, render the renamed credential group, and register it with groupadd.
+    const validDryRun = runScript("deploy-production.sh", [...args, "--dry-run"], env);
+    expect(validDryRun.code).toBe(0);
+    expect(fakeLog(root)).not.toMatch(/groupadd|useradd|groupdel|userdel|usermod|systemctl/);
+    const validInstall = runScript("deploy-production.sh", args, env);
+    expect(validInstall.code).toBe(0);
+    const aiUnit = fs.readFileSync(
+      path.join(env.MOTO_DEPLOY_SYSTEMD_DIR, "moto-dev-center-ai-usage-publisher.service"),
+      "utf8"
+    );
+    expect(aiUnit).toContain(
+      "SupplementaryGroups=moto-dev-center-ai-usage-local moto-dev-center-workspace moto-dev-center-ai-usage-creds"
+    );
+    expect(aiUnit).not.toContain(["moto-dev-center-ai-usage", "credentials"].join("-"));
+    const log = fakeLog(root);
+    expect(log).toContain("groupadd --system moto-dev-center-ai-usage-creds");
+    expect(log).toContain("useradd --system --no-create-home --home-dir /nonexistent");
+    expect(log).toContain("moto-dev-center-ai-usage");
+  });
+
+  test("failed-install rollback removes only newly created accounts/groups and preserves pre-existing identities", () => {
+    const root = makeTemp("rollback-existing-identities");
+    const artifact = makeTemp("rollback-existing-artifact");
+    const admin = makeFakeAdmin(root);
+    makeStaticDir(artifact);
+    const artifactEnv = testEnv(artifact);
+    expect(packageRelease(artifact, "1.0.0", "rol111").code).toBe(0);
+    const humanUser = run("id", ["-un"]).stdout.trim();
+    const primaryGroup = run("id", ["-gn"]).stdout.trim();
+    const env = admin.env(root, {
+      MOTO_AI_USAGE_LOCAL_GROUP: primaryGroup,
+      MOTO_AI_USAGE_CREDENTIAL_GROUP: primaryGroup,
+      FAKE_SYSTEMD_ANALYZE_FAIL: "1",
+    });
+    const result = runScript(
+      "deploy-production.sh",
+      [
+        "install",
+        "--source-root",
+        artifactEnv.MOTO_DEPLOY_ROOT,
+        "--release",
+        "1.0.0-rol111",
+        "--no-start",
+      ],
+      env
+    );
+    expect(result.code).not.toBe(0);
+    expect(result.stderr).toContain("rolling back");
+    const log = fakeLog(root);
+    // Newly created deployment accounts/groups are cleaned up.
+    expect(log).toContain("groupdel moto-dev-center-ai-usage");
+    expect(log).toContain("groupdel moto-dev-center-api");
+    expect(log).toContain("userdel moto-dev-center-api");
+    // Pre-existing group/human identity passed via configuration are never deleted or re-created.
+    expect(log).not.toContain(`groupdel ${primaryGroup}`);
+    expect(log).not.toContain(`userdel ${humanUser}`);
+    expect(log).not.toContain(`groupadd --system ${primaryGroup}`);
+    expect(log).not.toContain(`--gid ${primaryGroup} ${humanUser}`);
+    expect(fs.existsSync(path.join(env.MOTO_DEPLOY_ETC_DIR, "ai-usage-publisher.env"))).toBe(false);
+    expect(fs.existsSync(path.join(root, "moto-dev-center-ai-usage"))).toBe(false);
   });
 });
 
@@ -2326,7 +3295,7 @@ describe("access probe permission semantics", () => {
   }
 
   function runProbe(
-    mode: "denied-path" | "socket-denied",
+    mode: "denied-path" | "socket-denied" | "readable-path",
     paths: string[],
     identity = currentIdentity()
   ) {
@@ -2374,6 +3343,19 @@ describe("access probe permission semantics", () => {
     expect(runProbe("denied-path", [noAccess, readable]).output).toContain(
       `PROBE_ACCESSIBLE ${readable}`
     );
+  });
+
+  test("readable-path probe distinguishes readable and inaccessible paths", () => {
+    const root = makeTemp("access-probe-readable");
+    const readable = path.join(root, "readable");
+    fs.writeFileSync(readable, "data");
+    fs.chmodSync(readable, 0o400);
+    expect(runProbe("readable-path", [readable]).output).toBe("PROBE_CONFIRMED_READABLE");
+    const unreadable = path.join(root, "unreadable");
+    fs.writeFileSync(unreadable, "secret");
+    fs.chmodSync(unreadable, 0o000);
+    expect(runProbe("readable-path", [unreadable]).output).toBe("PROBE_INACCESSIBLE");
+    expect(runProbe("readable-path", [path.join(root, "missing")]).output).toBe("PROBE_INACCESSIBLE");
   });
 
   test("socket probes distinguish denied, absent, non-socket, and credential failures", () => {
@@ -2787,4 +3769,1097 @@ describe("production unit Docker group policy helper", () => {
     expect(deploySource).toContain('for protected_unit in "$UNIT_API" "$UNIT_COLLECTOR" "$UNIT_PUBLISHER"');
     expect(deploySource).not.toContain("grep -Eq '^SupplementaryGroups=.*\\bdocker\\b|^Group=docker'");
   });
+});
+
+describe("dedicated AI usage publisher deployment", () => {
+  test("defaults disabled, validates manual provider prerequisites, renders isolation, and preserves state on disable", () => {
+    const root = makeTemp("ai-usage-hybrid");
+    const sourceRoot = makeTemp("ai-usage-hybrid-source");
+    const admin = makeFakeAdmin(root);
+    makeStaticDir(sourceRoot);
+    expect(packageRelease(sourceRoot, "1.0.0", "hyb111").code).toBe(0);
+    const humanUser = run("id", ["-un"]).stdout.trim();
+    const primaryGroup = run("id", ["-gn"]).stdout.trim();
+    const aiDir = path.join(root, "ai-runtime");
+    const stateDir = path.join(root, "ai-state");
+    const localDir = path.join(root, "ai-local");
+    const credentialDir = path.join(root, "credentials");
+    const credentialFile = path.join(credentialDir, "opencode-api-key");
+    const codexBin = path.join(root, "codex-mock");
+    fs.mkdirSync(credentialDir, { recursive: true });
+    fs.chmodSync(credentialDir, 0o700);
+    fs.writeFileSync(credentialFile, "test-only-not-a-real-key\n");
+    fs.chmodSync(credentialFile, 0o640);
+    fs.writeFileSync(codexBin, "#!/bin/sh\nexit 0\n");
+    fs.chmodSync(codexBin, 0o755);
+    const env = admin.env(root, {
+      MOTO_AI_USAGE_GROUP: primaryGroup,
+      MOTO_AI_USAGE_LOCAL_GROUP: primaryGroup,
+      MOTO_AI_USAGE_CREDENTIAL_GROUP: primaryGroup,
+      MOTO_SERVICE_USER_AI_USAGE_PUBLISHER: humanUser,
+      MOTO_DEPLOY_AI_USAGE_METADATA_DIR: aiDir,
+      MOTO_DEPLOY_AI_USAGE_STATE_DIR: stateDir,
+      MOTO_DEPLOY_AI_USAGE_LOCAL_DIR: localDir,
+      MOTO_DEPLOY_AI_USAGE_CREDENTIAL_FILE: credentialFile,
+      MOTO_AI_USAGE_CODEX_BIN: codexBin
+    });
+    const install = runScript(
+      "deploy-production.sh",
+      [
+        "install",
+        "--source-root",
+        path.join(sourceRoot, "opt"),
+        "--release",
+        "1.0.0-hyb111",
+        "--no-start",
+      ],
+      env
+    );
+    expect(install.code).toBe(0);
+    const envPath = path.join(env.MOTO_DEPLOY_ETC_DIR, "ai-usage-publisher.env");
+    const defaultEnv = fs.readFileSync(envPath, "utf8");
+    expect(defaultEnv).toContain("MOTO_AI_USAGE_OPENCODE_ENABLED=false");
+    expect(defaultEnv).toContain("MOTO_AI_USAGE_CODEX_ENABLED=false");
+    expect(defaultEnv).toContain("MOTO_AI_USAGE_LOCAL_ENABLED=false");
+    expect(defaultEnv).toContain(`MOTO_AI_USAGE_STATE_DIR=${stateDir}`);
+    const aiUnit = fs.readFileSync(
+      path.join(env.MOTO_DEPLOY_SYSTEMD_DIR, "moto-dev-center-ai-usage-publisher.service"),
+      "utf8"
+    );
+    expect(aiUnit).toContain(`User=${humanUser}`);
+    expect(aiUnit).toContain("ProtectHome=yes");
+    expect(aiUnit).toContain("CapabilityBoundingSet=\n");
+    expect(aiUnit).toContain("StateDirectory=moto-dev-center-ai-usage");
+    expect(aiUnit).toContain("RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX");
+    expect(aiUnit).not.toContain("docker.sock");
+    const publisherRelease = path.join(env.MOTO_DEPLOY_ROOT, "releases", "1.0.0-hyb111");
+    expect(fs.existsSync(path.join(publisherRelease, "bin", "moto-ai-usage-publisher"))).toBe(true);
+    const manifest = JSON.parse(fs.readFileSync(path.join(publisherRelease, "release.json"), "utf8"));
+    expect(manifest.has_ai_usage_publisher).toBe(true);
+    expect(manifest.components).toContain("ai_usage_publisher");
+
+    const status = runScript("deploy-production.sh", ["status"], env);
+    expect(status.code).toBe(0);
+    expect(status.stdout).toContain("ai_usage_opencode_enabled=false");
+    expect(status.stdout).toContain(`ai_usage_metadata_dir=${aiDir}`);
+
+    // Unsafe/missing manual prerequisites fail closed before writing env.
+    const missingCredential = runScript(
+      "deploy-production.sh",
+      ["configure", "--enable-ai-usage-opencode", "--no-start"],
+      { ...env, MOTO_DEPLOY_AI_USAGE_CREDENTIAL_FILE: path.join(root, "missing-key") }
+    );
+    expect(missingCredential.code).not.toBe(0);
+    expect(fs.readFileSync(envPath, "utf8")).toContain("MOTO_AI_USAGE_OPENCODE_ENABLED=false");
+    const insecureLocal = runScript(
+      "deploy-production.sh",
+      ["configure", "--enable-ai-usage-local", "--no-start"],
+      env
+    );
+    expect(insecureLocal.code).not.toBe(0);
+    expect(insecureLocal.stderr).toContain("Local Pi input directory must be manually provisioned");
+
+    // Provision owner-only local input dir (restricted group) and enable all adapters.
+    fs.mkdirSync(localDir, { recursive: true });
+    fs.chmodSync(localDir, 0o750);
+    const enable = runScript(
+      "deploy-production.sh",
+      [
+        "configure",
+        "--enable-ai-usage-opencode",
+        "--enable-ai-usage-chatgpt",
+        "--enable-ai-usage-local",
+        "--ai-usage-credential-file",
+        credentialFile,
+        "--no-start",
+      ],
+      env
+    );
+    expect(enable.code).toBe(0);
+    const enabledEnv = fs.readFileSync(envPath, "utf8");
+    expect(enabledEnv).toContain("MOTO_AI_USAGE_OPENCODE_ENABLED=true");
+    expect(enabledEnv).toContain("MOTO_AI_USAGE_CODEX_ENABLED=true");
+    expect(enabledEnv).toContain("MOTO_AI_USAGE_LOCAL_ENABLED=true");
+    expect(enabledEnv).toContain("MOTO_AI_USAGE_OPENCODE_CREDENTIAL_FILE=opencode-api-key");
+    expect(enabledEnv).toContain(`MOTO_AI_USAGE_OPENCODE_CREDENTIAL_SOURCE=${credentialFile}`);
+    const enabledAiUnit = fs.readFileSync(
+      path.join(env.MOTO_DEPLOY_SYSTEMD_DIR, "moto-dev-center-ai-usage-publisher.service"),
+      "utf8"
+    );
+    expect(enabledAiUnit).toContain(`LoadCredential=opencode-api-key:${credentialFile}`);
+    expect(enabledAiUnit).not.toContain(`MOTO_AI_USAGE_OPENCODE_CREDENTIAL_FILE=${credentialFile}`);
+    const collectorUnit = fs.readFileSync(
+      path.join(env.MOTO_DEPLOY_SYSTEMD_DIR, "moto-dev-center-collector.service"),
+      "utf8"
+    );
+    expect(collectorUnit).toContain(`SupplementaryGroups=moto-dev-center-workspace ${primaryGroup}`);
+    expect(collectorUnit).toContain(`ReadOnlyPaths=${env.MOTO_DEPLOY_ROOT} /run/moto-dev-center-workspace ${aiDir}`);
+    expect(collectorUnit).toContain("ProtectHome=yes");
+    expect(collectorUnit).not.toContain("docker.sock");
+    expect(collectorUnit).not.toMatch(/SupplementaryGroups=.*docker/);
+
+    // Disablement preserves state/credential/local input and removes collector AI bridge access.
+    const marker = path.join(stateDir, "usage.sqlite3");
+    fs.mkdirSync(stateDir, { recursive: true });
+    fs.chmodSync(stateDir, 0o700);
+    fs.writeFileSync(marker, "history");
+    const disable = runScript(
+      "deploy-production.sh",
+      [
+        "configure",
+        "--disable-ai-usage-opencode",
+        "--disable-ai-usage-chatgpt",
+        "--disable-ai-usage-local",
+        "--no-start",
+      ],
+      env
+    );
+    expect(disable.code).toBe(0);
+    const disabledEnv = fs.readFileSync(envPath, "utf8");
+    expect(disabledEnv).toContain("MOTO_AI_USAGE_OPENCODE_ENABLED=false");
+    expect(disabledEnv).toContain("MOTO_AI_USAGE_CODEX_ENABLED=false");
+    expect(disabledEnv).toContain("MOTO_AI_USAGE_LOCAL_ENABLED=false");
+    expect(fs.readFileSync(marker, "utf8")).toBe("history");
+    expect(fs.existsSync(localDir)).toBe(true);
+    expect(fs.existsSync(credentialFile)).toBe(true);
+    const disabledCollectorUnit = fs.readFileSync(
+      path.join(env.MOTO_DEPLOY_SYSTEMD_DIR, "moto-dev-center-collector.service"),
+      "utf8"
+    );
+    expect(disabledCollectorUnit).not.toContain(aiDir);
+    const disabledAiUnit = fs.readFileSync(
+      path.join(env.MOTO_DEPLOY_SYSTEMD_DIR, "moto-dev-center-ai-usage-publisher.service"),
+      "utf8"
+    );
+    expect(disabledAiUnit).not.toContain("LoadCredential=");
+    expect(disabledAiUnit).not.toContain(credentialFile);
+
+    // Upgrade preserves disabled/provider state and rollback to release without AI publisher disables it safely.
+    const legacyRelease = path.join(env.MOTO_DEPLOY_ROOT, "releases", "0.9.0-leg111");
+    fs.cpSync(publisherRelease, legacyRelease, { recursive: true });
+    fs.rmSync(path.join(legacyRelease, "bin", "moto-ai-usage-publisher"));
+    const sums = fs
+      .readFileSync(path.join(legacyRelease, "SHA256SUMS"), "utf8")
+      .split("\n")
+      .filter((line) => !line.includes("moto-ai-usage-publisher"))
+      .join("\n");
+    fs.writeFileSync(path.join(legacyRelease, "SHA256SUMS"), sums);
+    const rollback = runScript(
+      "deploy-production.sh",
+      ["rollback", "--release", "0.9.0-leg111", "--no-start"],
+      env
+    );
+    expect(rollback.code).toBe(0);
+    expect(rollback.stdout).toContain("AI usage publisher disabled");
+    expect(fs.existsSync(marker)).toBe(true);
+    expect(fs.existsSync(credentialFile)).toBe(true);
+
+    // Uninstall removes deployment-owned unit/runtime artifacts but preserves state, credentials, local input.
+    const uninstall = runScript("deploy-production.sh", ["uninstall"], env);
+    expect(uninstall.code).toBe(0);
+    expect(fs.existsSync(path.join(env.MOTO_DEPLOY_SYSTEMD_DIR, "moto-dev-center-ai-usage-publisher.service"))).toBe(false);
+    expect(fs.existsSync(marker)).toBe(true);
+    expect(fs.existsSync(credentialFile)).toBe(true);
+    expect(fs.existsSync(localDir)).toBe(true);
+  });
+
+  test("independent provider opt-in, prerequisite fail-closed, upgrade preservation, failed-upgrade rollback, and credential isolation", () => {
+    const root = makeTemp("ai-usage-audit");
+    const artifact = makeTemp("ai-usage-audit-artifact");
+    const admin = makeFakeAdmin(root);
+    makeStaticDir(artifact);
+    expect(packageRelease(artifact, "1.0.0", "aud111").code).toBe(0);
+    expect(packageRelease(artifact, "2.0.0", "aud222").code).toBe(0);
+    const artifactEnv = testEnv(artifact);
+    const humanUser = run("id", ["-un"]).stdout.trim();
+    const primaryGroup = run("id", ["-gn"]).stdout.trim();
+    const aiDir = path.join(root, "ai-runtime");
+    const stateDir = path.join(root, "ai-state");
+    const localDir = path.join(root, "ai-local");
+    const credentialDir = path.join(root, "credentials");
+    const credentialFile = path.join(credentialDir, "opencode-api-key");
+    const codexBin = path.join(root, "codex-mock");
+    fs.mkdirSync(credentialDir, { recursive: true });
+    fs.chmodSync(credentialDir, 0o700);
+    fs.writeFileSync(credentialFile, "synthetic-only-not-a-real-key\n");
+    fs.chmodSync(credentialFile, 0o640);
+    fs.writeFileSync(codexBin, "#!/bin/sh\nexit 0\n");
+    fs.chmodSync(codexBin, 0o755);
+    const env = admin.env(root, {
+      MOTO_AI_USAGE_GROUP: primaryGroup,
+      MOTO_AI_USAGE_LOCAL_GROUP: primaryGroup,
+      MOTO_AI_USAGE_CREDENTIAL_GROUP: primaryGroup,
+      MOTO_SERVICE_USER_AI_USAGE_PUBLISHER: humanUser,
+      MOTO_DEPLOY_AI_USAGE_METADATA_DIR: aiDir,
+      MOTO_DEPLOY_AI_USAGE_STATE_DIR: stateDir,
+      MOTO_DEPLOY_AI_USAGE_LOCAL_DIR: localDir,
+      MOTO_DEPLOY_AI_USAGE_CREDENTIAL_FILE: credentialFile,
+      MOTO_AI_USAGE_CODEX_BIN: codexBin
+    });
+    const install = runScript(
+      "deploy-production.sh",
+      [
+        "install",
+        "--source-root",
+        artifactEnv.MOTO_DEPLOY_ROOT,
+        "--release",
+        "1.0.0-aud111",
+        "--no-start",
+      ],
+      env
+    );
+    expect(install.code).toBe(0);
+    const envPath = path.join(env.MOTO_DEPLOY_ETC_DIR, "ai-usage-publisher.env");
+    const collectorEnvPath = path.join(env.MOTO_DEPLOY_ETC_DIR, "collector.env");
+    const unitDir = env.MOTO_DEPLOY_SYSTEMD_DIR;
+    const unit = (name: string) => fs.readFileSync(path.join(unitDir, name), "utf8");
+    const aiEnv = () => fs.readFileSync(envPath, "utf8");
+    const collectorEnv = () => fs.readFileSync(collectorEnvPath, "utf8");
+    const humanUid = run("id", ["-u", humanUser]).stdout.trim();
+    const credentialIsolationPaths = [credentialFile, stateDir, localDir];
+
+    // Service isolation and credential boundary: only the dedicated publisher gets AI credentials/state/local config.
+    const apiUnit = unit("moto-dev-center-api.service");
+    const collectorUnit = unit("moto-dev-center-collector.service");
+    const workspaceUnit = unit("moto-dev-center-workspace-publisher.service");
+    const dockerUnit = unit("moto-dev-center-docker-publisher.service");
+    const aiUnit = unit("moto-dev-center-ai-usage-publisher.service");
+    for (const forbidden of credentialIsolationPaths) {
+      expect(apiUnit).not.toContain(forbidden);
+      expect(collectorUnit).not.toContain(forbidden);
+      expect(workspaceUnit).not.toContain(forbidden);
+      expect(dockerUnit).not.toContain(forbidden);
+    }
+    expect(aiUnit).not.toContain(credentialFile);
+    expect(aiUnit).not.toContain(stateDir);
+    expect(aiUnit).toContain(`ReadOnlyPaths=-${localDir} -/run/moto-dev-center-workspace`);
+    for (const [name, content] of [
+      ["API", fs.readFileSync(path.join(env.MOTO_DEPLOY_ETC_DIR, "api.env"), "utf8")],
+      ["collector", fs.readFileSync(path.join(env.MOTO_DEPLOY_ETC_DIR, "collector.env"), "utf8")],
+      ["workspace publisher", fs.readFileSync(path.join(env.MOTO_DEPLOY_ETC_DIR, "publisher.env"), "utf8")],
+      ["Docker publisher", fs.readFileSync(path.join(env.MOTO_DEPLOY_ETC_DIR, "docker-publisher.env"), "utf8")]
+    ] as [string, string][]) {
+      expect(content, name).not.toContain("MOTO_AI_USAGE_OPENCODE_CREDENTIAL_FILE");
+      expect(content, name).not.toContain("MOTO_AI_USAGE_OPENCODE_CREDENTIAL_SOURCE");
+      expect(content, name).not.toContain("MOTO_AI_USAGE_STATE_DIR");
+      expect(content, name).not.toContain("MOTO_AI_USAGE_LOCAL_DIR");
+      expect(content, name).not.toContain("MOTO_AI_USAGE_CODEX_HOME");
+    }
+    expect(fs.readFileSync(path.join(env.MOTO_DEPLOY_ETC_DIR, "api.env"), "utf8")).not.toContain(aiDir);
+    expect(fs.readFileSync(path.join(env.MOTO_DEPLOY_ETC_DIR, "api.env"), "utf8")).not.toContain(envPath);
+    expect(aiUnit).toMatch(/InaccessiblePaths=.*\/home\/.*\/\.ssh/);
+    expect(aiUnit).toContain("-/srv/pi");
+    expect(aiUnit).toContain("-/run/moto-dev-center");
+    expect(aiUnit).toContain("-/run/moto-dev-center-docker");
+    const aiUnitDirectives = aiUnit
+      .split("\n")
+      .filter((line) => !line.trimStart().startsWith("#"))
+      .join("\n");
+    expect(aiUnitDirectives).not.toMatch(/docker\.sock|tmux|SSH_AUTH_SOCK|moto-dev-center-collector\.sock/);
+    expect(apiUnit).not.toContain("AI_USAGE");
+    expect(collectorUnit).not.toContain(aiDir);
+    expect(collectorUnit).not.toContain("MOTO_AI_USAGE");
+    expect(collectorEnv()).toContain("MOTO_AI_USAGE_METADATA_DIR=\n");
+    expect(collectorEnv()).toContain("MOTO_AI_USAGE_METADATA_GROUP=\n");
+    expect(collectorEnv()).toContain("MOTO_AI_USAGE_METADATA_OWNER_UID=\n");
+
+    // Independent enablement: enabling one provider keeps the others disabled and collector sees only bridge access.
+    fs.mkdirSync(localDir, { recursive: true });
+    fs.chmodSync(localDir, 0o750);
+    const enableOpenCode = runScript(
+      "deploy-production.sh",
+      ["configure", "--enable-ai-usage-opencode", "--no-start"],
+      env
+    );
+    if (enableOpenCode.code !== 0) console.error("ENABLE_OPENCODE_STDERR:", enableOpenCode.stderr, enableOpenCode.stdout);
+    expect(enableOpenCode.code).toBe(0);
+    expect(aiEnv()).toContain("MOTO_AI_USAGE_OPENCODE_ENABLED=true");
+    expect(aiEnv()).toContain("MOTO_AI_USAGE_CODEX_ENABLED=false");
+    expect(aiEnv()).toContain("MOTO_AI_USAGE_LOCAL_ENABLED=false");
+    expect(aiEnv()).toContain("MOTO_AI_USAGE_OPENCODE_CREDENTIAL_FILE=opencode-api-key");
+    expect(aiEnv()).toContain(`MOTO_AI_USAGE_OPENCODE_CREDENTIAL_SOURCE=${credentialFile}`);
+    expect(unit("moto-dev-center-ai-usage-publisher.service")).toContain(
+      `LoadCredential=opencode-api-key:${credentialFile}`
+    );
+    expect(unit("moto-dev-center-collector.service")).toContain(aiDir);
+    expect(collectorEnv()).toContain(`MOTO_AI_USAGE_METADATA_DIR=${aiDir}`);
+    expect(collectorEnv()).toContain(`MOTO_AI_USAGE_METADATA_GROUP=${primaryGroup}`);
+    expect(collectorEnv()).toContain(`MOTO_AI_USAGE_METADATA_OWNER_UID=${humanUid}`);
+    expect(collectorEnv()).toContain("MOTO_AI_USAGE_METADATA_STALE_AFTER_SECS=30");
+    expect(runScript("deploy-production.sh", ["configure", "--disable-ai-usage-opencode", "--no-start"], env).code).toBe(0);
+    expect(aiEnv()).toContain("MOTO_AI_USAGE_OPENCODE_ENABLED=false");
+    expect(unit("moto-dev-center-collector.service")).not.toContain(aiDir);
+    expect(unit("moto-dev-center-ai-usage-publisher.service")).not.toContain("LoadCredential=");
+    expect(collectorEnv()).toContain("MOTO_AI_USAGE_METADATA_DIR=\n");
+    expect(collectorEnv()).toContain("MOTO_AI_USAGE_METADATA_GROUP=\n");
+    expect(collectorEnv()).toContain("MOTO_AI_USAGE_METADATA_OWNER_UID=\n");
+
+    const enableChatGpt = runScript(
+      "deploy-production.sh",
+      ["configure", "--enable-ai-usage-chatgpt", "--no-start"],
+      env
+    );
+    expect(enableChatGpt.code).toBe(0);
+    expect(aiEnv()).toContain("MOTO_AI_USAGE_OPENCODE_ENABLED=false");
+    expect(aiEnv()).toContain("MOTO_AI_USAGE_CODEX_ENABLED=true");
+    expect(aiEnv()).toContain("MOTO_AI_USAGE_LOCAL_ENABLED=false");
+    expect(collectorEnv()).toContain(`MOTO_AI_USAGE_METADATA_DIR=${aiDir}`);
+    expect(runScript("deploy-production.sh", ["configure", "--disable-ai-usage-chatgpt", "--no-start"], env).code).toBe(0);
+    expect(aiEnv()).toContain("MOTO_AI_USAGE_CODEX_ENABLED=false");
+    expect(collectorEnv()).toContain("MOTO_AI_USAGE_METADATA_DIR=\n");
+
+    const enableLocal = runScript(
+      "deploy-production.sh",
+      ["configure", "--enable-ai-usage-local", "--no-start"],
+      env
+    );
+    expect(enableLocal.code).toBe(0);
+    expect(aiEnv()).toContain("MOTO_AI_USAGE_OPENCODE_ENABLED=false");
+    expect(aiEnv()).toContain("MOTO_AI_USAGE_CODEX_ENABLED=false");
+    expect(aiEnv()).toContain("MOTO_AI_USAGE_LOCAL_ENABLED=true");
+    expect(runScript("deploy-production.sh", ["configure", "--disable-ai-usage-local", "--no-start"], env).code).toBe(0);
+    expect(aiEnv()).toContain("MOTO_AI_USAGE_LOCAL_ENABLED=false");
+
+    // Missing/insecure manual prerequisites fail closed without mutating env enablement.
+    fs.chmodSync(credentialFile, 0o644);
+    const insecureCredential = runScript(
+      "deploy-production.sh",
+      ["configure", "--enable-ai-usage-opencode", "--no-start"],
+      env
+    );
+    expect(insecureCredential.code).not.toBe(0);
+    expect(insecureCredential.stderr).toContain("restricted mode 0640 or 0400");
+    expect(aiEnv()).toContain("MOTO_AI_USAGE_OPENCODE_ENABLED=false");
+    fs.chmodSync(credentialFile, 0o640);
+    const credLink = path.join(credentialDir, "opencode-link");
+    fs.symlinkSync(credentialFile, credLink);
+    const symlinkCredential = runScript(
+      "deploy-production.sh",
+      ["configure", "--enable-ai-usage-opencode", "--ai-usage-credential-file", credLink, "--no-start"],
+      env
+    );
+    expect(symlinkCredential.code).not.toBe(0);
+    expect(symlinkCredential.stderr.toLowerCase()).toContain("symlink");
+    fs.rmSync(credLink);
+    fs.rmSync(credentialFile);
+    const missingCredential = runScript(
+      "deploy-production.sh",
+      ["configure", "--enable-ai-usage-opencode", "--no-start"],
+      env
+    );
+    expect(missingCredential.code).not.toBe(0);
+    expect(missingCredential.stderr).toContain("missing or a symlink");
+    fs.writeFileSync(credentialFile, "synthetic-only-not-a-real-key\n");
+    fs.chmodSync(credentialFile, 0o640);
+    fs.rmSync(codexBin);
+    const missingCodex = runScript(
+      "deploy-production.sh",
+      ["configure", "--enable-ai-usage-chatgpt", "--no-start"],
+      env
+    );
+    expect(missingCodex.code).not.toBe(0);
+    expect(missingCodex.stderr).toContain("missing or not executable");
+    expect(aiEnv()).toContain("MOTO_AI_USAGE_CODEX_ENABLED=false");
+    fs.writeFileSync(codexBin, "#!/bin/sh\nexit 0\n");
+    fs.chmodSync(codexBin, 0o755);
+    fs.chmodSync(localDir, 0o755);
+    const insecureLocalMode = runScript(
+      "deploy-production.sh",
+      ["configure", "--enable-ai-usage-local", "--no-start"],
+      env
+    );
+    expect(insecureLocalMode.code).not.toBe(0);
+    expect(insecureLocalMode.stderr).toContain("mode 0750");
+    expect(aiEnv()).toContain("MOTO_AI_USAGE_LOCAL_ENABLED=false");
+    fs.chmodSync(localDir, 0o750);
+
+    // Enable all adapters, then verify failed upgrade rollback and successful upgrade preserve config/state.
+    const enableAll = runScript(
+      "deploy-production.sh",
+      [
+        "configure",
+        "--enable-ai-usage-opencode",
+        "--enable-ai-usage-chatgpt",
+        "--enable-ai-usage-local",
+        "--no-start",
+      ],
+      env
+    );
+    expect(enableAll.code).toBe(0);
+    const enabledEnv = aiEnv();
+    expect(enabledEnv).toContain("MOTO_AI_USAGE_OPENCODE_ENABLED=true");
+    expect(enabledEnv).toContain("MOTO_AI_USAGE_CODEX_ENABLED=true");
+    expect(enabledEnv).toContain("MOTO_AI_USAGE_LOCAL_ENABLED=true");
+    const enabledCollectorEnv = collectorEnv();
+    expect(enabledCollectorEnv).toContain(`MOTO_AI_USAGE_METADATA_DIR=${aiDir}`);
+    expect(enabledCollectorEnv).toContain(`MOTO_AI_USAGE_METADATA_OWNER_UID=${humanUid}`);
+    const marker = path.join(stateDir, "usage.sqlite3");
+    fs.mkdirSync(stateDir, { recursive: true });
+    fs.chmodSync(stateDir, 0o700);
+    fs.writeFileSync(marker, "persistent-private-history");
+    const beforeFailedCurrent = fs.readlinkSync(path.join(env.MOTO_DEPLOY_ROOT, "current"));
+    const failEnv = admin.env(root, {
+      MOTO_AI_USAGE_GROUP: primaryGroup,
+      MOTO_AI_USAGE_LOCAL_GROUP: primaryGroup,
+      MOTO_AI_USAGE_CREDENTIAL_GROUP: primaryGroup,
+      MOTO_SERVICE_USER_AI_USAGE_PUBLISHER: humanUser,
+      MOTO_DEPLOY_AI_USAGE_METADATA_DIR: aiDir,
+      MOTO_DEPLOY_AI_USAGE_STATE_DIR: stateDir,
+      MOTO_DEPLOY_AI_USAGE_LOCAL_DIR: localDir,
+      MOTO_DEPLOY_AI_USAGE_CREDENTIAL_FILE: credentialFile,
+      MOTO_AI_USAGE_CODEX_BIN: codexBin,
+      FAKE_SYSTEMD_ANALYZE_FAIL: "1"
+    });
+    const failedUpgrade = runScript(
+      "deploy-production.sh",
+      [
+        "upgrade",
+        "--source-root",
+        artifactEnv.MOTO_DEPLOY_ROOT,
+        "--release",
+        "2.0.0-aud222",
+        "--no-start",
+      ],
+      failEnv
+    );
+    expect(failedUpgrade.code).not.toBe(0);
+    expect(fs.readlinkSync(path.join(env.MOTO_DEPLOY_ROOT, "current"))).toBe(beforeFailedCurrent);
+    expect(fs.existsSync(path.join(env.MOTO_DEPLOY_ROOT, "releases", "2.0.0-aud222"))).toBe(false);
+    expect(aiEnv()).toBe(enabledEnv);
+    expect(collectorEnv()).toBe(enabledCollectorEnv);
+    expect(fs.readFileSync(marker, "utf8")).toBe("persistent-private-history");
+    expect(fs.existsSync(credentialFile)).toBe(true);
+    expect(fs.existsSync(localDir)).toBe(true);
+
+    const upgrade = runScript(
+      "deploy-production.sh",
+      [
+        "upgrade",
+        "--source-root",
+        artifactEnv.MOTO_DEPLOY_ROOT,
+        "--release",
+        "2.0.0-aud222",
+        "--no-start",
+      ],
+      env
+    );
+    expect(upgrade.code).toBe(0);
+    expect(fs.readlinkSync(path.join(env.MOTO_DEPLOY_ROOT, "current"))).toBe("releases/2.0.0-aud222");
+    expect(aiEnv()).toBe(enabledEnv);
+    expect(fs.readFileSync(marker, "utf8")).toBe("persistent-private-history");
+    expect(fs.existsSync(credentialFile)).toBe(true);
+    expect(fs.existsSync(localDir)).toBe(true);
+    const upgradedCollector = unit("moto-dev-center-collector.service");
+    expect(upgradedCollector).toContain(aiDir);
+    expect(upgradedCollector).not.toContain(credentialFile);
+    expect(upgradedCollector).not.toContain(stateDir);
+    expect(upgradedCollector).not.toContain(localDir);
+    expect(collectorEnv()).toBe(enabledCollectorEnv);
+    const upgradedAi = unit("moto-dev-center-ai-usage-publisher.service");
+    expect(upgradedAi).toContain("ExecStart=" + env.MOTO_DEPLOY_ROOT + "/current/bin/moto-ai-usage-publisher");
+    expect(upgradedAi).toContain(`LoadCredential=opencode-api-key:${credentialFile}`);
+
+    // Legacy rollback disables active AI usage safely while preserving private state/credentials/local input.
+    const legacyDir = path.join(env.MOTO_DEPLOY_ROOT, "releases", "1.5.0-legacy");
+    fs.cpSync(path.join(env.MOTO_DEPLOY_ROOT, "releases", "2.0.0-aud222"), legacyDir, { recursive: true });
+    fs.rmSync(path.join(legacyDir, "bin", "moto-ai-usage-publisher"));
+    const legacySums = fs
+      .readFileSync(path.join(legacyDir, "SHA256SUMS"), "utf8")
+      .split("\n")
+      .filter((line) => !line.includes("moto-ai-usage-publisher"))
+      .join("\n");
+    fs.writeFileSync(path.join(legacyDir, "SHA256SUMS"), legacySums);
+    const legacyRollback = runScript(
+      "deploy-production.sh",
+      ["rollback", "--release", "1.5.0-legacy", "--no-start"],
+      env
+    );
+    expect(legacyRollback.code).toBe(0);
+    expect(legacyRollback.stdout).toContain("AI usage publisher disabled");
+    expect(aiEnv()).toContain("MOTO_AI_USAGE_OPENCODE_ENABLED=false");
+    expect(aiEnv()).toContain("MOTO_AI_USAGE_CODEX_ENABLED=false");
+    expect(aiEnv()).toContain("MOTO_AI_USAGE_LOCAL_ENABLED=false");
+    expect(collectorEnv()).toContain("MOTO_AI_USAGE_METADATA_DIR=\n");
+    expect(unit("moto-dev-center-collector.service")).not.toContain(aiDir);
+    expect(unit("moto-dev-center-ai-usage-publisher.service")).not.toContain("LoadCredential=");
+    expect(fs.readFileSync(marker, "utf8")).toBe("persistent-private-history");
+    expect(fs.existsSync(credentialFile)).toBe(true);
+    expect(fs.existsSync(localDir)).toBe(true);
+  }, 30000);
+
+  test("configure applies effective provider changes, skips idempotent restarts, disables final integration, and rolls back restart failure", () => {
+    const root = makeTemp("ai-usage-reload");
+    const artifact = makeTemp("ai-usage-reload-artifact");
+    const admin = makeFakeAdmin(root);
+    makeStaticDir(artifact);
+    expect(packageRelease(artifact, "1.0.0", "rel111").code).toBe(0);
+    const humanUser = run("id", ["-un"]).stdout.trim();
+    const primaryGroup = run("id", ["-gn"]).stdout.trim();
+    const aiDir = path.join(root, "ai-runtime");
+    const stateDir = path.join(root, "ai-state");
+    const localDir = path.join(root, "ai-local");
+    const credentialDir = path.join(root, "credentials");
+    const credentialFile = path.join(credentialDir, "opencode-api-key");
+    const codexBin = path.join(root, "codex-mock");
+    fs.mkdirSync(credentialDir, { recursive: true });
+    fs.chmodSync(credentialDir, 0o700);
+    fs.writeFileSync(credentialFile, "reload-test-not-a-real-key\n");
+    fs.chmodSync(credentialFile, 0o640);
+    fs.writeFileSync(codexBin, "#!/bin/sh\nexit 0\n");
+    fs.chmodSync(codexBin, 0o755);
+    fs.mkdirSync(localDir, { recursive: true });
+    fs.chmodSync(localDir, 0o750);
+    fs.mkdirSync(stateDir, { recursive: true });
+    fs.chmodSync(stateDir, 0o700);
+    const marker = path.join(stateDir, "usage.sqlite3");
+    fs.writeFileSync(marker, "persistent-history");
+    const env = admin.env(root, {
+      MOTO_AI_USAGE_GROUP: primaryGroup,
+      MOTO_AI_USAGE_LOCAL_GROUP: primaryGroup,
+      MOTO_AI_USAGE_CREDENTIAL_GROUP: primaryGroup,
+      MOTO_SERVICE_USER_AI_USAGE_PUBLISHER: humanUser,
+      MOTO_DEPLOY_AI_USAGE_METADATA_DIR: aiDir,
+      MOTO_DEPLOY_AI_USAGE_STATE_DIR: stateDir,
+      MOTO_DEPLOY_AI_USAGE_LOCAL_DIR: localDir,
+      MOTO_DEPLOY_AI_USAGE_CREDENTIAL_FILE: credentialFile,
+      MOTO_AI_USAGE_CODEX_BIN: codexBin
+    });
+    const install = runScript(
+      "deploy-production.sh",
+      [
+        "install",
+        "--source-root",
+        path.join(artifact, "opt"),
+        "--release",
+        "1.0.0-rel111",
+        "--no-start",
+      ],
+      env
+    );
+    expect(install.code).toBe(0);
+    const envPath = path.join(env.MOTO_DEPLOY_ETC_DIR, "ai-usage-publisher.env");
+    const collectorEnvPath = path.join(env.MOTO_DEPLOY_ETC_DIR, "collector.env");
+    const unitDir = env.MOTO_DEPLOY_SYSTEMD_DIR;
+    const aiUnitPath = path.join(unitDir, "moto-dev-center-ai-usage-publisher.service");
+    const collectorUnitPath = path.join(unitDir, "moto-dev-center-collector.service");
+    const aiEnv = () => fs.readFileSync(envPath, "utf8");
+    const collectorEnv = () => fs.readFileSync(collectorEnvPath, "utf8");
+    const runtimeLines = () => {
+      const file = path.join(root, "proc", "7001", "environ");
+      return fs
+        .readFileSync(file)
+        .toString("utf8")
+        .split("\0")
+        .filter((line) => line.startsWith("MOTO_AI_USAGE_"))
+        .sort();
+    };
+    const savedLines = (content: string) =>
+      content
+        .split("\n")
+        .filter((line) => line.startsWith("MOTO_AI_USAGE_"))
+        .sort();
+    const expectEffective = () => {
+      expect(runtimeLines()).toEqual(savedLines(aiEnv()));
+    };
+    const serviceState = (kind: "enabled" | "active") =>
+      fs
+        .readFileSync(path.join(root, "systemctl-state", `moto-dev-center-ai-usage-publisher.service.${kind}`), "utf8")
+        .trim();
+    const configure = (args: string[], extra: Record<string, string> = {}) =>
+      runScript("deploy-production.sh", ["configure", ...args], { ...env, ...extra });
+
+    // OpenCode active, then enable ChatGPT: runtime must reflect both providers immediately.
+    const enableOpenCode = configure(["--enable-ai-usage-opencode"]);
+    expect(enableOpenCode.code).toBe(0);
+    expect(enableOpenCode.stdout).toContain("effective runtime verified");
+    expect(aiEnv()).toContain("MOTO_AI_USAGE_OPENCODE_ENABLED=true");
+    expect(aiEnv()).toContain("MOTO_AI_USAGE_CODEX_ENABLED=false");
+    expect(serviceState("enabled")).toBe("enabled");
+    expect(serviceState("active")).toBe("active");
+    expectEffective();
+
+    // Idempotent configuration must not restart the publisher or collector.
+    const logBeforeIdempotent = fakeLog(root);
+    const idempotent = configure(["--enable-ai-usage-opencode"]);
+    expect(idempotent.code).toBe(0);
+    expect(idempotent.stdout).toContain("configuration unchanged");
+    const idempotentLog = fakeLog(root).slice(logBeforeIdempotent.length);
+    expect(idempotentLog).not.toContain("systemctl restart");
+    expect(idempotentLog).not.toContain("systemctl daemon-reload");
+    expect(idempotentLog).not.toContain("systemctl disable");
+    expectEffective();
+
+    const logBeforeChatGpt = fakeLog(root);
+    const enableChatGpt = configure(["--enable-ai-usage-chatgpt"]);
+    expect(enableChatGpt.code).toBe(0);
+    expect(aiEnv()).toContain("MOTO_AI_USAGE_OPENCODE_ENABLED=true");
+    expect(aiEnv()).toContain("MOTO_AI_USAGE_CODEX_ENABLED=true");
+    expect(aiEnv()).toContain("MOTO_AI_USAGE_LOCAL_ENABLED=false");
+    const chatGptLog = fakeLog(root).slice(logBeforeChatGpt.length);
+    expect(chatGptLog).toContain("systemctl restart moto-dev-center-ai-usage-publisher.service");
+    expect(chatGptLog).not.toContain("systemctl restart moto-dev-center-collector.service");
+    expect(serviceState("active")).toBe("active");
+    expectEffective();
+    expect(fs.readFileSync(marker, "utf8")).toBe("persistent-history");
+    expect(fs.existsSync(credentialFile)).toBe(true);
+    expect(fs.existsSync(localDir)).toBe(true);
+
+    // Disable one provider while another remains active.
+    const disableChatGpt = configure(["--disable-ai-usage-chatgpt"]);
+    expect(disableChatGpt.code).toBe(0);
+    expect(aiEnv()).toContain("MOTO_AI_USAGE_OPENCODE_ENABLED=true");
+    expect(aiEnv()).toContain("MOTO_AI_USAGE_CODEX_ENABLED=false");
+    expect(serviceState("active")).toBe("active");
+    expectEffective();
+
+    // Enable local Pi while a provider is active.
+    const enableLocal = configure(["--enable-ai-usage-local"]);
+    expect(enableLocal.code).toBe(0);
+    expect(aiEnv()).toContain("MOTO_AI_USAGE_OPENCODE_ENABLED=true");
+    expect(aiEnv()).toContain("MOTO_AI_USAGE_LOCAL_ENABLED=true");
+    expect(serviceState("active")).toBe("active");
+    expectEffective();
+
+    // Disable the final integration: publisher is disabled/inactive and collector bridge removed.
+    const disableFinal = configure(["--disable-ai-usage-opencode", "--disable-ai-usage-local"]);
+    expect(disableFinal.code).toBe(0);
+    expect(aiEnv()).toContain("MOTO_AI_USAGE_OPENCODE_ENABLED=false");
+    expect(aiEnv()).toContain("MOTO_AI_USAGE_CODEX_ENABLED=false");
+    expect(aiEnv()).toContain("MOTO_AI_USAGE_LOCAL_ENABLED=false");
+    expect(collectorEnv()).toContain("MOTO_AI_USAGE_METADATA_DIR=\n");
+    expect(fs.readFileSync(collectorUnitPath, "utf8")).not.toContain(aiDir);
+    expect(serviceState("enabled")).toBe("disabled");
+    expect(serviceState("active")).toBe("inactive");
+    expect(fakeLog(root)).toContain("systemctl disable --now moto-dev-center-ai-usage-publisher.service");
+    expect(fs.readFileSync(marker, "utf8")).toBe("persistent-history");
+    expect(fs.existsSync(credentialFile)).toBe(true);
+    expect(fs.existsSync(localDir)).toBe(true);
+
+    // ChatGPT active, then enable OpenCode: runtime reloads with both providers enabled.
+    const enableChatGptOnly = configure(["--enable-ai-usage-chatgpt"]);
+    expect(enableChatGptOnly.code).toBe(0);
+    expect(aiEnv()).toContain("MOTO_AI_USAGE_OPENCODE_ENABLED=false");
+    expect(aiEnv()).toContain("MOTO_AI_USAGE_CODEX_ENABLED=true");
+    expect(serviceState("active")).toBe("active");
+    expectEffective();
+    const enableOpenCodeAfterChatGpt = configure(["--enable-ai-usage-opencode"]);
+    expect(enableOpenCodeAfterChatGpt.code).toBe(0);
+    expect(aiEnv()).toContain("MOTO_AI_USAGE_OPENCODE_ENABLED=true");
+    expect(aiEnv()).toContain("MOTO_AI_USAGE_CODEX_ENABLED=true");
+    expectEffective();
+
+    // Restart failure rolls back saved env, units, collector bridge, runtime, and persistent state.
+    expect(configure(["--disable-ai-usage-chatgpt"]).code).toBe(0);
+    expectEffective();
+    const beforeFailedEnv = aiEnv();
+    const beforeFailedCollectorEnv = collectorEnv();
+    const beforeFailedAiUnit = fs.readFileSync(aiUnitPath, "utf8");
+    const beforeFailedCollectorUnit = fs.readFileSync(collectorUnitPath, "utf8");
+    const beforeFailedRuntime = runtimeLines();
+    const logBeforeFailure = fakeLog(root);
+    const failedConfigure = configure(["--enable-ai-usage-chatgpt"], {
+      FAKE_SYSTEMCTL_RESTART_FAIL: "1"
+    });
+    expect(failedConfigure.code).not.toBe(0);
+    expect(aiEnv()).toBe(beforeFailedEnv);
+    expect(collectorEnv()).toBe(beforeFailedCollectorEnv);
+    expect(fs.readFileSync(aiUnitPath, "utf8")).toBe(beforeFailedAiUnit);
+    expect(fs.readFileSync(collectorUnitPath, "utf8")).toBe(beforeFailedCollectorUnit);
+    expect(runtimeLines()).toEqual(beforeFailedRuntime);
+    expect(serviceState("enabled")).toBe("enabled");
+    expect(serviceState("active")).toBe("active");
+    expect(failedConfigure.stderr + failedConfigure.stdout).toContain("rolling back");
+    expect(fs.readFileSync(marker, "utf8")).toBe("persistent-history");
+    expect(fs.existsSync(credentialFile)).toBe(true);
+    expect(fs.existsSync(localDir)).toBe(true);
+  }, 30000);
+
+  test("local Pi production provisioning uses a non-home path, rejects home traversal, migrates legacy disabled path, and documents exact steps", () => {
+    const root = makeTemp("ai-usage-local-provision");
+    const artifact = makeTemp("ai-usage-local-provision-artifact");
+    const admin = makeFakeAdmin(root);
+    makeStaticDir(artifact);
+    expect(packageRelease(artifact, "1.0.0", "loc111").code).toBe(0);
+    const humanUser = run("id", ["-un"]).stdout.trim();
+    const primaryGroup = run("id", ["-gn"]).stdout.trim();
+    const aiDir = path.join(root, "ai-runtime");
+    const stateDir = path.join(root, "ai-state");
+    const localDir = path.join(root, "ai-local-safe");
+    const env = admin.env(root, {
+      MOTO_AI_USAGE_GROUP: primaryGroup,
+      MOTO_AI_USAGE_LOCAL_GROUP: primaryGroup,
+      MOTO_AI_USAGE_CREDENTIAL_GROUP: primaryGroup,
+      MOTO_SERVICE_USER_AI_USAGE_PUBLISHER: humanUser,
+      MOTO_DEPLOY_AI_USAGE_METADATA_DIR: aiDir,
+      MOTO_DEPLOY_AI_USAGE_STATE_DIR: stateDir
+    });
+    const install = runScript(
+      "deploy-production.sh",
+      [
+        "install",
+        "--source-root",
+        path.join(artifact, "opt"),
+        "--release",
+        "1.0.0-loc111",
+        "--no-start",
+      ],
+      env
+    );
+    expect(install.code).toBe(0);
+    const envPath = path.join(env.MOTO_DEPLOY_ETC_DIR, "ai-usage-publisher.env");
+    const aiUnitPath = path.join(env.MOTO_DEPLOY_SYSTEMD_DIR, "moto-dev-center-ai-usage-publisher.service");
+    const defaultPath = "/var/lib/moto-dev-center-ai-usage-local";
+    expect(fs.readFileSync(envPath, "utf8")).toContain(`MOTO_AI_USAGE_LOCAL_DIR=${defaultPath}`);
+    expect(fs.readFileSync(aiUnitPath, "utf8")).toContain(`ReadOnlyPaths=-${defaultPath} -/run/moto-dev-center-workspace`);
+    expect(fs.readFileSync(envPath, "utf8")).not.toContain("/home/");
+
+    // Legacy home path is rejected explicitly rather than weakening /home or adding ACLs.
+    const homePath = `/home/${humanUser}/.local/state/moto-dev-center/ai-usage`;
+    const rejected = runScript(
+      "deploy-production.sh",
+      ["configure", "--enable-ai-usage-local", "--no-start"],
+      { ...env, MOTO_DEPLOY_AI_USAGE_LOCAL_DIR: homePath }
+    );
+    expect(rejected.code).not.toBe(0);
+    expect(rejected.stderr).toContain("outside /home");
+    expect(fs.readFileSync(envPath, "utf8")).toContain("MOTO_AI_USAGE_LOCAL_ENABLED=false");
+    expect(fs.readFileSync(envPath, "utf8")).not.toContain(homePath);
+
+    // Existing disabled legacy env migrates to the configured safe path on enable.
+    fs.writeFileSync(
+      envPath,
+      fs.readFileSync(envPath, "utf8").replace(`MOTO_AI_USAGE_LOCAL_DIR=${defaultPath}`, `MOTO_AI_USAGE_LOCAL_DIR=${homePath}`)
+    );
+    fs.mkdirSync(localDir, { recursive: true });
+    fs.chmodSync(localDir, 0o750);
+    const migrated = runScript(
+      "deploy-production.sh",
+      ["configure", "--enable-ai-usage-local", "--no-start"],
+      { ...env, MOTO_DEPLOY_AI_USAGE_LOCAL_DIR: localDir }
+    );
+    expect(migrated.code).toBe(0);
+    const migratedEnv = fs.readFileSync(envPath, "utf8");
+    expect(migratedEnv).toContain("MOTO_AI_USAGE_LOCAL_ENABLED=true");
+    expect(migratedEnv).toContain(`MOTO_AI_USAGE_LOCAL_DIR=${localDir}`);
+    expect(migratedEnv).not.toContain("/home/");
+    expect(fs.readFileSync(aiUnitPath, "utf8")).toContain(`ReadOnlyPaths=-${localDir} -/run/moto-dev-center-workspace`);
+
+    const doc = fs.readFileSync(path.join(REPO_ROOT, "docs/production-deployment.md"), "utf8");
+    expect(doc).toContain(defaultPath);
+    expect(doc).toContain("outside `/home`");
+    expect(doc).toContain("namei -l /var/lib/moto-dev-center-ai-usage-local");
+    expect(doc).toContain("install -d -m 0750 -o moto -g moto-dev-center-ai-usage-local");
+    expect(doc).toContain("runuser -u moto-dev-center-ai-usage -- test -x /var/lib/moto-dev-center-ai-usage-local");
+    expect(doc).toContain("--group-add");
+    expect(doc).toContain("do not `chmod`/`setfacl` `/home` or `/home/moto`");
+    expect(doc).toContain("MOTO_AI_USAGE_GROUP");
+    expect(doc).not.toContain("(default `/home/<workspace-owner>/.local/state/moto-dev-center/ai-usage`)");
+    const readme = fs.readFileSync(path.join(REPO_ROOT, "README.md"), "utf8");
+    expect(readme).toContain(defaultPath);
+    expect(readme).toContain("no `/home` permission or ACL changes");
+    const architecture = fs.readFileSync(path.join(REPO_ROOT, "docs/architecture.md"), "utf8");
+    expect(architecture).toContain("dedicated production path outside `/home`");
+  }, 30000);
+});
+
+describe("AI usage configure runtime verification and transactional rollback", () => {
+  const AI_UNIT = "moto-dev-center-ai-usage-publisher.service";
+  const COLLECTOR_UNIT = "moto-dev-center-collector.service";
+  const API_UNIT = "moto-dev-center-api.service";
+  const WORKSPACE_UNIT = "moto-dev-center-workspace-publisher.service";
+  const DOCKER_UNIT = "moto-dev-center-docker-publisher.service";
+
+  function makeConfigureFixture(label: string) {
+    const root = makeTemp(`${label}-root`);
+    const artifact = makeTemp(`${label}-artifact`);
+    const admin = makeFakeAdmin(root);
+    makeStaticDir(artifact);
+    expect(packageRelease(artifact, "1.0.0", `${label}111`).code).toBe(0);
+    const humanUser = run("id", ["-un"]).stdout.trim();
+    const primaryGroup = run("id", ["-gn"]).stdout.trim();
+    const aiDir = path.join(root, "ai-runtime");
+    const stateDir = path.join(root, "ai-state");
+    const localDir = path.join(root, "ai-local");
+    const credentialDir = path.join(root, "credentials");
+    const credentialFile = path.join(credentialDir, "opencode-api-key");
+    const codexBin = path.join(root, "codex-mock");
+    fs.mkdirSync(credentialDir, { recursive: true });
+    fs.chmodSync(credentialDir, 0o700);
+    fs.writeFileSync(credentialFile, "synthetic-configure-secret-not-real\n");
+    fs.chmodSync(credentialFile, 0o640);
+    fs.writeFileSync(codexBin, "#!/bin/sh\nexit 0\n");
+    fs.chmodSync(codexBin, 0o755);
+    fs.mkdirSync(localDir, { recursive: true });
+    fs.chmodSync(localDir, 0o750);
+    fs.mkdirSync(stateDir, { recursive: true });
+    fs.chmodSync(stateDir, 0o700);
+    const marker = path.join(stateDir, "usage.sqlite3");
+    fs.writeFileSync(marker, "persistent-state-marker");
+    const env = admin.env(root, {
+      MOTO_AI_USAGE_GROUP: primaryGroup,
+      MOTO_AI_USAGE_LOCAL_GROUP: primaryGroup,
+      MOTO_AI_USAGE_CREDENTIAL_GROUP: primaryGroup,
+      MOTO_SERVICE_USER_AI_USAGE_PUBLISHER: humanUser,
+      MOTO_DEPLOY_AI_USAGE_METADATA_DIR: aiDir,
+      MOTO_DEPLOY_AI_USAGE_STATE_DIR: stateDir,
+      MOTO_DEPLOY_AI_USAGE_LOCAL_DIR: localDir,
+      MOTO_DEPLOY_AI_USAGE_CREDENTIAL_FILE: credentialFile,
+      MOTO_AI_USAGE_CODEX_BIN: codexBin,
+      MOTO_DEPLOY_RUNTIME_VERIFY_INTERVAL_SECS: "0"
+    });
+    const install = runScript(
+      "deploy-production.sh",
+      [
+        "install",
+        "--source-root",
+        path.join(artifact, "opt"),
+        "--release",
+        `1.0.0-${label}111`,
+        "--no-start",
+      ],
+      env
+    );
+    expect(install.code).toBe(0);
+    const envPath = path.join(env.MOTO_DEPLOY_ETC_DIR, "ai-usage-publisher.env");
+    const collectorEnvPath = path.join(env.MOTO_DEPLOY_ETC_DIR, "collector.env");
+    const unitDir = env.MOTO_DEPLOY_SYSTEMD_DIR;
+    const stateRoot = path.join(root, "systemctl-state");
+    const seedService = (unit: string, enabled: boolean, active: boolean) => {
+      fs.mkdirSync(stateRoot, { recursive: true });
+      fs.writeFileSync(path.join(stateRoot, `${unit}.enabled`), `${enabled ? "enabled" : "disabled"}\n`);
+      fs.writeFileSync(path.join(stateRoot, `${unit}.active`), `${active ? "active" : "inactive"}\n`);
+    };
+    const serviceState = (unit: string, kind: "enabled" | "active") => {
+      const file = path.join(stateRoot, `${unit}.${kind}`);
+      return fs.existsSync(file)
+        ? fs.readFileSync(file, "utf8").trim()
+        : kind === "enabled"
+          ? "disabled"
+          : "inactive";
+    };
+    const aiEnv = () => fs.readFileSync(envPath, "utf8");
+    const savedLines = (content: string) =>
+      content
+        .split("\n")
+        .filter((line) => line.startsWith("MOTO_AI_USAGE_"))
+        .sort();
+    const rawEnviron = (pid = 7001) => fs.readFileSync(path.join(root, "proc", String(pid), "environ"));
+    const runtimeLines = (pid = 7001) =>
+      rawEnviron(pid)
+        .toString("utf8")
+        .split("\0")
+        .filter((line) => line.length > 0 && line.startsWith("MOTO_AI_USAGE_"))
+        .sort();
+    const configure = (args: string[], extra: Record<string, string> = {}) =>
+      runScript("deploy-production.sh", ["configure", ...args], { ...env, ...extra });
+    const logDelta = (from: string) => fakeLog(root).slice(from.length);
+    return {
+      root,
+      env,
+      envPath,
+      collectorEnvPath,
+      unitDir,
+      stateRoot,
+      credentialFile,
+      localDir,
+      marker,
+      seedService,
+      serviceState,
+      aiEnv,
+      savedLines,
+      rawEnviron,
+      runtimeLines,
+      configure,
+      logDelta
+    };
+  }
+
+  test("parses NUL-delimited process environments, handles startup races/PID changes, rejects mismatches, and distinguishes empty data", () => {
+    const fx = makeConfigureFixture("runtime-verify");
+
+    expect(fx.configure(["--enable-ai-usage-opencode"]).code).toBe(0);
+    const raw = fx.rawEnviron(7001);
+    expect(raw.includes(0)).toBe(true);
+    expect(raw.toString("utf8")).not.toContain("\nMOTO_AI_USAGE_");
+    expect(fs.readFileSync(path.join(fx.root, "proc", "7001", "cgroup"), "utf8")).toContain(
+      "moto-dev-center-ai-usage-publisher.service"
+    );
+    expect(fx.runtimeLines()).toEqual(fx.savedLines(fx.aiEnv()));
+
+    // Successful local enable while both provider integrations are already active.
+    expect(fx.configure(["--enable-ai-usage-chatgpt"]).code).toBe(0);
+    const enableLocal = fx.configure(["--enable-ai-usage-local"]);
+    expect(enableLocal.code).toBe(0);
+    expect(fx.aiEnv()).toContain("MOTO_AI_USAGE_OPENCODE_ENABLED=true");
+    expect(fx.aiEnv()).toContain("MOTO_AI_USAGE_CODEX_ENABLED=true");
+    expect(fx.aiEnv()).toContain("MOTO_AI_USAGE_LOCAL_ENABLED=true");
+    expect(fx.runtimeLines()).toEqual(fx.savedLines(fx.aiEnv()));
+
+    // Existing idempotent behavior remains: no service mutations.
+    const beforeIdempotentLog = fakeLog(fx.root);
+    const idempotent = fx.configure(["--enable-ai-usage-local"]);
+    expect(idempotent.code).toBe(0);
+    expect(idempotent.stdout).toContain("configuration unchanged");
+    const idempotentDelta = fx.logDelta(beforeIdempotentLog);
+    expect(idempotentDelta).not.toContain("systemctl restart");
+    expect(idempotentDelta).not.toContain("systemctl daemon-reload");
+
+    // Temporarily empty procfs during startup must retry and then confirm the environment.
+    const beforeEmptyLog = fakeLog(fx.root);
+    const emptyRetry = fx.configure(["--disable-ai-usage-local"], {
+      FAKE_AI_USAGE_STARTUP_EMPTY_SHOWS: "3",
+      MOTO_DEPLOY_RUNTIME_VERIFY_ATTEMPTS: "12"
+    });
+    expect(emptyRetry.code).toBe(0);
+    expect(fx.aiEnv()).toContain("MOTO_AI_USAGE_LOCAL_ENABLED=false");
+    expect(fx.aiEnv()).toContain("MOTO_AI_USAGE_OPENCODE_ENABLED=true");
+    expect(fx.aiEnv()).toContain("MOTO_AI_USAGE_CODEX_ENABLED=true");
+    expect(fx.runtimeLines()).toEqual(fx.savedLines(fx.aiEnv()));
+    expect(fx.logDelta(beforeEmptyLog)).toContain("systemctl show -p MainPID --value moto-dev-center-ai-usage-publisher.service");
+
+    // MainPID changing after restart must re-resolve to the live associated process.
+    const beforePidLog = fakeLog(fx.root);
+    const pidChange = fx.configure(["--enable-ai-usage-local"], {
+      FAKE_AI_USAGE_PID_SEQUENCE: "7001,7002",
+      MOTO_DEPLOY_RUNTIME_VERIFY_ATTEMPTS: "8"
+    });
+    expect(pidChange.code).toBe(0);
+    expect(fx.runtimeLines(7002)).toEqual(fx.savedLines(fx.aiEnv()));
+    expect(fx.aiEnv()).toContain("MOTO_AI_USAGE_LOCAL_ENABLED=true");
+    expect(fx.logDelta(beforePidLog)).toContain("systemctl show -p MainPID --value moto-dev-center-ai-usage-publisher.service");
+    fs.rmSync(path.join(fx.stateRoot, "ai-pid-seq-index"), { force: true });
+
+    // Actual runtime value mismatch fails closed and reports only key names, then rolls back.
+    const beforeMismatchEnv = fx.aiEnv();
+    const mismatch = fx.configure(["--disable-ai-usage-local"], {
+      FAKE_AI_USAGE_ENV_MISMATCH_KEY: "MOTO_AI_USAGE_LOCAL_ENABLED",
+      FAKE_AI_USAGE_ENV_MISMATCH_VALUE: "true",
+      MOTO_DEPLOY_RUNTIME_VERIFY_ATTEMPTS: "3"
+    });
+    expect(mismatch.code).not.toBe(0);
+    expect(mismatch.stderr).toContain("saved and effective runtime AI usage configuration disagree for key(s)");
+    expect(mismatch.stderr).toContain("MOTO_AI_USAGE_LOCAL_ENABLED");
+    expect(`${mismatch.stdout}\n${mismatch.stderr}`).not.toContain("synthetic-configure-secret-not-real");
+    expect(fx.aiEnv()).toBe(beforeMismatchEnv);
+    expect(fx.runtimeLines()).toEqual(fx.savedLines(fx.aiEnv()));
+
+    // Permanently empty process environment reports empty data distinctly from a mismatch.
+    const emptyFailure = fx.configure(["--disable-ai-usage-local"], {
+      FAKE_AI_USAGE_STARTUP_EMPTY_SHOWS: "99",
+      MOTO_DEPLOY_RUNTIME_VERIFY_ATTEMPTS: "2"
+    });
+    expect(emptyFailure.code).not.toBe(0);
+    expect(emptyFailure.stderr).toContain("runtime environment is empty after activation");
+    expect(emptyFailure.stderr).not.toContain("configuration disagree");
+
+    // Missing/unreadable runtime environment is reported distinctly and fails closed.
+    const missingFailure = fx.configure(["--disable-ai-usage-local"], {
+      FAKE_AI_USAGE_ENV_MISSING: "1",
+      MOTO_DEPLOY_RUNTIME_VERIFY_ATTEMPTS: "2"
+    });
+    expect(missingFailure.code).not.toBe(0);
+    expect(missingFailure.stderr).toContain("runtime environment is unreadable after activation");
+    expect(missingFailure.stderr).not.toContain("configuration disagree");
+    expect(fs.existsSync(fx.marker)).toBe(true);
+    expect(fs.existsSync(fx.credentialFile)).toBe(true);
+  }, 60000);
+
+  test("failed AI configuration preserves unrelated enabled/active services, restores previous state, and reports rollback failures", () => {
+    const fx = makeConfigureFixture("transaction-rollback");
+    fx.seedService(API_UNIT, true, true);
+    fx.seedService(COLLECTOR_UNIT, true, true);
+    fx.seedService(WORKSPACE_UNIT, true, true);
+    fx.seedService(DOCKER_UNIT, true, true);
+    const dockerEnvPath = path.join(fx.env.MOTO_DEPLOY_ETC_DIR, "docker-publisher.env");
+    const dockerEnvBefore = fs.readFileSync(dockerEnvPath, "utf8");
+    const dockerUnitPath = path.join(fx.unitDir, "moto-dev-center-docker-publisher.service");
+    const dockerUnitBefore = fs.readFileSync(dockerUnitPath, "utf8");
+    const workspaceEnvPath = path.join(fx.env.MOTO_DEPLOY_ETC_DIR, "publisher.env");
+    const workspaceEnvBefore = fs.readFileSync(workspaceEnvPath, "utf8");
+    const apiEnvPath = path.join(fx.env.MOTO_DEPLOY_ETC_DIR, "api.env");
+    const apiEnvBefore = fs.readFileSync(apiEnvPath, "utf8");
+    const currentBefore = fs.readlinkSync(path.join(fx.env.MOTO_DEPLOY_ROOT, "current"));
+    const releasesBefore = fs.readdirSync(path.join(fx.env.MOTO_DEPLOY_ROOT, "releases")).sort();
+
+    expect(fx.configure(["--enable-ai-usage-opencode"]).code).toBe(0);
+    expect(fx.configure(["--enable-ai-usage-chatgpt"]).code).toBe(0);
+    expect(fx.serviceState(DOCKER_UNIT, "enabled")).toBe("enabled");
+    expect(fx.serviceState(DOCKER_UNIT, "active")).toBe("active");
+    expect(fx.serviceState(WORKSPACE_UNIT, "enabled")).toBe("enabled");
+    expect(fx.serviceState(WORKSPACE_UNIT, "active")).toBe("active");
+    expect(fx.serviceState(API_UNIT, "enabled")).toBe("enabled");
+    expect(fx.serviceState(API_UNIT, "active")).toBe("active");
+    expect(fx.serviceState(COLLECTOR_UNIT, "enabled")).toBe("enabled");
+    expect(fx.serviceState(COLLECTOR_UNIT, "active")).toBe("active");
+    expect(fx.serviceState(AI_UNIT, "enabled")).toBe("enabled");
+    expect(fx.serviceState(AI_UNIT, "active")).toBe("active");
+
+    const beforeFailureEnv = fx.aiEnv();
+    const beforeFailureLog = fakeLog(fx.root);
+    const failedLocal = fx.configure(["--enable-ai-usage-local"], {
+      FAKE_AI_USAGE_ENV_MISMATCH_KEY: "MOTO_AI_USAGE_LOCAL_ENABLED",
+      FAKE_AI_USAGE_ENV_MISMATCH_VALUE: "false",
+      MOTO_DEPLOY_RUNTIME_VERIFY_ATTEMPTS: "2"
+    });
+    expect(failedLocal.code).not.toBe(0);
+    const failureDelta = fx.logDelta(beforeFailureLog);
+    // No unrelated service may be disabled, stopped, started, restarted, or targeted by rollback mutations.
+    for (const unit of [DOCKER_UNIT, WORKSPACE_UNIT, API_UNIT, COLLECTOR_UNIT]) {
+      expect(failureDelta).not.toMatch(new RegExp(`systemctl (enable|disable|stop|start|restart) ${unit}`));
+    }
+    expect(failureDelta).toContain(AI_UNIT);
+    expect(fx.aiEnv()).toBe(beforeFailureEnv);
+    expect(fx.aiEnv()).toContain("MOTO_AI_USAGE_OPENCODE_ENABLED=true");
+    expect(fx.aiEnv()).toContain("MOTO_AI_USAGE_CODEX_ENABLED=true");
+    expect(fx.aiEnv()).toContain("MOTO_AI_USAGE_LOCAL_ENABLED=false");
+    expect(fx.runtimeLines()).toEqual(fx.savedLines(fx.aiEnv()));
+    expect(fx.serviceState(DOCKER_UNIT, "enabled")).toBe("enabled");
+    expect(fx.serviceState(DOCKER_UNIT, "active")).toBe("active");
+    expect(fx.serviceState(WORKSPACE_UNIT, "enabled")).toBe("enabled");
+    expect(fx.serviceState(WORKSPACE_UNIT, "active")).toBe("active");
+    expect(fx.serviceState(API_UNIT, "enabled")).toBe("enabled");
+    expect(fx.serviceState(API_UNIT, "active")).toBe("active");
+    expect(fx.serviceState(COLLECTOR_UNIT, "enabled")).toBe("enabled");
+    expect(fx.serviceState(COLLECTOR_UNIT, "active")).toBe("active");
+    expect(fx.serviceState(AI_UNIT, "enabled")).toBe("enabled");
+    expect(fx.serviceState(AI_UNIT, "active")).toBe("active");
+    expect(fs.readFileSync(dockerEnvPath, "utf8")).toBe(dockerEnvBefore);
+    expect(fs.readFileSync(dockerUnitPath, "utf8")).toBe(dockerUnitBefore);
+    expect(fs.readFileSync(workspaceEnvPath, "utf8")).toBe(workspaceEnvBefore);
+    expect(fs.readFileSync(apiEnvPath, "utf8")).toBe(apiEnvBefore);
+    expect(fs.readlinkSync(path.join(fx.env.MOTO_DEPLOY_ROOT, "current"))).toBe(currentBefore);
+    expect(fs.readdirSync(path.join(fx.env.MOTO_DEPLOY_ROOT, "releases")).sort()).toEqual(releasesBefore);
+    expect(fs.existsSync(fx.marker)).toBe(true);
+    expect(fs.existsSync(fx.credentialFile)).toBe(true);
+    expect(fs.existsSync(fx.localDir)).toBe(true);
+
+    // Rollback failure must be reported explicitly while unrelated services remain untouched.
+    const beforeRollbackFailureLog = fakeLog(fx.root);
+    const rollbackFailure = fx.configure(["--enable-ai-usage-local"], {
+      FAKE_SYSTEMCTL_RESTART_FAIL: "1",
+      FAKE_SYSTEMCTL_START_FAIL: "1"
+    });
+    expect(rollbackFailure.code).not.toBe(0);
+    expect(rollbackFailure.stderr).toContain("rollback failed");
+    expect(rollbackFailure.stderr).toContain(AI_UNIT);
+    const rollbackDelta = fx.logDelta(beforeRollbackFailureLog);
+    for (const unit of [DOCKER_UNIT, WORKSPACE_UNIT, API_UNIT, COLLECTOR_UNIT]) {
+      expect(rollbackDelta).not.toMatch(new RegExp(`systemctl (enable|disable|stop|start|restart) ${unit}`));
+    }
+    expect(fx.aiEnv()).toBe(beforeFailureEnv);
+    expect(fx.serviceState(DOCKER_UNIT, "enabled")).toBe("enabled");
+    expect(fx.serviceState(DOCKER_UNIT, "active")).toBe("active");
+    expect(fx.serviceState(WORKSPACE_UNIT, "enabled")).toBe("enabled");
+    expect(fx.serviceState(WORKSPACE_UNIT, "active")).toBe("active");
+    expect(fx.serviceState(API_UNIT, "enabled")).toBe("enabled");
+    expect(fx.serviceState(API_UNIT, "active")).toBe("active");
+    expect(fx.serviceState(COLLECTOR_UNIT, "enabled")).toBe("enabled");
+    expect(fx.serviceState(COLLECTOR_UNIT, "active")).toBe("active");
+    expect(fs.readFileSync(dockerEnvPath, "utf8")).toBe(dockerEnvBefore);
+    expect(fs.readFileSync(dockerUnitPath, "utf8")).toBe(dockerUnitBefore);
+    expect(fs.readlinkSync(path.join(fx.env.MOTO_DEPLOY_ROOT, "current"))).toBe(currentBefore);
+    expect(fs.readdirSync(path.join(fx.env.MOTO_DEPLOY_ROOT, "releases")).sort()).toEqual(releasesBefore);
+    expect(fs.existsSync(fx.marker)).toBe(true);
+    expect(fs.existsSync(fx.credentialFile)).toBe(true);
+  }, 60000);
 });

@@ -1130,6 +1130,8 @@ pub enum ProtocolMethod {
     GetSystem,
     /// Collect and return a fresh Docker container snapshot.
     GetContainers,
+    /// Collect and return dedicated hybrid AI usage metadata.
+    GetAiUsage,
 }
 
 /// Request sent from the API to the collector.
@@ -1192,6 +1194,12 @@ pub enum ProtocolResult {
         /// Additive Docker metadata bridge status when applicable.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         docker_metadata: Option<DockerMetadataStatus>,
+        /// Dedicated hybrid AI usage bridge snapshot when requested.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ai_usage: Option<Box<crate::ai_usage::AiUsageBridgeFile>>,
+        /// Additive AI usage metadata status when applicable.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ai_usage_metadata: Option<crate::ai_usage::AiUsageMetadataStatus>,
     },
     /// Structured protocol error response.
     Error {
@@ -1229,6 +1237,8 @@ impl ProtocolResponse {
                 containers: None,
                 workspace_metadata: None,
                 docker_metadata: None,
+                ai_usage: None,
+                ai_usage_metadata: None,
             },
         }
     }
@@ -1248,6 +1258,8 @@ impl ProtocolResponse {
                 containers: None,
                 workspace_metadata: None,
                 docker_metadata: None,
+                ai_usage: None,
+                ai_usage_metadata: None,
             },
         }
     }
@@ -1271,6 +1283,8 @@ impl ProtocolResponse {
                 containers: None,
                 workspace_metadata,
                 docker_metadata: None,
+                ai_usage: None,
+                ai_usage_metadata: None,
             },
         }
     }
@@ -1294,6 +1308,8 @@ impl ProtocolResponse {
                 containers: None,
                 workspace_metadata,
                 docker_metadata: None,
+                ai_usage: None,
+                ai_usage_metadata: None,
             },
         }
     }
@@ -1317,6 +1333,8 @@ impl ProtocolResponse {
                 containers: None,
                 workspace_metadata,
                 docker_metadata: None,
+                ai_usage: None,
+                ai_usage_metadata: None,
             },
         }
     }
@@ -1336,6 +1354,8 @@ impl ProtocolResponse {
                 containers: None,
                 workspace_metadata: None,
                 docker_metadata: None,
+                ai_usage: None,
+                ai_usage_metadata: None,
             },
         }
     }
@@ -1355,6 +1375,8 @@ impl ProtocolResponse {
                 containers: None,
                 workspace_metadata: None,
                 docker_metadata: None,
+                ai_usage: None,
+                ai_usage_metadata: None,
             },
         }
     }
@@ -1374,6 +1396,8 @@ impl ProtocolResponse {
                 containers: None,
                 workspace_metadata: None,
                 docker_metadata: None,
+                ai_usage: None,
+                ai_usage_metadata: None,
             },
         }
     }
@@ -1393,6 +1417,33 @@ impl ProtocolResponse {
                 containers: Some(Box::new(containers)),
                 workspace_metadata: None,
                 docker_metadata: None,
+                ai_usage: None,
+                ai_usage_metadata: None,
+            },
+        }
+    }
+
+    /// Build a successful hybrid AI usage response with additive bridge status.
+    #[must_use]
+    pub fn ok_ai_usage_with_metadata(
+        request_id: impl Into<String>,
+        ai_usage: Option<crate::ai_usage::AiUsageBridgeFile>,
+        ai_usage_metadata: Option<crate::ai_usage::AiUsageMetadataStatus>,
+    ) -> Self {
+        Self {
+            protocol_version: PROTOCOL_VERSION,
+            request_id: Some(request_id.into()),
+            result: ProtocolResult::Ok {
+                snapshot: None,
+                projects: None,
+                agents: None,
+                openspec: None,
+                system: None,
+                containers: None,
+                workspace_metadata: None,
+                docker_metadata: None,
+                ai_usage: ai_usage.map(Box::new),
+                ai_usage_metadata,
             },
         }
     }
@@ -1416,6 +1467,8 @@ impl ProtocolResponse {
                 containers: Some(Box::new(containers)),
                 workspace_metadata: None,
                 docker_metadata,
+                ai_usage: None,
+                ai_usage_metadata: None,
             },
         }
     }

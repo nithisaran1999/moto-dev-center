@@ -4,11 +4,12 @@ use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use moto_dev_center_core::{
-    AgentMonitoringSnapshot, ContainerSnapshot, DockerAvailability, DockerMetadataSource,
-    DockerMetadataStatus, DockerStatus, MAX_RESPONSE_BYTES, OpenSpecSnapshot, PROTOCOL_VERSION,
-    ProjectDiscoverySnapshot, ProtocolErrorCode, ProtocolResponse, ProtocolResult,
-    SnapshotFreshness, SystemSnapshot, WorkspaceDomainName, WorkspaceDomainState,
-    WorkspaceDomainStatus, WorkspaceMetadataSource, WorkspaceMetadataStatus,
+    AgentMonitoringSnapshot, AiUsageAvailability, AiUsageBridgeFile, AiUsageMetadataStatus,
+    ContainerSnapshot, DockerAvailability, DockerMetadataSource, DockerMetadataStatus,
+    DockerStatus, MAX_RESPONSE_BYTES, OpenSpecSnapshot, PROTOCOL_VERSION, ProjectDiscoverySnapshot,
+    ProtocolErrorCode, ProtocolResponse, ProtocolResult, SnapshotFreshness, SystemSnapshot,
+    WorkspaceDomainName, WorkspaceDomainState, WorkspaceDomainStatus, WorkspaceMetadataSource,
+    WorkspaceMetadataStatus,
 };
 use moto_dev_center_docker::bridge::{
     BridgeAccess as DockerBridgeAccess, build_docker_status,
@@ -22,7 +23,7 @@ use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::agents::{AgentMonitoringConfig, collect_agents};
-use crate::config::{DockerConfig, SystemConfig, WorkspaceMetadataConfig};
+use crate::config::{AiUsageMetadataConfig, DockerConfig, SystemConfig, WorkspaceMetadataConfig};
 use crate::discovery::{ProjectDiscoveryConfig, collect_projects};
 use crate::docker::collect_containers;
 use crate::host::collect_snapshot;
@@ -178,10 +179,38 @@ pub async fn process_request_with_infrastructure_and_workspace(
     docker: &DockerConfig,
     workspace_metadata: &WorkspaceMetadataConfig,
 ) -> ProtocolResponse {
+    process_request_with_infrastructure_workspace_and_ai_usage(
+        bytes,
+        discovery,
+        agent_monitoring,
+        openspec_collection,
+        system,
+        docker,
+        workspace_metadata,
+        &AiUsageMetadataConfig::default(),
+    )
+    .await
+}
+
+/// Process all request methods including workspace and dedicated AI usage bridge configuration.
+#[allow(clippy::too_many_arguments)]
+pub async fn process_request_with_infrastructure_workspace_and_ai_usage(
+    bytes: &[u8],
+    discovery: &ProjectDiscoveryConfig,
+    agent_monitoring: &AgentMonitoringConfig,
+    openspec_collection: &OpenSpecCollectionConfig,
+    system: &SystemConfig,
+    docker: &DockerConfig,
+    workspace_metadata: &WorkspaceMetadataConfig,
+    ai_usage_metadata: &AiUsageMetadataConfig,
+) -> ProtocolResponse {
     let request = match parse_request(bytes) {
         Ok(request) => request,
         Err(response) => return response,
     };
+    if request.method == "get_ai_usage" {
+        return ai_usage_response(request.request_id, ai_usage_metadata);
+    }
     if let Some(response) = process_bridge_request(&request, workspace_metadata) {
         return response;
     }
@@ -212,6 +241,130 @@ pub async fn process_request_with_infrastructure_and_workspace(
             }
         }
         _ => unsupported_method(request),
+    }
+}
+
+fn ai_usage_response(request_id: String, config: &AiUsageMetadataConfig) -> ProtocolResponse {
+    let Some(directory) = config.directory.as_deref() else {
+        return fit_ai_usage_response(
+            request_id,
+            None,
+            Some(AiUsageMetadataStatus::disabled()),
+            config.stale_after,
+        );
+    };
+    let access = BridgeAccess {
+        group_gid: config.group_gid,
+        owner_uid: config.owner_uid,
+        max_file_bytes: config.max_file_bytes,
+    };
+    let now = current_unix_ms();
+    match moto_dev_center_workspace::ai_usage_bridge::read_validated_ai_usage_snapshot(
+        directory, &access,
+    ) {
+        Err(error) => fit_ai_usage_response(
+            request_id,
+            None,
+            Some(AiUsageMetadataStatus::bridge_unavailable(error.to_string())),
+            config.stale_after,
+        ),
+        Ok(file) => {
+            let metadata = moto_dev_center_workspace::ai_usage_bridge::build_ai_usage_metadata(
+                &file,
+                now,
+                config.stale_after,
+            );
+            fit_ai_usage_response(request_id, Some(file), Some(metadata), config.stale_after)
+        }
+    }
+}
+
+fn fit_ai_usage_response(
+    request_id: String,
+    mut snapshot: Option<AiUsageBridgeFile>,
+    mut metadata: Option<AiUsageMetadataStatus>,
+    stale_after: std::time::Duration,
+) -> ProtocolResponse {
+    loop {
+        let response = ProtocolResponse::ok_ai_usage_with_metadata(
+            request_id.clone(),
+            snapshot.clone(),
+            metadata.clone(),
+        );
+        if response_fits(&response) {
+            return response;
+        }
+        let mut trimmed = false;
+        if let Some(file) = snapshot.as_mut() {
+            if let Some(oldest) = file.project_usage.daily.first().map(|row| row.day.clone()) {
+                file.project_usage.daily.retain(|row| row.day != oldest);
+                file.project_usage.history_truncated = true;
+                file.project_usage.truncated = true;
+                file.project_usage.history_start_date =
+                    file.project_usage.daily.first().map(|row| row.day.clone());
+                file.truncated = true;
+                trimmed = true;
+            }
+            if !trimmed {
+                for provider in &mut file.account_usage.providers {
+                    if let Some(oldest_day) = provider.daily.first().map(|row| row.day.clone()) {
+                        provider.daily.retain(|row| row.day != oldest_day);
+                        file.truncated = true;
+                        trimmed = true;
+                        break;
+                    }
+                }
+            }
+            if trimmed {
+                if let Some(meta) = metadata.as_mut() {
+                    meta.partial = true;
+                    meta.truncated = true;
+                    meta.history_truncated = true;
+                    if meta.availability == AiUsageAvailability::Available {
+                        meta.availability = AiUsageAvailability::Partial;
+                    }
+                }
+                metadata = Some(
+                    moto_dev_center_workspace::ai_usage_bridge::build_ai_usage_metadata(
+                        file,
+                        current_unix_ms(),
+                        stale_after,
+                    ),
+                );
+                if let Some(meta) = metadata.as_mut() {
+                    meta.partial = true;
+                    meta.truncated = true;
+                    meta.history_truncated = true;
+                    if meta.availability == AiUsageAvailability::Available {
+                        meta.availability = AiUsageAvailability::Partial;
+                    }
+                    if meta.error.is_none() {
+                        meta.error =
+                            Some("AI usage history truncated to fit response bound".to_owned());
+                    }
+                }
+                continue;
+            }
+        }
+        if let Some(meta) = metadata.as_mut() {
+            meta.availability = AiUsageAvailability::Unavailable;
+            meta.freshness = SnapshotFreshness::Unavailable;
+            meta.partial = true;
+            meta.truncated = true;
+            meta.error = Some("AI usage response exceeds protocol size limit".to_owned());
+        }
+        let response =
+            ProtocolResponse::ok_ai_usage_with_metadata(request_id.clone(), None, metadata.clone());
+        if response_fits(&response) {
+            return response;
+        }
+        return ProtocolResponse::ok_ai_usage_with_metadata(
+            request_id,
+            None,
+            Some(AiUsageMetadataStatus::bridge_unavailable(
+                "AI usage response exceeds protocol size limit",
+            )),
+        );
     }
 }
 
@@ -880,6 +1033,20 @@ pub fn log_response(response: &ProtocolResponse) {
                 docker = ?containers.docker.status,
                 containers = containers.containers.len(),
                 truncated = containers.truncated,
+                "collector request handled"
+            );
+        }
+        ProtocolResult::Ok {
+            ai_usage_metadata: Some(metadata),
+            ..
+        } => {
+            tracing::info!(
+                request_id,
+                result = "ok",
+                source = ?metadata.source,
+                availability = ?metadata.availability,
+                partial = metadata.partial,
+                truncated = metadata.truncated,
                 "collector request handled"
             );
         }

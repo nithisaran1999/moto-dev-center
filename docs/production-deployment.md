@@ -32,6 +32,306 @@ The active production deployment publishes workspace metadata through the isolat
 - Pi metadata is opt-in per participating project via the tracked project-scoped extension; only opted-in sessions are visible and non-participating projects are not claimed to have zero agents. No global Pi or Workmux configuration was changed.
 - Docker monitoring remains disabled by default in deployment assets; no Docker socket/group access is granted to API, collector, or workspace publisher by default. The dedicated Docker metadata publisher/bridge was explicitly activated under separate operator approval and natively verified on Arch Linux; the verification evidence and untested boundaries are recorded below.
 
+## Dedicated AI usage monitoring (disabled by default, explicit opt-in)
+
+AI usage monitoring is provided by a dedicated `moto-dev-center-ai-usage-publisher.service` running `moto-ai-usage-publisher` under dedicated non-root account `moto-dev-center-ai-usage` (primary bridge group `moto-dev-center-ai-usage`, supplementary local-input group `moto-dev-center-ai-usage-local`, and credential group `moto-dev-center-ai-usage-creds`; all deployment-owned account/group names are validated against portable Linux 32-character limits before any deployment mutation). It is **disabled by default**; no provider network requests or credential reads occur until explicitly enabled. It writes owner-only SQLite state under `/var/lib/moto-dev-center-ai-usage` (`StateDirectory`, `0700`/`0600`) and atomically publishes strict schema-v1 metadata to `/run/moto-dev-center-ai-usage/snapshot.json` (`0750`/`0640`, group `moto-dev-center-ai-usage`). Collector reads only this validated bridge through `MOTO_AI_USAGE_METADATA_DIR` and read-only group/path access; it never reads credentials, isolated Codex auth, raw provider/Pi inputs, home directories, or transcripts and retains `ProtectHome=yes`, no Docker socket/group, and existing workspace/Pi isolation.
+
+### Manual prerequisites (never created/copied automatically)
+
+- **OpenCode Go/Go Plus**: manually create a dedicated API key with **Usage › Read** (service-account key preferred; owner/admin personal key authorized for workspace export; member keys 403). Store it in a restricted file such as `/etc/moto-dev-center/credentials/opencode-api-key` owned root (or workspace owner in test/dev), mode `0640` with group `moto-dev-center-ai-usage-creds` (or `0400`), never committed or logged. Enable only with `deploy-production.sh configure --enable-ai-usage-opencode --ai-usage-credential-file /etc/.../opencode-api-key`. Export supports only `7d`/`30d`/`90d` and no history beyond 90 days per call; polling persists imported days. Go Plus uses the same documented usage meters/export endpoint as Go; actual plan/workspace coverage requires manual authenticated verification.
+- **ChatGPT Plus / Codex**: install a compatible official Codex CLI binary (default `/usr/local/bin/codex`, configurable via `MOTO_AI_USAGE_CODEX_BIN`) and manually provision an isolated dedicated `CODEX_HOME` under `/var/lib/moto-dev-center-ai-usage/codex` (owner publisher `0700`)/official supported auth. Do not share the user's full `~/.codex` or `~/.pi` config directory. Access tokens are documented for ChatGPT Business/Enterprise; ChatGPT Plus likely requires managed ChatGPT auth in the isolated home. ChatGPT account usage requires ChatGPT-backed auth; API-key/Bedrock auth is unsupported for subscription usage. Enable only with `deploy-production.sh configure --enable-ai-usage-chatgpt`. The adapter allows only local stdio `initialize`/`initialized`, `account/read`, `account/rateLimits/read`, `account/usage/read`; no login/logout/reset-credit consumption/turns/tools/generic RPC proxy/Platform billing/web scraping.
+- **Local Pi scope (dedicated non-home production input path)**: use a dedicated per-host directory **outside `/home`**, default `/var/lib/moto-dev-center-ai-usage-local` (override consistently with `MOTO_DEPLOY_AI_USAGE_LOCAL_DIR` if required). Do not use `/home/<workspace-owner>/.local/state/...`, do not `chmod`/`setfacl` `/home` or `/home/moto`, and do not grant the publisher account traversal of a home directory: the publisher runs with `ProtectHome=yes`, and home parent traversal must not be weakened or broadened with ACLs. The path must have no symlink component, and every ancestor (`/`, `/var`, `/var/lib` on Arch Linux are root-owned `0755`) must be traversable by publisher account `moto-dev-center-ai-usage` through standard owner/group/other execute bits; deployment validates parent traversal and fails closed before writing config. Manually provision exactly:
+  ```bash
+  # Check ancestors (root-owned 0755, no symlinks); do not modify /home or add ACLs.
+  namei -l /var/lib/moto-dev-center-ai-usage-local
+  # Create dedicated spool owned by workspace user + restricted local group, mode 0750.
+  sudo install -d -m 0750 -o moto -g moto-dev-center-ai-usage-local /var/lib/moto-dev-center-ai-usage-local
+  # Confirm parent traversal for the dedicated non-root publisher account:
+  sudo runuser -u moto-dev-center-ai-usage -- test -x /var/lib/moto-dev-center-ai-usage-local
+  ```
+  Pi atomically writes sanitized event files as `0640` when container `MOTO_AI_USAGE_DIR=/var/lib/moto-dev-center-ai-usage-local` and numeric `MOTO_AI_USAGE_GROUP=<host GID of moto-dev-center-ai-usage-local>` are set and the directory is bind-mounted read-write into only participating Pi containers at the same path. The container process UID must match the host workspace owner UID (the extension verifies owner UID/mode/GID), and the container must include the host local-input GID as a supplementary group (`--group-add <GID>`) so atomic `fchown`/`fchmod` to `0640` succeeds; do not mount `/home/moto`, `/srv/pi`, or the repository for this purpose. Default owner-only `0700`/`0600` behavior remains when `MOTO_AI_USAGE_GROUP` is unset. If an existing disabled deployment env still has the legacy `/home/...` local path, the next configuration/upgrade migrates the disabled path to `/var/lib/moto-dev-center-ai-usage-local`; verify `MOTO_AI_USAGE_LOCAL_DIR` and unit `ReadOnlyPaths` agree before enabling. Enable with `deploy-production.sh configure --enable-ai-usage-local`. Publisher reads only this explicit path read-only (group `moto-dev-center-ai-usage-local`, supplementary), never deletes input, deduplicates by event ID in SQLite, and uses `/run/moto-dev-center-workspace` read-only for exact project/worktree association; it has no repository-root, home, or raw Pi session access. Only participating projects are represented.
+- **State/credentials/bridge**: `install`/`upgrade` provision deployment-owned groups/unit/env/runtime metadata dir/root-owned credentials dir (`/etc/moto-dev-center/credentials`, `0700`), but never create credential files, isolated Codex auth, or local Pi input data. Credentials/state/local input are preserved on upgrade/disable/rollback/uninstall unless explicitly removed manually.
+
+#### Opt-in DevContainer integration (local Pi input only)
+
+The default `.devcontainer/devcontainer.json` remains unchanged and has no local AI usage mount, group, or `MOTO_AI_USAGE_*` environment, so ordinary development containers stay disabled. Explicit opt-in uses the named configuration `.devcontainer/ai-usage-local/devcontainer.json` (select **Moto Dev Center + Local AI Usage (opt-in)** in the Dev Containers configuration picker). It preserves the existing workspace, sibling worktree root, read-only `/srv/pi`, SSH agent, `MOTO_AGENT_STATUS_DIR`, UID mapping (`updateRemoteUserUID: true`), ports, and VS Code settings, and adds only:
+
+- A read-write bind mount of `/var/lib/moto-dev-center-ai-usage-local` at the identical absolute container path.
+- `runArgs` supplementary group `--group-add=${localEnv:MOTO_AI_USAGE_LOCAL_GROUP_GID}` (numeric host GID supplied from the operator environment; no host-specific GID is committed).
+- Container environment `MOTO_AI_USAGE_DIR=/var/lib/moto-dev-center-ai-usage-local` and `MOTO_AI_USAGE_GROUP=${localEnv:MOTO_AI_USAGE_LOCAL_GROUP_GID}` for participating Pi sessions.
+- Host preflight `scripts/ai-usage-local-host-check.sh` via `initializeCommand`.
+
+The opt-in configuration never mounts provider credentials, `/etc/moto-dev-center`, publisher SQLite state (`/var/lib/moto-dev-center-ai-usage`), isolated Codex auth/`CODEX_HOME`, `/home/moto/.codex`, or `/home/moto/.pi`. `scripts/container-pi` validates host path/ownership/mode/GID and runs the container preflight before launching Pi when `MOTO_AI_USAGE_LOCAL_GROUP_GID` is set; `scripts/pi-workspace.sh` and `scripts/workspace-verify.sh` also verify whenever the opt-in container environment is present. Verification checks effective UID (must match host workspace owner and directory owner), effective supplementary groups, `0750` directory, absence of forbidden credential/state/auth mounts, and any existing sanitized `usage-*.json` files (`0640`, owner UID, configured GID, regular non-symlink, 1–4096 bytes) without reading file contents. Failures refuse to start Pi rather than silently capturing with partial permissions.
+
+Manual native-host checks (run as the host workspace user; derive the GID, never hardcode a host GID or change `/home` permissions/ACLs):
+
+```bash
+# Already provisioned and natively verified path; inspect without mutating:
+gid="$(getent group moto-dev-center-ai-usage-local | cut -d: -f3)"
+test -n "$gid"
+stat -c '%U:%G %a %u:%g' /var/lib/moto-dev-center-ai-usage-local
+# Expected: owner moto, group moto-dev-center-ai-usage-local, mode 750, numeric GID == "$gid"
+export MOTO_AI_USAGE_LOCAL_GROUP_GID="$gid"
+bash scripts/ai-usage-local-host-check.sh
+
+# Only if the directory is not already provisioned (manual one-time operator action):
+# sudo install -d -m 0750 -o moto -g moto-dev-center-ai-usage-local /var/lib/moto-dev-center-ai-usage-local
+```
+
+Manual DevContainer rebuild/launch (repository automation never stops, removes, or rebuilds the running container and never interrupts Pi sessions). Ensure no Pi sessions in the existing container are active, then from a host shell with `MOTO_AI_USAGE_LOCAL_GROUP_GID` exported:
+
+```bash
+# Manual only. The container is persistent and named dev-moto-dev-center.
+docker stop dev-moto-dev-center
+docker rm dev-moto-dev-center
+
+# open the repository in VS Code from this shell/environment, choose the
+# "Moto Dev Center + Local AI Usage (opt-in)" configuration, then run:
+#   Dev Containers: Rebuild Container
+# (or "Dev Containers: Reopen in Container" when prompted for a configuration)
+```
+
+Export `MOTO_AI_USAGE_LOCAL_GROUP_GID="$gid"` in the host shell that launches VS Code and Workmux/`scripts/container-pi` so host and container preflight run and participating Pi sessions receive the explicit environment. Existing Workmux/console-host integrations continue to resolve the same worktree paths and SSH agent; default/non-opted-in projects and the default DevContainer remain disabled. After opening/reopening inside the opt-in container, verify and inspect only permissions/metadata after a Pi turn:
+
+```bash
+# Inside the opt-in container:
+scripts/ai-usage-local-verify.sh \
+  --input-dir "$MOTO_AI_USAGE_DIR" \
+  --group "$MOTO_AI_USAGE_GROUP" \
+  --expected-uid "$(id -u)"
+just workspace-verify
+# After Pi writes a sanitized event (never inspect file contents):
+find "$MOTO_AI_USAGE_DIR" -maxdepth 1 -name 'usage-*.json' \
+  -printf '%u %g %m %s %p\n'
+# Expect workspace UID, local-input GID, mode 640, size 1..4096.
+```
+
+#### Isolated native DevContainer smoke test (does not touch `dev-moto-dev-center`)
+
+Run this only on the native host when testing the opt-in configuration before it is merged to `main`. It derives the existing development image from the running container without stopping, removing, or rebuilding `dev-moto-dev-center`, and starts a distinct temporary container that is removed on stop (`--rm`). No provider credentials, `/var/lib/moto-dev-center-ai-usage` publisher state/Codex auth, or `/etc/moto-dev-center` files are mounted.
+
+```bash
+cd /home/moto/projects/moto-dev-center-worktrees/feat-ai-usage-monitoring
+export HOST_REPO=/home/moto/projects/moto-dev-center
+export HOST_WORKTREES=/home/moto/projects/moto-dev-center-worktrees
+export HOST_WORKTREE="$PWD"
+export HOST_UID="$(id -u)"
+export HOST_GID="$(id -g)"
+export LOCAL_AI_GID="$(getent group moto-dev-center-ai-usage-local | cut -d: -f3)"
+export LOCAL_AI_DIR=/var/lib/moto-dev-center-ai-usage-local
+export AGENT_STATUS_DIR="/home/moto/.local/state/moto-dev-center/agent-status"
+export SMOKE_CONTAINER="dev-moto-dev-center-ai-usage-smoke"
+
+test -n "$LOCAL_AI_GID"
+test -S "$SSH_AUTH_SOCK"
+test -d "$HOST_REPO" && test -d "$HOST_WORKTREES" && test -d "$LOCAL_AI_DIR" && test -d "$AGENT_STATUS_DIR"
+test "$HOST_UID" = "$(stat -c '%u' "$HOST_WORKTREE")"
+MOTO_AI_USAGE_LOCAL_GROUP_GID="$LOCAL_AI_GID" \
+MOTO_AI_USAGE_LOCAL_DIR="$LOCAL_AI_DIR" \
+bash scripts/ai-usage-local-host-check.sh
+
+IMAGE_ID="$(docker inspect -f '{{.Image}}' dev-moto-dev-center)"
+test -n "$IMAGE_ID"
+docker image inspect "$IMAGE_ID" >/dev/null
+if docker inspect "$SMOKE_CONTAINER" >/dev/null 2>&1; then
+  echo "temporary smoke container already exists: $SMOKE_CONTAINER" >&2
+  exit 1
+fi
+
+docker run -d --rm --init \
+  --name "$SMOKE_CONTAINER" \
+  --user "${HOST_UID}:${HOST_GID}" \
+  --group-add "$LOCAL_AI_GID" \
+  -e HOME=/tmp/moto-ai-usage-smoke-home \
+  -e SSH_AUTH_SOCK=/tmp/ssh-auth.sock \
+  -e MOTO_AGENT_STATUS_DIR=/run/moto-dev-center/agent-status \
+  -e MOTO_AI_USAGE_DIR="$LOCAL_AI_DIR" \
+  -e MOTO_AI_USAGE_GROUP="$LOCAL_AI_GID" \
+  -v "$HOST_REPO:$HOST_REPO" \
+  -v "$HOST_WORKTREES:$HOST_WORKTREES" \
+  -v /srv/pi:/srv/pi:ro \
+  -v "$SSH_AUTH_SOCK:/tmp/ssh-auth.sock" \
+  -v "$AGENT_STATUS_DIR:/run/moto-dev-center/agent-status" \
+  -v "$LOCAL_AI_DIR:$LOCAL_AI_DIR" \
+  -w "$HOST_WORKTREE" \
+  --entrypoint /bin/bash \
+  "$IMAGE_ID" \
+  -c 'mkdir -p -m 700 "$HOME"; exec sleep infinity'
+```
+
+Verify effective UID/groups, identical-path layout, Git worktree metadata, required Pi mounts, and sanitized event permissions inside the temporary container:
+
+```bash
+docker exec "$SMOKE_CONTAINER" bash -lc '
+  set -euo pipefail
+  test "$(pwd -P)" = "/home/moto/projects/moto-dev-center-worktrees/feat-ai-usage-monitoring"
+  test "$(id -u)" = "$(stat -c "%u" "$MOTO_AI_USAGE_DIR")"
+  test "$(stat -c "%a" "$MOTO_AI_USAGE_DIR")" = "750"
+  found=0
+  for g in $(id -G); do [ "$g" = "$MOTO_AI_USAGE_GROUP" ] && found=1; done
+  test "$found" -eq 1
+  echo "uid=$(id -u) gid=$(id -g) groups=$(id -G) input_gid=$MOTO_AI_USAGE_GROUP"
+  stat -c "%u %g %a %n" "$MOTO_AI_USAGE_DIR"
+  scripts/ai-usage-local-verify.sh \
+    --input-dir "$MOTO_AI_USAGE_DIR" \
+    --group "$MOTO_AI_USAGE_GROUP" \
+    --expected-uid "$(id -u)"
+  test -d /srv/pi && test ! -w /srv/pi
+  test -d /run/moto-dev-center/agent-status
+  test -S "$SSH_AUTH_SOCK"
+  git rev-parse --show-toplevel
+  git rev-parse --git-common-dir
+  git worktree list >/dev/null
+  just workspace-verify
+'
+```
+
+Launch one manual Pi session through the existing Workmux/container launcher (this does not start any automated/live model request; the operator controls the session and should approve project trust if prompted):
+
+```bash
+cd /home/moto/projects/moto-dev-center-worktrees/feat-ai-usage-monitoring
+MOTO_DEV_CENTER_CONTAINER="$SMOKE_CONTAINER" \
+MOTO_AI_USAGE_LOCAL_GROUP_GID="$LOCAL_AI_GID" \
+./scripts/container-pi
+```
+
+If a sanitized usage event is needed for ingestion confirmation, the operator manually performs one ordinary Pi turn in that session, then exits (`/quit`). The extension writes only minimal metadata to `$MOTO_AI_USAGE_DIR`; no session contents are inspected. Without a completed manual turn, no `usage-*.json` event is expected.
+
+Inspect only file metadata (never file contents):
+
+```bash
+docker exec "$SMOKE_CONTAINER" bash -lc '
+  scripts/ai-usage-local-verify.sh \
+    --input-dir "$MOTO_AI_USAGE_DIR" \
+    --group "$MOTO_AI_USAGE_GROUP" \
+    --expected-uid "$(id -u)"
+  find "$MOTO_AI_USAGE_DIR" -maxdepth 1 -name "usage-*.json" \
+    -printf "%u %g %m %s %f\n"
+'
+```
+
+Expected: one or more `usage-*.json` regular non-symlink files owned by the workspace UID, group equal to `MOTO_AI_USAGE_GROUP`, mode `0640`, and size `1..4096`. The host publisher polls the same host directory; allow its local interval/publish cycle (up to ~90 seconds) and confirm through the host-loopback API:
+
+```bash
+for _ in $(seq 1 18); do
+  json="$(curl -fsS 'http://127.0.0.1:3000/api/ai-usage?period=daily' 2>/dev/null || true)"
+  [ -n "$json" ] || { sleep 5; continue; }
+  count="$(jq -r '.project_usage.summary.request_count // 0' <<<"$json" 2>/dev/null || echo 0)"
+  if [ "$count" -ge 1 ]; then
+    jq '{
+      freshness,
+      collector_connected: .collector.connected,
+      local_pi_integration: (.integrations[] | select(.id == "pi_local")),
+      project_usage: {
+        availability: .project_usage.availability,
+        coverage: .project_usage.coverage,
+        summary: .project_usage.summary,
+        sessions: .project_usage.sessions
+      }
+    }' <<<"$json"
+    break
+  fi
+  sleep 5
+done
+```
+
+Confirm `integrations` contains `id: "pi_local"` with enabled/available state and `project_usage.summary.request_count >= 1` (and the expected local project/session breakdown when present). Clean up only the temporary container; never stop `dev-moto-dev-center` for this smoke test:
+
+```bash
+docker stop "$SMOKE_CONTAINER"
+# --rm removes the temporary container on stop.
+```
+
+#### Permanent VS Code configuration selection after merging into `main`
+
+Once `.devcontainer/ai-usage-local/devcontainer.json` is merged to `main`, the opt-in configuration is permanent alongside the default `.devcontainer/devcontainer.json`. The default remains disabled; the opt-in configuration is selected explicitly per VS Code workspace:
+
+```bash
+cd /home/moto/projects/moto-dev-center
+gid="$(getent group moto-dev-center-ai-usage-local | cut -d: -f3)"
+export MOTO_AI_USAGE_LOCAL_GROUP_GID="$gid"
+MOTO_AI_USAGE_LOCAL_GROUP_GID="$gid" bash scripts/ai-usage-local-host-check.sh
+
+# Manual only, after ensuring no Pi sessions are active in dev-moto-dev-center:
+docker stop dev-moto-dev-center
+docker rm dev-moto-dev-center
+
+# Launch VS Code from the same host shell so the localEnv GID is available:
+code /home/moto/projects/moto-dev-center
+```
+
+In VS Code, run **Dev Containers: Reopen in Container** (or **Dev Containers: Rebuild Container** if recreating the device), and when the configuration picker appears select **Moto Dev Center + Local AI Usage (opt-in)**. VS Code rebuilds `dev-moto-dev-center` from `.devcontainer/ai-usage-local/devcontainer.json`, mounts the local usage directory read-write at the identical path, adds the supplementary GID, and sets `MOTO_AI_USAGE_DIR`/`MOTO_AI_USAGE_GROUP`; existing workspace/worktree, SSH agent, `/srv/pi`, and agent-status mounts plus UID mapping are inherited from the preserved baseline settings. Export `MOTO_AI_USAGE_LOCAL_GROUP_GID` in the host shell that launches Workmux/`scripts/container-pi` as well, and verify inside the container with `scripts/ai-usage-local-verify.sh` and `just workspace-verify`.
+
+To switch back to the disabled default container, ensure there are no active Pi sessions, manually stop/remove `dev-moto-dev-center`, reopen the workspace, choose **Moto Dev Center (Rust + SvelteKit)** (the default `.devcontainer/devcontainer.json`), and rebuild. The default configuration has no local usage mount, supplementary GID, or `MOTO_AI_USAGE_*` variables.
+
+### Explicit configure/disable/status/verify commands
+
+```bash
+# Enable after manual prerequisites are provisioned (all disabled by default):
+sudo deploy/scripts/deploy-production.sh configure --enable-ai-usage-opencode --ai-usage-credential-file /etc/moto-dev-center/credentials/opencode-api-key
+sudo deploy/scripts/deploy-production.sh configure --enable-ai-usage-chatgpt
+sudo deploy/scripts/deploy-production.sh configure --enable-ai-usage-local
+# Disable individual integrations while preserving state/history/credentials:
+sudo deploy/scripts/deploy-production.sh configure --disable-ai-usage-opencode
+sudo deploy/scripts/deploy-production.sh configure --disable-ai-usage-chatgpt
+sudo deploy/scripts/deploy-production.sh configure --disable-ai-usage-local
+```
+
+Configuration applies effective provider/local changes to the running publisher automatically: it compares saved env/unit/runtime state, writes and restarts only when configuration or enablement changed, starts an inactive publisher when an integration becomes active, skips unnecessary daemon-reloads/restarts for idempotent configuration, disables/stops the publisher when the final integration is disabled, and restarts the collector only when its bridge config/unit changed. Runtime verification re-resolves the live MainPID with bounded retries, confirms it remains the active unit process (systemd MainPID/cgroup association), parses NUL-delimited `/proc/<PID>/environ` strictly, and compares saved `MOTO_AI_USAGE_*` values using systemd `EnvironmentFile` assignment semantics (comments, whitespace, quoting/escapes); unreadable, empty, changed-PID, and genuinely mismatched environments fail closed with distinct sanitized diagnostics (key names only, never values/credentials). Failed configuration transactions capture prior service state before mutation, scope rollback strictly to env/unit/service artifacts actually modified by the transaction (never disabling, stopping, or restarting unrelated API/collector/workspace/Docker services), restore exact previous enabled/active states, preserve credentials/SQLite state/releases, and explicitly report rollback failures. Configuration validates restricted credential/local/input paths and unit/env/bridge permissions without reading/printing secrets; disabled providers perform no network requests and require no Codex installation. Production verification resolves the live collector MainPID and validates its actual UID/GID/supplementary GIDs from `/proc/<PID>/status`, comparing the exact runtime bridge group set against enabled workspace/Docker/AI bridges (allowing the legitimate primary GID and systemd-only `SupplementaryGroups` without requiring permanent account assignment). It separately rejects forbidden credential/local-input/docker groups at account level, performs structured read/deny probes inside the collector mount namespace with the actual runtime credentials, reuses `access-probe.sh`, validates unit/env/`LoadCredential` layout, and fails closed on missing processes, malformed procfs data, namespace failures, or inconclusive/unsafe probes. `status`/`verify` report provider flags, unit/account/group/bridge/state permissions, collector read-only isolation, API `/api/ai-usage` four-section contract, and sanitized snapshot state. Verification checks file existence/ownership/mode only and never outputs credential/auth content. Production rollout remains explicit operator action; repository checks never deploy or claim live provider/native verification.
+
+### Rollback, uninstall, and manual verification
+
+Packaging includes `bin/moto-ai-usage-publisher` with checksums/manifest `has_ai_usage_publisher` and host compatibility checks. Rollback to a retained release without the AI usage publisher stops/disables the service safely while preserving existing API/collector/workspace/Docker/system/Pi monitoring, stored usage state, credentials, and local input; rollback validation failure leaves active deployment unchanged. Uninstall removes deployment-owned units/env/runtime bridge artifacts and optionally accounts while preserving persistent state/credentials/local input and repositories. Automated tests use mock HTTP/CSV and mock Codex stdio JSON-RPC fixtures only.
+
+**Manual authenticated provider verification (explicit approval required; not run by repository automation):**
+1. With an approved OpenCode Usage Read credential, enable OpenCode and record actual Go Plus entitlement/coverage, rolling/weekly/monthly meters, export ranges 7d/30d/90d, token/cache/provider-model/cost parsing, updated-daily upsert idempotency, 401/403/429/503 behavior, and absence of credentials/member PII in logs/bridge/API/UI.
+2. On a host with approved Codex CLI/version and isolated ChatGPT auth (Plus if available; otherwise document plan/limitations), enable ChatGPT/Codex and record `codex --version`, generated schema method presence, auth mode/plan, returned rate-limit buckets, nullable account summary/daily/lifetime fields, unsupported fields, and sanitized missing-binary/incompatible/expired-auth behavior. Do not use API-key/Bedrock auth for ChatGPT usage or Platform billing/web scraping/private endpoints.
+
+**Manual native systemd credential verification (cannot be fully exercised in the DevContainer):** on a systemd host, confirm PID 1 logs/loads `LoadCredential=` from the root-only `0700` source directory, the runtime file appears only under `$CREDENTIALS_DIRECTORY/opencode-api-key` with service-readable ownership/mode, the publisher polls successfully with the credential ID, missing/unsafe runtime credentials fail closed, and API/collector/workspace/Docker publishers cannot read the source file or private state.
+
+**Manual native-host deployment verification (explicit approval required):**
+Verify dedicated service identity/group/capabilities/no Docker/tmux/SSH/collector/workspace socket access, owner-only state and restricted bridge `0750`/`0640`, collector read-only CLI/API isolation with `ProtectHome=yes`, independent provider freshness/error/rate-limit recovery, scope separation/no summed totals, dashboard four sections/reset countdowns/unsupported labels, persistence across restart/reboot, retention pruning, packaging/upgrade/rollback/uninstall preservation, and unchanged `/home` permissions/ACLs/global Pi/Codex/Workmux configuration. Record evidence and untested boundaries; do not claim unverified capabilities.
+
+### Native-host verification record (`add-ai-usage-monitoring`, RC3)
+
+Completed explicit operator-approved native verification on the Arch Linux host using the installed RC3 deployment.
+
+**Verified results**
+- OpenCode Go Plus authenticated integration is available, fresh, and matches the provider console.
+- ChatGPT Plus / Codex authenticated integration is available and fresh using isolated service-owned authentication (no shared `~/.codex` or `~/.pi`).
+- Native production isolation verification passed with all three AI usage integrations enabled (OpenCode, ChatGPT/Codex, and local Pi).
+- The local Pi opt-in DevContainer smoke test passed in an isolated temporary container using the existing development image. The temporary smoke container was stopped without disrupting the persistent `dev-moto-dev-center` DevContainer, PostgreSQL, Redis, or production services.
+- One real manual Pi model request generated a sanitized usage event owned by `moto`, group `moto-dev-center-ai-usage-local`, mode `0640`, size `627` bytes.
+- Native publisher, collector, API, and dashboard correctly reported the local event:
+  - Provider: `opencode-go`
+  - Model: `deepseek-v4.1-flash`
+  - Input tokens: `6905`
+  - Output tokens: `2`
+  - Total tokens: `6907`
+  - Requests: `1`
+  - Project: `moto-dev-center`
+  - Branch: `feat/ai-usage-monitoring`
+  - Workspace match: `worktree`
+  - Session attribution: available
+- All three integrations displayed **Available** and **Fresh**.
+- Account-wide provider usage and locally observed project usage remained separate (never summed).
+- The temporary smoke container cleanup left the persistent DevContainer, PostgreSQL, Redis, and production services running.
+
+**Native deployment issues found and fixed during rollout**
+- RC1 native install rejected an overlong credential group name (`moto-dev-center-ai-usage-credentials`, 36 characters) on portable Linux account limits. Renamed to `moto-dev-center-ai-usage-creds` (30 characters), added fail-before-mutation validation for all deployment-owned account/group names, and transaction-scoped rollback cleanup that preserves pre-existing identities.
+- OpenCode credential delivery originally relied on source-path environment handling. Production now uses systemd `LoadCredential=opencode-api-key:<root-only source>` with publisher env referencing only credential ID `opencode-api-key`; the publisher resolves only `$CREDENTIALS_DIRECTORY/opencode-api-key`, validates runtime layout/content, and fails closed without source-path fallback.
+- Collector bridge verification falsely rejected the legitimate runtime-only supplementary group provided by systemd. Verification now validates the live collector `/proc/<MainPID>/status` UID/GID/Groups set, rejects account-level forbidden groups, and runs structured `access-probe.sh` read/deny checks inside the collector mount namespace using actual runtime credentials.
+- Live provider configuration changes could leave the running publisher on stale configuration until manual restart. `deploy-production.sh configure` now applies effective changes automatically (restarts active publisher when required, starts if inactive, stops/disables when the final integration is disabled, skips unchanged idempotent configuration, restarts collector only when changed, and verifies saved vs live runtime env).
+- Runtime verification could report all `MOTO_AI_USAGE_*` keys mismatched during startup/PID races or unreadable/empty `/proc/<PID>/environ`. Verification now re-resolves the live MainPID with bounded retries, confirms PID/unit process association, strictly parses NUL-delimited `/proc/<PID>/environ`, compares values using systemd `EnvironmentFile` assignment semantics, distinguishes unreadable/empty/mismatch states with key-only sanitized diagnostics, and fails closed if unconfirmed.
+- Failed AI configuration rollback disabled/stopped unrelated Docker Publisher and could touch other services because prior service state/scoping was incomplete. Rollback now captures actual prior enabled/active state (including Docker Publisher), scopes restoration strictly to services/env/units modified by the transaction, preserves provider config/credentials/SQLite state/releases/unrelated services, and reports rollback failures explicitly.
+- Opt-in workspace verification failed under `set -u` because `scripts/workspace-verify.sh` referenced `SCRIPT_DIR` without initialization. It now resolves its script directory from `BASH_SOURCE` independently of cwd and preserves fail-closed opt-in checks (with regression coverage executing the actual opt-in verification path).
+
+**Not verified / limitations (not claimed)**
+- Native host reboot with AI usage monitoring active.
+- Full native release rollback of the AI usage publisher deployment.
+- Native post-fix induced failure-path rollback; rollback failure/restart rollback behavior is covered by automated regression tests only, not claimed as natively exercised.
+- No additional native reboot, full release rollback, or failure-path rollback claim is inferred from the successful deployment, isolation, provider freshness, or temporary smoke-test results above.
+
 ## Native-host Docker monitoring (disabled by default, explicit approval required)
 
 An isolated Docker metadata publisher/bridge is implemented in this change and remains **disabled by default**. Production install/upgrade leaves `MOTO_DOCKER_METADATA_DIR=` blank, `MOTO_DOCKER_ENABLED=false`, and the `moto-dev-center-docker-publisher.service` unit disabled/inactive. No API, collector, or workspace publisher ever receives Docker socket access or `docker` group membership.

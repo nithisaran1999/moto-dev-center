@@ -85,6 +85,16 @@ pub const WORKSPACE_METADATA_STALE_AFTER_SECS_ENV: &str =
     "MOTO_WORKSPACE_METADATA_STALE_AFTER_SECS";
 /// Environment variable overriding maximum publisher snapshot bytes.
 pub const WORKSPACE_METADATA_MAX_FILE_BYTES_ENV: &str = "MOTO_WORKSPACE_METADATA_MAX_FILE_BYTES";
+/// Environment variable configuring the dedicated AI usage metadata bridge directory.
+pub const AI_USAGE_METADATA_DIR_ENV: &str = "MOTO_AI_USAGE_METADATA_DIR";
+/// Environment variable configuring the optional AI usage bridge group GID/name.
+pub const AI_USAGE_METADATA_GROUP_ENV: &str = "MOTO_AI_USAGE_METADATA_GROUP";
+/// Environment variable configuring the expected AI usage publisher owner UID.
+pub const AI_USAGE_METADATA_OWNER_UID_ENV: &str = "MOTO_AI_USAGE_METADATA_OWNER_UID";
+/// Environment variable configuring AI usage snapshot stale threshold in seconds.
+pub const AI_USAGE_METADATA_STALE_AFTER_SECS_ENV: &str = "MOTO_AI_USAGE_METADATA_STALE_AFTER_SECS";
+/// Environment variable overriding maximum AI usage snapshot bytes.
+pub const AI_USAGE_METADATA_MAX_FILE_BYTES_ENV: &str = "MOTO_AI_USAGE_METADATA_MAX_FILE_BYTES";
 
 /// Default CPU counter sampling interval in milliseconds.
 pub const DEFAULT_SYSTEM_SAMPLE_INTERVAL_MS: u64 = 100;
@@ -198,6 +208,33 @@ impl WorkspaceMetadataConfig {
     }
 }
 
+/// Dedicated AI usage metadata bridge configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AiUsageMetadataConfig {
+    /// Optional dedicated bridge directory; None disables AI usage reads.
+    pub directory: Option<PathBuf>,
+    /// Optional restricted bridge group GID.
+    pub group_gid: Option<u32>,
+    /// Expected publisher owner UID in group mode.
+    pub owner_uid: Option<u32>,
+    /// Publisher snapshot stale threshold.
+    pub stale_after: Duration,
+    /// Maximum accepted snapshot bytes.
+    pub max_file_bytes: usize,
+}
+
+impl Default for AiUsageMetadataConfig {
+    fn default() -> Self {
+        Self {
+            directory: None,
+            group_gid: None,
+            owner_uid: None,
+            stale_after: Duration::from_secs(30),
+            max_file_bytes: moto_dev_center_core::DEFAULT_AI_USAGE_MAX_FILE_BYTES,
+        }
+    }
+}
+
 /// Collector process configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
@@ -237,6 +274,8 @@ pub struct Config {
     pub docker: DockerConfig,
     /// Workspace metadata bridge collection settings.
     pub workspace_metadata: WorkspaceMetadataConfig,
+    /// Dedicated AI usage metadata bridge settings.
+    pub ai_usage_metadata: AiUsageMetadataConfig,
 }
 
 /// Docker collection and bridge configuration.
@@ -553,6 +592,56 @@ impl Config {
             stale_after: Duration::from_secs(stale_after_secs),
             max_file_bytes,
         };
+        let ai_dir =
+            parse_workspace_bridge_dir(env::var(AI_USAGE_METADATA_DIR_ENV).ok().as_deref())?;
+        let ai_group = parse_ws_group(env::var(AI_USAGE_METADATA_GROUP_ENV).ok().as_deref())?;
+        let ai_owner =
+            parse_ws_owner_uid(env::var(AI_USAGE_METADATA_OWNER_UID_ENV).ok().as_deref())?;
+        if ai_group.is_some() && ai_owner.is_none() {
+            return Err(ConfigError::new(format!(
+                "{AI_USAGE_METADATA_GROUP_ENV} requires {AI_USAGE_METADATA_OWNER_UID_ENV}"
+            )));
+        }
+        let ai_stale = match env::var(AI_USAGE_METADATA_STALE_AFTER_SECS_ENV)
+            .ok()
+            .as_deref()
+        {
+            Some(raw) if !raw.trim().is_empty() => raw.trim().parse::<u64>().map_err(|_| {
+                ConfigError::new(format!(
+                    "{AI_USAGE_METADATA_STALE_AFTER_SECS_ENV} must be a positive integer"
+                ))
+            })?,
+            _ => 30,
+        };
+        if ai_stale == 0 {
+            return Err(ConfigError::new(format!(
+                "{AI_USAGE_METADATA_STALE_AFTER_SECS_ENV} must be greater than zero"
+            )));
+        }
+        let ai_max = match env::var(AI_USAGE_METADATA_MAX_FILE_BYTES_ENV)
+            .ok()
+            .as_deref()
+        {
+            Some(raw) if !raw.trim().is_empty() => raw.trim().parse::<usize>().map_err(|_| {
+                ConfigError::new(format!(
+                    "{AI_USAGE_METADATA_MAX_FILE_BYTES_ENV} must be a positive integer"
+                ))
+            })?,
+            _ => moto_dev_center_core::DEFAULT_AI_USAGE_MAX_FILE_BYTES,
+        };
+        if ai_max == 0 || ai_max > moto_dev_center_core::MAX_AI_USAGE_MAX_FILE_BYTES {
+            return Err(ConfigError::new(format!(
+                "{AI_USAGE_METADATA_MAX_FILE_BYTES_ENV} must be between 1 and {}",
+                moto_dev_center_core::MAX_AI_USAGE_MAX_FILE_BYTES
+            )));
+        }
+        config.ai_usage_metadata = AiUsageMetadataConfig {
+            directory: ai_dir,
+            group_gid: ai_group,
+            owner_uid: ai_owner,
+            stale_after: Duration::from_secs(ai_stale),
+            max_file_bytes: ai_max,
+        };
         Ok(config)
     }
 
@@ -744,6 +833,7 @@ impl Config {
             system: SystemConfig::default(),
             docker: DockerConfig::default(),
             workspace_metadata: WorkspaceMetadataConfig::default(),
+            ai_usage_metadata: AiUsageMetadataConfig::default(),
         })
     }
 

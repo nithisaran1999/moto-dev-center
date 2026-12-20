@@ -4,6 +4,7 @@
 //! it in-process without binding a network socket.
 
 pub mod agents;
+pub mod ai_usage;
 pub mod collector;
 pub mod config;
 pub mod containers;
@@ -20,8 +21,9 @@ use axum::response::IntoResponse;
 use axum::routing::{any, get};
 use axum::{Json, Router};
 use moto_dev_center_core::{
-    AgentsStatusResponse, CollectorStatusResponse, ContainersStatusResponse, HealthResponse,
-    OpenSpecStatusResponse, ProjectsStatusResponse, SystemStatusResponse, VersionResponse,
+    AgentsStatusResponse, AiUsageStatusResponse, CollectorStatusResponse, ContainersStatusResponse,
+    HealthResponse, OpenSpecStatusResponse, ProjectsStatusResponse, SystemStatusResponse,
+    VersionResponse,
 };
 use tokio::net::TcpListener;
 use tower_http::services::{ServeDir, ServeFile};
@@ -29,6 +31,7 @@ use tower_http::trace::{DefaultMakeSpan, DefaultOnResponse, TraceLayer};
 use tracing::Level;
 
 pub use agents::AgentCache;
+pub use ai_usage::AiUsageCache;
 pub use collector::{CollectorCache, CollectorClient, CollectorConfig};
 pub use config::{Config, ConfigError};
 pub use containers::ContainerCache;
@@ -45,6 +48,7 @@ struct AppState {
     openspec: OpenSpecCache,
     system: SystemCache,
     containers: ContainerCache,
+    ai_usage: AiUsageCache,
 }
 
 /// Build the API router with offline collector, project, agent, and OpenSpec caches.
@@ -150,6 +154,31 @@ pub fn app_with_infrastructure_caches_and_static_assets(
     containers: ContainerCache,
     static_dir: Option<PathBuf>,
 ) -> Router {
+    let stale_after = collector.stale_after();
+    app_with_all_domain_caches_and_static_assets(
+        collector,
+        projects,
+        agents,
+        openspec,
+        system,
+        containers,
+        AiUsageCache::new(stale_after),
+        static_dir,
+    )
+}
+
+/// Build the API router with all domain caches including hybrid AI usage.
+#[allow(clippy::too_many_arguments)]
+pub fn app_with_all_domain_caches_and_static_assets(
+    collector: CollectorCache,
+    projects: ProjectCache,
+    agents: AgentCache,
+    openspec: OpenSpecCache,
+    system: SystemCache,
+    containers: ContainerCache,
+    ai_usage: AiUsageCache,
+    static_dir: Option<PathBuf>,
+) -> Router {
     let trace_layer = TraceLayer::new_for_http()
         .make_span_with(DefaultMakeSpan::new().level(Level::INFO))
         .on_response(DefaultOnResponse::new().level(Level::INFO));
@@ -163,6 +192,7 @@ pub fn app_with_infrastructure_caches_and_static_assets(
         .route("/api/openspec", get(openspec_status))
         .route("/api/system", get(system_status))
         .route("/api/containers", get(containers_status))
+        .route("/api/ai-usage", get(ai_usage_status))
         .route("/api", any(api_not_found))
         .route("/api/{*rest}", any(api_not_found));
 
@@ -180,6 +210,7 @@ pub fn app_with_infrastructure_caches_and_static_assets(
         openspec,
         system,
         containers,
+        ai_usage,
     })
 }
 
@@ -220,6 +251,19 @@ async fn system_status(State(state): State<AppState>) -> Json<SystemStatusRespon
 
 async fn containers_status(State(state): State<AppState>) -> Json<ContainersStatusResponse> {
     Json(state.containers.status().await)
+}
+
+async fn ai_usage_status(
+    State(state): State<AppState>,
+    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> Result<Json<AiUsageStatusResponse>, (StatusCode, Json<serde_json::Value>)> {
+    let query = ai_usage::parse_query(params)?;
+    Ok(Json(
+        state
+            .ai_usage
+            .status_for_query(query, std::time::SystemTime::now())
+            .await,
+    ))
 }
 
 /// Resolve when the process receives SIGINT or SIGTERM.
@@ -274,6 +318,7 @@ pub async fn run(config: Config) -> Result<(), String> {
     let openspec_cache = OpenSpecCache::new(collector_config.stale_after);
     let system_cache = SystemCache::new(collector_config.stale_after);
     let container_cache = ContainerCache::new(collector_config.stale_after);
+    let ai_usage_cache = AiUsageCache::new(collector_config.stale_after);
     let client = CollectorClient::new(
         collector_config.socket_path.clone(),
         collector_config.request_timeout,
@@ -322,20 +367,26 @@ pub async fn run(config: Config) -> Result<(), String> {
         collector_config.refresh_interval,
     );
     let container_refresh_handle = containers::spawn_container_refresh_task(
-        client,
+        client.clone(),
         container_cache.clone(),
+        collector_config.refresh_interval,
+    );
+    let ai_usage_refresh_handle = ai_usage::spawn_ai_usage_refresh_task(
+        client,
+        ai_usage_cache.clone(),
         collector_config.refresh_interval,
     );
 
     let serve_result = axum::serve(
         listener,
-        app_with_infrastructure_caches_and_static_assets(
+        app_with_all_domain_caches_and_static_assets(
             cache,
             project_cache,
             agent_cache,
             openspec_cache,
             system_cache,
             container_cache,
+            ai_usage_cache,
             static_dir,
         ),
     )
@@ -354,6 +405,8 @@ pub async fn run(config: Config) -> Result<(), String> {
     let _ = system_refresh_handle.await;
     container_refresh_handle.abort();
     let _ = container_refresh_handle.await;
+    ai_usage_refresh_handle.abort();
+    let _ = ai_usage_refresh_handle.await;
     tracing::info!("collector refresh tasks stopped");
 
     serve_result.map_err(|error| format!("server error: {error}"))?;
