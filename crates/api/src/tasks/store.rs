@@ -7,7 +7,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use moto_dev_center_core::{
-    Task, TaskArchivedFilter, TaskListQuery, TaskPriority, TaskSortField, TaskStatus,
+    LifecycleTaskRecord, MAX_LIFECYCLE_TASK_ASSOCIATIONS, Task, TaskArchivedFilter, TaskListQuery,
+    TaskPriority, TaskSortField, TaskStatus,
 };
 use rusqlite::types::Value;
 use rusqlite::{
@@ -288,6 +289,55 @@ impl TaskStore {
             tasks.push(row.map_err(StoreError::map_db_error)?);
         }
         Ok((tasks, total.max(0) as u64))
+    }
+
+    /// Read bounded task association metadata without content fields for lifecycle assessment.
+    pub(crate) fn list_lifecycle_associations(
+        &self,
+        limit: usize,
+    ) -> Result<(Vec<LifecycleTaskRecord>, bool), StoreError> {
+        let bounded_limit = limit.clamp(1, MAX_LIFECYCLE_TASK_ASSOCIATIONS);
+        let connection = self.lock_connection()?;
+        let mut statement = connection
+            .prepare(
+                "SELECT id, status, project_path, worktree_path, archived_at_unix_ms
+                 FROM tasks
+                 WHERE (project_path IS NOT NULL OR worktree_path IS NOT NULL)
+                   AND archived_at_unix_ms IS NULL
+                 ORDER BY id ASC LIMIT ?",
+            )
+            .map_err(StoreError::map_db_error)?;
+        let rows = statement
+            .query_map(params![(bounded_limit.saturating_add(1)) as i64], |row| {
+                let id: String = row.get(0)?;
+                let status: String = row.get(1)?;
+                let project_path: Option<String> = row.get(2)?;
+                let worktree_path: Option<String> = row.get(3)?;
+                let archived_at: Option<i64> = row.get(4)?;
+                Ok((id, status, project_path, worktree_path, archived_at))
+            })
+            .map_err(StoreError::map_db_error)?;
+        let mut records = Vec::new();
+        let mut truncated = false;
+        for row in rows {
+            let (id, status, project_path, worktree_path, archived_at) =
+                row.map_err(StoreError::map_db_error)?;
+            let Some(status) = TaskStatus::parse(&status) else {
+                return Err(StoreError::Database);
+            };
+            if records.len() >= bounded_limit {
+                truncated = true;
+                break;
+            }
+            records.push(LifecycleTaskRecord {
+                id,
+                status,
+                project_path,
+                worktree_path,
+                archived: archived_at.is_some(),
+            });
+        }
+        Ok((records, truncated))
     }
 
     /// Update mutable fields for an active task using optimistic concurrency.
@@ -926,6 +976,60 @@ mod tests {
         assert!(matches!(result, Err(StoreError::Busy)));
         blocker.execute_batch("ROLLBACK;").unwrap();
         drop(blocker);
+        drop(store);
+
+        // WAL readers do not block on a writer, so use a rollback-journal
+        // exclusive lock to prove lifecycle reads also map lock failures.
+        let blocker = Connection::open(&db_path).unwrap();
+        blocker
+            .execute_batch("PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE;")
+            .unwrap();
+        let connection = Connection::open(&db_path).unwrap();
+        connection.busy_timeout(Duration::from_millis(50)).unwrap();
+        let read_store = TaskStore {
+            connection: Arc::new(Mutex::new(connection)),
+        };
+        assert!(matches!(
+            read_store.list_lifecycle_associations(10),
+            Err(StoreError::Busy)
+        ));
+        drop(read_store);
+        blocker.execute_batch("ROLLBACK;").unwrap();
+        drop(blocker);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lifecycle_associations_are_bounded_content_free_and_read_only() {
+        let dir = temp_state_dir("lifecycle-associations");
+        let store = TaskStore::open(&dir).unwrap();
+        let mut first = sample_new("Sensitive first title");
+        first.project_path = Some("/tmp/project".to_owned());
+        first.worktree_path = Some("/tmp/worktree".to_owned());
+        let first = store.create(first, 1_000).unwrap();
+        let mut archived = sample_new("Archived title");
+        archived.project_path = Some("/tmp/project".to_owned());
+        let archived = store.create(archived, 1_001).unwrap();
+        store.archive(&archived.id, 1, 1_002).unwrap();
+        let mut third = sample_new("Sensitive third title");
+        third.project_path = Some("/tmp/other-project".to_owned());
+        let third = store.create(third, 1_003).unwrap();
+
+        let before = fs::read(dir.join(DATABASE_FILE)).unwrap();
+        let (bounded, truncated) = store.list_lifecycle_associations(1).unwrap();
+        assert!(truncated);
+        assert_eq!(bounded.len(), 1);
+        let (records, truncated) = store.list_lifecycle_associations(10).unwrap();
+        assert!(!truncated);
+        assert_eq!(records.len(), 2);
+        assert!(records.iter().all(|record| !record.archived));
+        assert!(records.iter().any(|record| record.id == first.id));
+        assert!(records.iter().any(|record| record.id == third.id));
+        assert!(records.iter().all(|record| record.id != archived.id));
+        assert_eq!(fs::read(dir.join(DATABASE_FILE)).unwrap(), before);
+        let projected = format!("{records:?}");
+        assert!(!projected.contains("Sensitive"));
+        assert!(!projected.contains("description"));
         drop(store);
         let _ = fs::remove_dir_all(&dir);
     }

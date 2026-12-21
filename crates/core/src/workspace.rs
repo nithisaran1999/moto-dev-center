@@ -205,10 +205,26 @@ impl WorkspaceMetadataFile {
             return Err("timestamps must be greater than zero".to_owned());
         }
         validate_domain("projects", &self.domains.projects)?;
+        if let Some(snapshot) = &self.domains.projects.snapshot {
+            validate_project_lifecycle(snapshot)?;
+        }
         validate_domain("openspec", &self.domains.openspec)?;
         validate_domain("agents", &self.domains.agents)?;
         Ok(())
     }
+}
+
+fn validate_project_lifecycle(
+    snapshot: &crate::collector::ProjectDiscoverySnapshot,
+) -> Result<(), String> {
+    for project in &snapshot.projects {
+        for worktree in &project.worktrees {
+            if let Some(lifecycle) = &worktree.lifecycle {
+                lifecycle.validate()?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_domain<T>(name: &str, domain: &WorkspaceDomainSnapshot<T>) -> Result<(), String> {

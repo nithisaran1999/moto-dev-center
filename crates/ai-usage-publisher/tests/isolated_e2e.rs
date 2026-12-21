@@ -172,6 +172,7 @@ fn workspace_snapshot(
                 detached_head: false,
                 head_commit: Some("0123456789abcdef0123456789abcdef01234567".to_owned()),
                 working_tree: clean,
+                lifecycle: None,
             }],
         }],
         truncated: false,

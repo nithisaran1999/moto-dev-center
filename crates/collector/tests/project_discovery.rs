@@ -459,3 +459,492 @@ fn existing_worktree_fetch_head_is_counted_and_preserved() {
         b"existing artifact\n"
     );
 }
+
+fn find_project<'a>(
+    snapshot: &'a moto_dev_center_core::ProjectDiscoverySnapshot,
+    path: &Path,
+) -> &'a moto_dev_center_core::DiscoveredProject {
+    snapshot
+        .projects
+        .iter()
+        .find(|project| project.path == path.to_string_lossy())
+        .unwrap_or_else(|| panic!("project {} missing", path.display()))
+}
+
+fn find_worktree<'a>(
+    project: &'a moto_dev_center_core::DiscoveredProject,
+    path: &Path,
+) -> &'a moto_dev_center_core::ProjectWorktree {
+    project
+        .worktrees
+        .iter()
+        .find(|worktree| worktree.path == path.to_string_lossy())
+        .unwrap_or_else(|| panic!("worktree {} missing", path.display()))
+}
+
+fn commit_file(path: &Path, name: &str, contents: &str, message: &str) {
+    write_file(&path.join(name), contents);
+    run_git(path, &["add", name]);
+    run_git(path, &["commit", "-m", message]);
+}
+
+#[test]
+fn worktree_lifecycle_reports_merge_unpushed_dirty_detached_and_squash_states() {
+    let root = TempDir::new("lifecycle-states");
+    let main = root.child("main");
+    init_repo_at(&main);
+    set_remote(&main, "origin", "https://example.org/example/repo.git");
+
+    let merged = root.child("merged");
+    add_worktree(&main, &merged, "merged-branch");
+    commit_file(&merged, "merged.txt", "merged\n", "merged feature");
+    run_git(&main, &["merge", "merged-branch"]);
+
+    let unmerged = root.child("unmerged");
+    add_worktree(&main, &unmerged, "unmerged-branch");
+    commit_file(&unmerged, "unmerged.txt", "unmerged\n", "unmerged feature");
+
+    let unpushed = root.child("unpushed");
+    add_worktree(&main, &unpushed, "unpushed-branch");
+    run_git(
+        &main,
+        &[
+            "update-ref",
+            "refs/remotes/origin/unpushed-branch",
+            &git_rev(&main, "HEAD"),
+        ],
+    );
+    run_git(
+        &unpushed,
+        &["config", "branch.unpushed-branch.remote", "origin"],
+    );
+    run_git(
+        &unpushed,
+        &[
+            "config",
+            "branch.unpushed-branch.merge",
+            "refs/heads/unpushed-branch",
+        ],
+    );
+    commit_file(&unpushed, "unpushed.txt", "unpushed\n", "unpushed feature");
+
+    let dirty = root.child("dirty");
+    add_worktree(&main, &dirty, "dirty-branch");
+    commit_file(&dirty, "dirty-base.txt", "base\n", "dirty base");
+    make_dirty(&dirty);
+
+    let detached = root.child("detached");
+    add_worktree(&main, &detached, "detached-branch");
+    commit_file(&detached, "detached.txt", "detached\n", "detached feature");
+    detach_head(&detached);
+
+    let squash = root.child("squash");
+    add_worktree(&main, &squash, "squash-branch");
+    commit_file(&squash, "squash.txt", "squash\n", "squash feature");
+    run_git(&main, &["merge", "--squash", "squash-branch"]);
+    run_git(&main, &["commit", "-m", "squash merge"]);
+
+    let snapshot = discover(vec![root.path().to_path_buf()]);
+    let project = find_project(&snapshot, &main);
+
+    let merged_tree = find_worktree(project, &merged);
+    let merged_lifecycle = merged_tree.lifecycle.as_ref().expect("lifecycle");
+    assert_eq!(merged_lifecycle.integration_branch.as_deref(), Some("main"));
+    assert_eq!(
+        merged_lifecycle.integration_branch_source,
+        moto_dev_center_core::IntegrationBranchSource::MainWorktreeBranch
+    );
+    assert_eq!(
+        merged_lifecycle.merge_state,
+        moto_dev_center_core::WorktreeMergeState::Merged
+    );
+    assert_eq!(
+        merged_lifecycle.unpushed_state,
+        moto_dev_center_core::WorktreeUnpushedState::Unknown
+    );
+    assert!(merged_lifecycle.unpushed_reason.is_some());
+    assert!(merged_lifecycle.validate().is_ok());
+
+    let unmerged_lifecycle = find_worktree(project, &unmerged)
+        .lifecycle
+        .as_ref()
+        .expect("lifecycle");
+    assert_eq!(
+        unmerged_lifecycle.merge_state,
+        moto_dev_center_core::WorktreeMergeState::Unmerged
+    );
+
+    let unpushed_lifecycle = find_worktree(project, &unpushed)
+        .lifecycle
+        .as_ref()
+        .expect("lifecycle");
+    assert_eq!(
+        unpushed_lifecycle.unpushed_state,
+        moto_dev_center_core::WorktreeUnpushedState::Some
+    );
+    assert_eq!(unpushed_lifecycle.unpushed_commits, Some(1));
+    assert_eq!(
+        unpushed_lifecycle.upstream_ref.as_deref(),
+        Some("refs/remotes/origin/unpushed-branch")
+    );
+
+    let dirty_tree = find_worktree(project, &dirty);
+    assert!(!dirty_tree.working_tree.clean);
+    assert!(dirty_tree.working_tree.untracked >= 1);
+
+    let detached_tree = find_worktree(project, &detached);
+    assert!(detached_tree.detached_head);
+    let detached_lifecycle = detached_tree.lifecycle.as_ref().expect("lifecycle");
+    assert_eq!(
+        detached_lifecycle.unpushed_state,
+        moto_dev_center_core::WorktreeUnpushedState::Unknown
+    );
+    assert!(detached_lifecycle.unpushed_reason.is_some());
+
+    let squash_lifecycle = find_worktree(project, &squash)
+        .lifecycle
+        .as_ref()
+        .expect("lifecycle");
+    assert_eq!(
+        squash_lifecycle.merge_state,
+        moto_dev_center_core::WorktreeMergeState::Unmerged
+    );
+    assert!(
+        squash_lifecycle
+            .merge_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("squash"))
+    );
+}
+
+fn git_rev(path: &Path, spec: &str) -> String {
+    let output = std::process::Command::new("git")
+        .current_dir(path)
+        .args(["rev-parse", spec])
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .expect("run git rev-parse");
+    assert!(output.status.success(), "git rev-parse {spec} failed");
+    String::from_utf8(output.stdout)
+        .expect("utf8 rev")
+        .trim()
+        .to_owned()
+}
+
+#[test]
+fn worktree_lifecycle_uses_project_specific_integration_branch_and_override() {
+    let root = TempDir::new("lifecycle-integration");
+    let main = root.child("main");
+    init_repo_at(&main);
+    run_git(&main, &["branch", "develop"]);
+    commit_file(
+        &main,
+        ".workmux.yaml",
+        "base_branch: develop\n",
+        "add workmux config",
+    );
+    let feature = root.child("feature");
+    fs::create_dir_all(feature.parent().unwrap()).unwrap();
+    run_git(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feature",
+            feature.to_str().unwrap(),
+            "develop",
+        ],
+    );
+    commit_file(&feature, "feature.txt", "feature\n", "feature commit");
+    run_git(&main, &["checkout", "develop"]);
+    run_git(&main, &["merge", "feature"]);
+    run_git(&main, &["checkout", "main"]);
+
+    let snapshot = discover(vec![root.path().to_path_buf()]);
+    let project = find_project(&snapshot, &main);
+    let lifecycle = find_worktree(project, &feature)
+        .lifecycle
+        .as_ref()
+        .expect("lifecycle");
+    assert_eq!(lifecycle.integration_branch.as_deref(), Some("develop"));
+    assert_eq!(
+        lifecycle.integration_branch_source,
+        moto_dev_center_core::IntegrationBranchSource::WorkmuxBaseBranch
+    );
+    assert_eq!(
+        lifecycle.merge_state,
+        moto_dev_center_core::WorktreeMergeState::Merged
+    );
+
+    let override_config = ProjectDiscoveryConfig::new(
+        vec![root.path().to_path_buf()],
+        Vec::new(),
+        DiscoveryLimits::default(),
+    )
+    .with_integration_branches(vec![moto_dev_center_collector::IntegrationBranchOverride {
+        project_path: main.clone(),
+        branch: "main".to_owned(),
+    }]);
+    let overridden = collect_projects(&override_config).expect("collects");
+    let overridden_project = find_project(&overridden, &main);
+    let overridden_lifecycle = find_worktree(overridden_project, &feature)
+        .lifecycle
+        .as_ref()
+        .expect("lifecycle");
+    assert_eq!(
+        overridden_lifecycle.integration_branch.as_deref(),
+        Some("main")
+    );
+    assert_eq!(
+        overridden_lifecycle.integration_branch_source,
+        moto_dev_center_core::IntegrationBranchSource::ExplicitOverride
+    );
+    assert_eq!(
+        overridden_lifecycle.merge_state,
+        moto_dev_center_core::WorktreeMergeState::Unmerged
+    );
+}
+
+#[test]
+fn worktree_lifecycle_handles_origin_head_symlink_workmux_and_missing_refs_conservatively() {
+    let root = TempDir::new("lifecycle-fallback");
+    let main = root.child("main");
+    init_repo_at(&main);
+    run_git(&main, &["branch", "develop"]);
+    run_git(
+        &main,
+        &[
+            "update-ref",
+            "refs/remotes/origin/develop",
+            &git_rev(&main, "HEAD"),
+        ],
+    );
+    run_git(
+        &main,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/develop",
+        ],
+    );
+    let feature = root.child("feature");
+    add_worktree(&main, &feature, "feature");
+    commit_file(&feature, "feature.txt", "feature\n", "feature commit");
+
+    let snapshot = discover(vec![root.path().to_path_buf()]);
+    let lifecycle = find_worktree(find_project(&snapshot, &main), &feature)
+        .lifecycle
+        .as_ref()
+        .expect("lifecycle");
+    assert_eq!(lifecycle.integration_branch.as_deref(), Some("develop"));
+    assert_eq!(
+        lifecycle.integration_branch_source,
+        moto_dev_center_core::IntegrationBranchSource::OriginHead
+    );
+    assert_eq!(
+        lifecycle.merge_state,
+        moto_dev_center_core::WorktreeMergeState::Unmerged
+    );
+
+    let outside = root.child("outside.yaml");
+    write_file(&outside, "base_branch: develop\n");
+    run_git(&main, &["branch", "-D", "develop"]);
+    fs::remove_file(main.join(".git/refs/remotes/origin/HEAD")).expect("remove origin HEAD");
+    symlink(&outside, main.join(".workmux.yaml")).expect("symlink workmux");
+    let snapshot = discover(vec![root.path().to_path_buf()]);
+    let lifecycle = find_worktree(find_project(&snapshot, &main), &feature)
+        .lifecycle
+        .as_ref()
+        .expect("lifecycle");
+    assert_eq!(
+        lifecycle.integration_branch_source,
+        moto_dev_center_core::IntegrationBranchSource::MainWorktreeBranch
+    );
+    assert_eq!(lifecycle.integration_branch.as_deref(), Some("main"));
+
+    let config = ProjectDiscoveryConfig::new(
+        vec![root.path().to_path_buf()],
+        Vec::new(),
+        DiscoveryLimits::default(),
+    )
+    .with_integration_branches(vec![moto_dev_center_collector::IntegrationBranchOverride {
+        project_path: main.clone(),
+        branch: "missing-integration".to_owned(),
+    }]);
+    let missing = collect_projects(&config).expect("collects");
+    let lifecycle = find_worktree(find_project(&missing, &main), &feature)
+        .lifecycle
+        .as_ref()
+        .expect("lifecycle");
+    assert_eq!(
+        lifecycle.integration_branch.as_deref(),
+        Some("missing-integration")
+    );
+    assert_eq!(
+        lifecycle.merge_state,
+        moto_dev_center_core::WorktreeMergeState::Unknown
+    );
+    assert!(
+        lifecycle
+            .merge_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("not found"))
+    );
+}
+
+#[test]
+fn worktree_lifecycle_reports_shallow_history_unknown_and_preserves_refs() {
+    let root = TempDir::new("lifecycle-shallow");
+    let main = root.child("main");
+    init_repo_at(&main);
+    let feature = root.child("feature");
+    add_worktree(&main, &feature, "feature");
+    commit_file(&feature, "feature.txt", "feature\n", "feature commit");
+    commit_file(&main, "main.txt", "main\n", "main commit");
+    fs::write(
+        main.join(".git/shallow"),
+        format!("{}\n", git_rev(&main, "HEAD")),
+    )
+    .unwrap();
+
+    let before = snapshot_tree(root.path());
+    let snapshot = discover(vec![root.path().to_path_buf()]);
+    let after = snapshot_tree(root.path());
+    assert_eq!(
+        after, before,
+        "lifecycle inspection must not mutate repository metadata"
+    );
+    let lifecycle = find_worktree(find_project(&snapshot, &main), &feature)
+        .lifecycle
+        .as_ref()
+        .expect("lifecycle");
+    assert_eq!(
+        lifecycle.merge_state,
+        moto_dev_center_core::WorktreeMergeState::Unknown
+    );
+    assert_eq!(
+        lifecycle.unpushed_state,
+        moto_dev_center_core::WorktreeUnpushedState::Unknown
+    );
+    assert!(
+        lifecycle
+            .merge_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("shallow"))
+    );
+}
+
+#[test]
+fn worktree_lifecycle_handles_malformed_and_oversized_workmux_configuration() {
+    let root = TempDir::new("lifecycle-workmux-safety");
+    let main = root.child("main");
+    init_repo_at(&main);
+    run_git(&main, &["branch", "develop"]);
+    let feature = root.child("feature");
+    add_worktree(&main, &feature, "feature");
+
+    for contents in [
+        "base_branch: 'not a valid branch'\n",
+        "base_branch: develop\nbase_branch: main\n",
+        &format!("# {}\nbase_branch: develop\n", "x".repeat(20_000)),
+    ] {
+        write_file(&main.join(".workmux.yaml"), contents);
+        let snapshot = discover(vec![root.path().to_path_buf()]);
+        let lifecycle = find_worktree(find_project(&snapshot, &main), &feature)
+            .lifecycle
+            .as_ref()
+            .expect("lifecycle");
+        assert_eq!(
+            lifecycle.integration_branch_source,
+            moto_dev_center_core::IntegrationBranchSource::MainWorktreeBranch
+        );
+        assert_eq!(lifecycle.integration_branch.as_deref(), Some("main"));
+    }
+
+    write_file(&main.join(".workmux.yaml"), "base_branch: develop\n");
+    let snapshot = discover(vec![root.path().to_path_buf()]);
+    let lifecycle = find_worktree(find_project(&snapshot, &main), &feature)
+        .lifecycle
+        .as_ref()
+        .expect("lifecycle");
+    assert_eq!(lifecycle.integration_branch.as_deref(), Some("develop"));
+}
+
+#[test]
+fn linked_worktree_lifecycle_preserves_conflicts_and_upstream_states() {
+    let root = TempDir::new("lifecycle-conflict-upstream");
+    let main = root.child("main");
+    init_repo_at(&main);
+    set_remote(&main, "origin", "https://example.org/example/repo.git");
+    let feature = root.child("feature");
+    add_worktree(&main, &feature, "feature");
+    run_git(&feature, &["checkout", "-b", "other"]);
+    write_file(&feature.join("README.md"), "theirs\n");
+    run_git(&feature, &["commit", "-am", "theirs"]);
+    run_git(&feature, &["checkout", "feature"]);
+    write_file(&feature.join("README.md"), "ours\n");
+    run_git(&feature, &["commit", "-am", "ours"]);
+    assert!(!support::run_git_allow_failure(
+        &feature,
+        &["merge", "other"]
+    ));
+
+    let pushed = root.child("pushed");
+    add_worktree(&main, &pushed, "pushed");
+    run_git(
+        &main,
+        &[
+            "update-ref",
+            "refs/remotes/origin/pushed",
+            &git_rev(&pushed, "HEAD"),
+        ],
+    );
+    run_git(&pushed, &["config", "branch.pushed.remote", "origin"]);
+    run_git(
+        &pushed,
+        &["config", "branch.pushed.merge", "refs/heads/pushed"],
+    );
+
+    let snapshot = discover(vec![root.path().to_path_buf()]);
+    let project = find_project(&snapshot, &main);
+    let conflicted = find_worktree(project, &feature);
+    assert!(conflicted.working_tree.has_conflicts);
+    assert!(conflicted.working_tree.conflicted > 0);
+    assert!(!conflicted.working_tree.clean);
+    let pushed_lifecycle = find_worktree(project, &pushed)
+        .lifecycle
+        .as_ref()
+        .expect("lifecycle");
+    assert_eq!(
+        pushed_lifecycle.unpushed_state,
+        moto_dev_center_core::WorktreeUnpushedState::None
+    );
+    assert_eq!(pushed_lifecycle.unpushed_commits, None);
+}
+
+#[test]
+fn one_broken_linked_worktree_does_not_hide_other_worktrees() {
+    let root = TempDir::new("lifecycle-worktree-isolation");
+    let main = root.child("main");
+    init_repo_at(&main);
+    let good = root.child("good");
+    let broken = root.child("broken");
+    add_worktree(&main, &good, "good");
+    add_worktree(&main, &broken, "broken");
+    let pointer = fs::read_to_string(broken.join(".git")).expect("read gitdir pointer");
+    let gitdir = pointer
+        .trim()
+        .strip_prefix("gitdir:")
+        .expect("gitdir prefix")
+        .trim();
+    fs::write(Path::new(gitdir).join("HEAD"), "not a valid head\n").expect("break HEAD");
+
+    let snapshot = discover(vec![root.path().to_path_buf()]);
+    assert!(snapshot.truncated);
+    let project = find_project(&snapshot, &main);
+    assert_eq!(project.worktrees.len(), 1);
+    assert_eq!(project.worktrees[0].path, good.to_string_lossy());
+    assert!(project.worktrees[0].lifecycle.is_some());
+}

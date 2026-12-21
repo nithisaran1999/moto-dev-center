@@ -13,10 +13,11 @@ use moto_dev_center_core::{
     WorkspaceMetadataDomains, WorkspaceMetadataFile, sanitize_reason,
 };
 use moto_dev_center_workspace::{
-    AgentMonitoringConfig, DiscoveryLimits, OpenSpecCollectionConfig, ProjectDiscoveryConfig,
+    AgentMonitoringConfig, DiscoveryLimits, IntegrationBranchOverride, OpenSpecCollectionConfig,
+    ProjectDiscoveryConfig,
     bridge::{effective_uid, write_snapshot_atomic},
     collect_agents_outcome_at, collect_openspec_outcome_at, collect_projects_outcome_at,
-    detect_current_environment,
+    detect_current_environment, parse_integration_branch_overrides,
 };
 
 pub mod isolation;
@@ -26,6 +27,8 @@ pub mod logging;
 pub const PROJECT_ROOTS_ENV: &str = "MOTO_PROJECT_ROOTS";
 /// Environment variable listing additional self-hosted GitLab hosts.
 pub const GITLAB_HOSTS_ENV: &str = "MOTO_GITLAB_HOSTS";
+/// Environment variable listing explicit `<absolute-project-path>=<branch>` integration overrides.
+pub const INTEGRATION_BRANCHES_ENV: &str = "MOTO_PROJECT_INTEGRATION_BRANCHES";
 /// Environment variable configuring the bridge output directory.
 pub const WORKSPACE_METADATA_DIR_ENV: &str = "MOTO_WORKSPACE_METADATA_DIR";
 /// Environment variable configuring optional bridge group GID/name.
@@ -95,6 +98,8 @@ pub struct PublisherConfig {
     pub project_roots: Vec<PathBuf>,
     /// Additional self-hosted GitLab hosts.
     pub gitlab_hosts: Vec<String>,
+    /// Explicit validated per-project integration branch overrides.
+    pub integration_branches: Vec<IntegrationBranchOverride>,
     /// Discovery limits.
     pub discovery_limits: DiscoveryLimits,
     /// OpenSpec collection bounds.
@@ -135,6 +140,11 @@ impl PublisherConfig {
                 })?;
         let project_roots = parse_roots(lookup(PROJECT_ROOTS_ENV).as_deref())?;
         let gitlab_hosts = parse_gitlab_hosts(lookup(GITLAB_HOSTS_ENV).as_deref())?;
+        let integration_branches =
+            parse_integration_branch_overrides(lookup(INTEGRATION_BRANCHES_ENV).as_deref())
+                .map_err(|message| {
+                    ConfigError::new(format!("{INTEGRATION_BRANCHES_ENV}: {message}"))
+                })?;
         let discovery_limits = DiscoveryLimits {
             max_depth: parse_positive_usize(
                 lookup(DISCOVERY_MAX_DEPTH_ENV).as_deref(),
@@ -263,6 +273,7 @@ impl PublisherConfig {
         Ok(Self {
             project_roots,
             gitlab_hosts,
+            integration_branches,
             discovery_limits,
             openspec,
             agents,
@@ -283,6 +294,7 @@ impl PublisherConfig {
             self.gitlab_hosts.clone(),
             self.discovery_limits.clone(),
         )
+        .with_integration_branches(self.integration_branches.clone())
     }
 }
 
@@ -854,12 +866,27 @@ mod tests {
             DEFAULT_WORKSPACE_METADATA_MAX_FILE_BYTES
         );
 
+        let with_override = PublisherConfig::from_lookup(|name| match name {
+            WORKSPACE_METADATA_DIR_ENV => Some(bridge.to_string_lossy().into_owned()),
+            PROJECT_ROOTS_ENV => Some(project.to_string_lossy().into_owned()),
+            INTEGRATION_BRANCHES_ENV => Some(format!(
+                "{}=develop",
+                project.join("repo").to_string_lossy()
+            )),
+            _ => None,
+        })
+        .expect("valid integration override");
+        assert_eq!(with_override.integration_branches.len(), 1);
+        assert_eq!(with_override.integration_branches[0].branch, "develop");
+
         for (key, value) in [
             (PROJECT_ROOTS_ENV, "relative/path"),
             (PUBLISH_INTERVAL_ENV, "0"),
             (PUBLISH_INTERVAL_ENV, "999"),
             (MAX_FILE_BYTES_ENV, "5000000"),
             (GITLAB_HOSTS_ENV, "https://gitlab.example"),
+            (INTEGRATION_BRANCHES_ENV, "relative/path=develop"),
+            (INTEGRATION_BRANCHES_ENV, "/tmp/repo=bad branch"),
         ] {
             let err = PublisherConfig::from_lookup(|name| {
                 if name == key {
@@ -954,6 +981,32 @@ mod tests {
         assert_eq!(projects_snapshot.projects.len(), 1);
         let project = &projects_snapshot.projects[0];
         assert_eq!(project.worktrees.len(), 1);
+        let lifecycle = project.worktrees[0]
+            .lifecycle
+            .as_ref()
+            .expect("publisher includes additive lifecycle metadata");
+        assert_eq!(lifecycle.integration_branch.as_deref(), Some("main"));
+        assert_eq!(
+            lifecycle.merge_state,
+            moto_dev_center_core::WorktreeMergeState::Merged
+        );
+        assert_eq!(
+            lifecycle.unpushed_state,
+            moto_dev_center_core::WorktreeUnpushedState::Unknown
+        );
+        let mut legacy = serde_json::to_value(&file).expect("serialize extended snapshot");
+        legacy["domains"]["projects"]["snapshot"]["projects"][0]["worktrees"][0]
+            .as_object_mut()
+            .expect("worktree object")
+            .remove("lifecycle");
+        let legacy: WorkspaceMetadataFile =
+            serde_json::from_value(legacy).expect("legacy schema-v1 snapshot remains compatible");
+        legacy.validate().expect("legacy snapshot validates");
+        assert!(
+            legacy.domains.projects.snapshot.as_ref().unwrap().projects[0].worktrees[0]
+                .lifecycle
+                .is_none()
+        );
         assert_eq!(
             project.remote.provider,
             moto_dev_center_core::RemoteProvider::Github

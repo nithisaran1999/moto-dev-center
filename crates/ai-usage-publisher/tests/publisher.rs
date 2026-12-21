@@ -483,6 +483,7 @@ fn local_group_input_associates_with_workspace_snapshot_dedups_and_retains() {
                     conflicted: 0,
                     has_conflicts: false,
                 },
+                lifecycle: None,
             }],
         }],
         truncated: false,

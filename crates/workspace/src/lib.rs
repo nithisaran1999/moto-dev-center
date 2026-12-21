@@ -41,8 +41,9 @@ pub use bridge::{
     validate_publisher_directory, write_snapshot_atomic,
 };
 pub use discovery::{
-    DiscoveryError, ProjectDiscoveryConfig, classify_remote_url, collect_projects,
-    collect_projects_outcome, collect_projects_outcome_at,
+    DiscoveryError, IntegrationBranchOverride, ProjectDiscoveryConfig, classify_remote_url,
+    collect_projects, collect_projects_outcome, collect_projects_outcome_at,
+    parse_integration_branch_overrides,
 };
 pub use environment::{detect_current_environment, detect_environment};
 pub use limits::DiscoveryLimits;

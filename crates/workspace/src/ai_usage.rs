@@ -727,6 +727,7 @@ mod tests {
                         conflicted: 0,
                         has_conflicts: false,
                     },
+                    lifecycle: None,
                 }],
             }],
             truncated: false,

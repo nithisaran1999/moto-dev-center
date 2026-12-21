@@ -22,7 +22,7 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
-use support::{TempDir, add_worktree, init_repo_at, set_remote, write_file};
+use support::{TempDir, add_worktree, init_repo_at, set_remote, snapshot_tree, write_file};
 
 static NEXT_SOCKET: AtomicU64 = AtomicU64::new(0);
 
@@ -457,7 +457,9 @@ async fn projects_request_returns_discovered_repositories_and_preserves_snapshot
         ),
     ));
 
+    let before = snapshot_tree(root.path());
     let response = send_request(socket.path(), &projects_request("projects-1")).await;
+    assert_eq!(snapshot_tree(root.path()), before);
     assert_eq!(response.protocol_version, PROTOCOL_VERSION);
     assert_eq!(response.request_id.as_deref(), Some("projects-1"));
     let snapshot = match response.result {
@@ -474,6 +476,16 @@ async fn projects_request_returns_discovered_repositories_and_preserves_snapshot
     assert_eq!(project.path, main.to_string_lossy());
     assert_eq!(project.branch.as_deref(), Some("main"));
     assert_eq!(project.worktrees.len(), 1);
+    let lifecycle = project.worktrees[0]
+        .lifecycle
+        .as_ref()
+        .expect("direct collector protocol includes lifecycle metadata");
+    assert_eq!(lifecycle.integration_branch.as_deref(), Some("main"));
+    assert_eq!(
+        lifecycle.merge_state,
+        moto_dev_center_core::WorktreeMergeState::Merged
+    );
+    assert!(lifecycle.last_observed_activity_unix_ms.is_some());
     assert_eq!(
         project.remote.sanitized_url.as_deref(),
         Some("github.com/example/main")

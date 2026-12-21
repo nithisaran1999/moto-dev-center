@@ -26,6 +26,8 @@ pub const PRODUCTION_SOCKET_DIR_MODE: u32 = 0o750;
 pub const PROJECT_ROOTS_ENV: &str = "MOTO_PROJECT_ROOTS";
 /// Environment variable listing additional self-hosted GitLab hosts.
 pub const GITLAB_HOSTS_ENV: &str = "MOTO_GITLAB_HOSTS";
+/// Environment variable listing explicit `<absolute-project-path>=<branch>` integration overrides.
+pub const INTEGRATION_BRANCHES_ENV: &str = "MOTO_PROJECT_INTEGRATION_BRANCHES";
 /// Environment variable overriding maximum discovery directory depth.
 pub const DISCOVERY_MAX_DEPTH_ENV: &str = "MOTO_PROJECT_DISCOVERY_MAX_DEPTH";
 /// Environment variable overriding maximum visited discovery entries.
@@ -107,6 +109,9 @@ pub const MAX_DOCKER_TIMEOUT_MS: u64 = 1500;
 /// Fixed production Docker API socket; no environment override is supported.
 pub const DOCKER_SOCKET_PATH: &str = "/var/run/docker.sock";
 
+pub use moto_dev_center_workspace::discovery::{
+    IntegrationBranchOverride, parse_integration_branch_overrides,
+};
 pub use moto_dev_center_workspace::limits::{
     DEFAULT_AGENT_MAX_FILE_BYTES, DEFAULT_AGENT_MAX_RECORDS, DEFAULT_AGENT_RETENTION_SECS,
     DEFAULT_AGENT_STALE_AFTER_SECS, DEFAULT_AGENT_TIMEOUT_MS, DEFAULT_DISCOVERY_MAX_DEPTH,
@@ -246,6 +251,8 @@ pub struct Config {
     pub project_roots: Vec<PathBuf>,
     /// Additional self-hosted GitLab host identifiers, normalized lowercase.
     pub gitlab_hosts: Vec<String>,
+    /// Explicit validated per-project integration branch overrides.
+    pub integration_branches: Vec<IntegrationBranchOverride>,
     /// Bounds applied to project discovery.
     pub discovery_limits: DiscoveryLimits,
     /// Optional restricted agent status bridge directory.
@@ -514,6 +521,11 @@ impl Config {
             openspec_max_file_bytes.as_deref(),
             openspec_timeout_ms.as_deref(),
         )?;
+        config.integration_branches =
+            parse_integration_branch_overrides(env::var(INTEGRATION_BRANCHES_ENV).ok().as_deref())
+                .map_err(|message| {
+                    ConfigError::new(format!("{INTEGRATION_BRANCHES_ENV}: {message}"))
+                })?;
         config.socket_access =
             SocketAccessConfig::from_values(socket_group.as_deref(), socket_mode.as_deref())?;
         config.agent_status_group_gid = match agent_status_group
@@ -819,6 +831,7 @@ impl Config {
             socket_access: SocketAccessConfig::default(),
             project_roots,
             gitlab_hosts,
+            integration_branches: Vec::new(),
             discovery_limits: limits,
             agent_status_dir,
             agent_status_group_gid: None,

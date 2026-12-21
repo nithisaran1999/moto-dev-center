@@ -127,6 +127,9 @@ pub struct ProjectWorktree {
     pub head_commit: Option<String>,
     /// Working-tree summary for the linked worktree.
     pub working_tree: WorkingTreeStatus,
+    /// Optional additive read-only Git lifecycle metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifecycle: Option<crate::lifecycle::WorktreeLifecycle>,
 }
 
 /// A Git repository discovered under configured project roots.
@@ -1673,6 +1676,7 @@ mod tests {
                     detached_head: false,
                     head_commit: Some("abcdef0123456789abcdef0123456789abcdef01".to_owned()),
                     working_tree: sample_working_tree(),
+                    lifecycle: None,
                 }],
             }],
             truncated: false,

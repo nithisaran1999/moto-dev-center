@@ -295,6 +295,7 @@ mod tests {
         PublisherConfig {
             project_roots: vec![PathBuf::from("/tmp/projects")],
             gitlab_hosts: Vec::new(),
+            integration_branches: Vec::new(),
             discovery_limits: Default::default(),
             openspec: Default::default(),
             agents: Default::default(),

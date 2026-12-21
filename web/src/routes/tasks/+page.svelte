@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
+	import { page } from '$app/state';
 	import Archive from '@lucide/svelte/icons/archive';
 	import CircleX from '@lucide/svelte/icons/circle-x';
 	import LayoutGrid from '@lucide/svelte/icons/layout-grid';
@@ -25,6 +26,7 @@
 	import { openspec } from '#lib/openspec.svelte';
 	import { projects } from '#lib/projects.svelte';
 	import { AiUsageStore } from '#lib/ai-usage.svelte';
+	import { parseTaskDeepLink } from '#lib/lifecycle';
 	import { formatInteger, formatTokenCount } from '#lib/ai-usage';
 	import {
 		TASK_PRIORITIES,
@@ -77,6 +79,7 @@
 	let archiveConfirmOpen = $state(false);
 	let discardConfirmOpen = $state(false);
 	let searchTimer: ReturnType<typeof setTimeout> | undefined;
+	let deepLinkInvalid = $state(false);
 
 	const projectSnapshot = $derived(projects.status?.snapshot ?? null);
 	const projectList = $derived(projectSnapshot?.projects ?? []);
@@ -149,8 +152,24 @@
 	});
 	const projectAiUsage = $derived(taskAiUsage.status?.project_usage ?? null);
 	const aiMetadata = $derived(taskAiUsage.status?.metadata ?? null);
+	const unknownDeepLinkTarget = $derived(
+		projectSnapshot !== null &&
+			((filterQuery.project !== '' &&
+				!projectList.some((project) => project.path === filterQuery.project)) ||
+				(filterQuery.worktree !== '' &&
+					!projectList.some((project) =>
+						project.worktrees.some((worktree) => worktree.path === filterQuery.worktree)
+					)))
+	);
 
 	onMount(() => {
+		const deepLink = parseTaskDeepLink(page.url.search);
+		filterQuery = {
+			...filterQuery,
+			project: deepLink.project,
+			worktree: deepLink.worktree
+		};
+		deepLinkInvalid = deepLink.invalid;
 		projects.start();
 		agents.start();
 		openspec.start();
@@ -197,6 +216,7 @@
 	}
 
 	function clearFilters(): void {
+		deepLinkInvalid = false;
 		filterQuery = {
 			q: '',
 			status: '',
@@ -397,6 +417,22 @@
 			</Button>
 		</div>
 	</div>
+
+	{#if deepLinkInvalid || unknownDeepLinkTarget}
+		<Card class="border-amber-500/40">
+			<CardContent class="py-3 text-sm">
+				{#if deepLinkInvalid}
+					Invalid or unsupported task deep-link parameters were ignored safely.
+				{:else}
+					The requested project/worktree is not present in the current published snapshot. The exact
+					filter may return an empty result; no matching path is guessed or fabricated.
+				{/if}
+				<Button variant="outline" size="sm" class="ml-2" onclick={clearFilters}>
+					Clear filters
+				</Button>
+			</CardContent>
+		</Card>
+	{/if}
 
 	{#if tasks.featureError}
 		<Card class="border-destructive/40">

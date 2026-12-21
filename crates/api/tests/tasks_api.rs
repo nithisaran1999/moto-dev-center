@@ -88,6 +88,7 @@ fn sample_project(path: &str, worktree_path: Option<&str>) -> DiscoveredProject 
                         conflicted: 0,
                         has_conflicts: false,
                     },
+                    lifecycle: None,
                 }]
             })
             .unwrap_or_default(),
