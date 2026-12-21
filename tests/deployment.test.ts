@@ -150,6 +150,18 @@ fake_fail_if() {
   if [[ "\${!var:-0}" == "1" ]]; then
     exit 1
   fi
+  local count_var="FAKE_SYSTEMCTL_\${1}_FAIL_COUNT"
+  if [[ -n "\${!count_var:-}" ]]; then
+    local marker="$state_dir/fail-count-\${1}" remaining
+    if [[ ! -f "$marker" ]]; then
+      printf '%s\n' "\${!count_var}" > "$marker"
+    fi
+    remaining="$(cat "$marker")"
+    if [[ "$remaining" =~ ^[0-9]+$ && "$remaining" -gt 0 ]]; then
+      printf '%s\n' "$((remaining - 1))" > "$marker"
+      exit 1
+    fi
+  fi
 }
 unit_pid() {
   case "$1" in
@@ -321,6 +333,30 @@ fi
 exit 0
 `
   );
+  write(
+    "curl",
+    `#!/usr/bin/env bash
+set -euo pipefail
+echo "curl $*" >> "$FAKE_LOG"
+state_dir="$(dirname "$FAKE_LOG")/curl-state"
+mkdir -p "$state_dir"
+if [[ -n "\${FAKE_CURL_HEALTH_FAIL_COUNT:-}" ]]; then
+  marker="$state_dir/fail-count"
+  if [[ ! -f "$marker" ]]; then
+    printf '%s\\n' "\${FAKE_CURL_HEALTH_FAIL_COUNT}" > "$marker"
+  fi
+  remaining="$(cat "$marker")"
+  if [[ "$remaining" =~ ^[0-9]+$ && "$remaining" -gt 0 ]]; then
+    printf '%s\\n' "$((remaining - 1))" > "$marker"
+    exit 22
+  fi
+fi
+if [[ "\${FAKE_CURL_HEALTH_FAIL:-0}" == "1" ]]; then
+  exit 22
+fi
+printf '{"status":"ok"}\\n'
+`
+  );
   return {
     bin,
     log,
@@ -363,6 +399,54 @@ function packageRelease(root: string, version: string, commit: string, activate 
   ];
   if (activate) args.push("--activate");
   return runScript("package-release.sh", args);
+}
+
+function createSqliteFixture(file: string, schemaVersion: number) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const result = run("sqlite3", [file, `PRAGMA user_version = ${schemaVersion};`]);
+  if (result.code !== 0) {
+    throw new Error(`failed to create sqlite fixture ${file}: ${result.stderr}`);
+  }
+  return file;
+}
+
+function rewriteReleaseManifest(
+  releaseDir: string,
+  mutate: (manifest: Record<string, unknown>) => void
+) {
+  const manifestPath = path.join(releaseDir, "release.json");
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as Record<string, unknown>;
+  mutate(manifest);
+  fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + "\n");
+  const hashed = run("bash", [
+    "-c",
+    `cd "$1" && { find bin share -type f -print0; printf 'release.json\\0'; if [[ -f README.md ]]; then printf 'README.md\\0'; fi; } | sort -z | xargs -0 sha256sum > SHA256SUMS`,
+    "bash",
+    releaseDir,
+  ]);
+  if (hashed.code !== 0) {
+    throw new Error(`failed to update fixture SHA256SUMS: ${hashed.stderr}`);
+  }
+}
+
+function makeSourceRepo(label: string, taskSchema: number, aiSchema: number, version = "0.1.0") {
+  const dir = makeTemp(`source-repo-${label}`);
+  fs.mkdirSync(path.join(dir, "crates", "api", "src", "tasks"), { recursive: true });
+  fs.mkdirSync(path.join(dir, "crates", "ai-usage-publisher", "src"), { recursive: true });
+  fs.writeFileSync(
+    path.join(dir, "Cargo.toml"),
+    `[package]\nname = "moto-dev-center"\nversion = "${version}"\n`
+  );
+  fs.writeFileSync(path.join(dir, "README.md"), "# Synthetic source repo fixture\n");
+  fs.writeFileSync(
+    path.join(dir, "crates", "api", "src", "tasks", "store.rs"),
+    `pub const SCHEMA_VERSION: i64 = ${taskSchema};\n`
+  );
+  fs.writeFileSync(
+    path.join(dir, "crates", "ai-usage-publisher", "src", "store.rs"),
+    `const SCHEMA_VERSION: i64 = ${aiSchema};\n`
+  );
+  return dir;
 }
 
 afterAll(() => {
@@ -5014,9 +5098,9 @@ describe("task management deployment disabled default, activation, and preservat
     expect(fs.existsSync(taskStateDir)).toBe(true);
     expect(fs.statSync(taskStateDir).mode & 0o777).toBe(0o700);
     expect(fs.statSync(taskStateDir).uid).toBe(process.getuid?.() ?? 0);
-    const marker = path.join(taskStateDir, "tasks.sqlite3");
-    fs.writeFileSync(marker, "synthetic-task-database-preserve-me");
+    const marker = createSqliteFixture(path.join(taskStateDir, "tasks.sqlite3"), 1);
     fs.chmodSync(marker, 0o600);
+    const markerBytes = fs.readFileSync(marker);
     for (const name of [
       "moto-dev-center-collector.service",
       "moto-dev-center-workspace-publisher.service",
@@ -5046,7 +5130,7 @@ describe("task management deployment disabled default, activation, and preservat
     expect(apiEnv()).toContain("MOTO_TASKS_STATE_DIR=\n");
     expect(apiEnv()).toContain("MOTO_TASKS_TRUSTED_ORIGIN=\n");
     expect(apiUnit()).not.toContain("StateDirectory=moto-dev-center-tasks");
-    expect(fs.readFileSync(marker, "utf8")).toBe("synthetic-task-database-preserve-me");
+    expect(fs.readFileSync(marker)).toEqual(markerBytes);
     expect(runScript("deploy-production.sh", ["validate"], env).code).toBe(0);
 
     // Re-enable, upgrade, failed upgrade, and rollback preserve configuration/data.
@@ -5074,7 +5158,7 @@ describe("task management deployment disabled default, activation, and preservat
     expect(apiEnv()).toContain("MOTO_TASKS_ENABLED=true");
     expect(apiEnv()).toContain("MOTO_TASKS_TRUSTED_ORIGIN=https://tasks.tailnet.ts.net");
     expect(apiUnit()).toContain("StateDirectory=moto-dev-center-tasks");
-    expect(fs.readFileSync(marker, "utf8")).toBe("synthetic-task-database-preserve-me");
+    expect(fs.readFileSync(marker)).toEqual(markerBytes);
     const currentBeforeFailed = fs.readlinkSync(path.join(env.MOTO_DEPLOY_ROOT, "current"));
     expect(packageRelease(root, "3.0.0", "tsk333", false).code).toBe(0);
     const failedUpgrade = runScript(
@@ -5085,7 +5169,7 @@ describe("task management deployment disabled default, activation, and preservat
     expect(failedUpgrade.code).not.toBe(0);
     expect(fs.readlinkSync(path.join(env.MOTO_DEPLOY_ROOT, "current"))).toBe(currentBeforeFailed);
     expect(apiEnv()).toContain("MOTO_TASKS_ENABLED=true");
-    expect(fs.readFileSync(marker, "utf8")).toBe("synthetic-task-database-preserve-me");
+    expect(fs.readFileSync(marker)).toEqual(markerBytes);
     const rollback = runScript(
       "deploy-production.sh",
       ["rollback", "--release", "1.0.0-tsk111", "--no-start"],
@@ -5093,7 +5177,7 @@ describe("task management deployment disabled default, activation, and preservat
     );
     expect(rollback.code, `${rollback.stdout}\n${rollback.stderr}`).toBe(0);
     expect(rollback.stdout).toContain("task configuration and task state directory preserved");
-    expect(fs.readFileSync(marker, "utf8")).toBe("synthetic-task-database-preserve-me");
+    expect(fs.readFileSync(marker)).toEqual(markerBytes);
     const uninstall = runScript("deploy-production.sh", ["uninstall"], env);
     expect(uninstall.code).toBe(0);
     expect(fs.existsSync(marker)).toBe(true);
@@ -5236,4 +5320,661 @@ describe("task management deployment disabled default, activation, and preservat
     expect(rejectedDisabled.stderr).toContain("disabled task management requires blank MOTO_TASKS_STATE_DIR");
     fs.writeFileSync(apiEnvPath, originalEnv);
   });
+});
+
+describe("transactional rollback hardening and schema compatibility", () => {
+  const API_UNIT = "moto-dev-center-api.service";
+  const COLLECTOR_UNIT = "moto-dev-center-collector.service";
+  const WORKSPACE_UNIT = "moto-dev-center-workspace-publisher.service";
+  const DOCKER_UNIT = "moto-dev-center-docker-publisher.service";
+  const AI_UNIT = "moto-dev-center-ai-usage-publisher.service";
+  const UNRELATED_UNIT = "unrelated-test.service";
+  const ALL_SERVICE_UNITS = [
+    API_UNIT,
+    COLLECTOR_UNIT,
+    WORKSPACE_UNIT,
+    DOCKER_UNIT,
+    AI_UNIT,
+    UNRELATED_UNIT,
+  ];
+
+  function makeRollbackFixture(label: string) {
+    const root = makeTemp(`harden-${label}-root`);
+    const artifact = makeTemp(`harden-${label}-artifact`);
+    const admin = makeFakeAdmin(root);
+    makeStaticDir(artifact);
+    expect(packageRelease(artifact, "1.0.0", "hdl111").code).toBe(0);
+    expect(packageRelease(artifact, "2.0.0", "hdu222").code).toBe(0);
+    const humanUser = run("id", ["-un"]).stdout.trim();
+    const primaryGroup = run("id", ["-gn"]).stdout.trim();
+    const taskStateDir = path.join(root, "var-lib-tasks");
+    const aiDir = path.join(root, "ai-runtime");
+    const aiStateDir = path.join(root, "ai-state");
+    const aiLocalDir = path.join(root, "ai-local");
+    const credentialDir = path.join(root, "credentials");
+    const credentialFile = path.join(credentialDir, "opencode-api-key");
+    fs.mkdirSync(credentialDir, { recursive: true });
+    fs.chmodSync(credentialDir, 0o700);
+    fs.writeFileSync(credentialFile, "synthetic-harden-secret-not-real\n");
+    fs.chmodSync(credentialFile, 0o640);
+    fs.mkdirSync(aiStateDir, { recursive: true });
+    fs.chmodSync(aiStateDir, 0o700);
+    fs.mkdirSync(aiLocalDir, { recursive: true });
+    fs.chmodSync(aiLocalDir, 0o750);
+    const env = admin.env(root, {
+      MOTO_SERVICE_USER_API: humanUser,
+      MOTO_DEPLOY_TASKS_STATE_DIR: taskStateDir,
+      MOTO_AI_USAGE_GROUP: primaryGroup,
+      MOTO_AI_USAGE_LOCAL_GROUP: primaryGroup,
+      MOTO_AI_USAGE_CREDENTIAL_GROUP: primaryGroup,
+      MOTO_SERVICE_USER_AI_USAGE_PUBLISHER: humanUser,
+      MOTO_DEPLOY_AI_USAGE_METADATA_DIR: aiDir,
+      MOTO_DEPLOY_AI_USAGE_STATE_DIR: aiStateDir,
+      MOTO_DEPLOY_AI_USAGE_LOCAL_DIR: aiLocalDir,
+      MOTO_DEPLOY_AI_USAGE_CREDENTIAL_FILE: credentialFile,
+      MOTO_DEPLOY_ROLLBACK_HEALTH_ATTEMPTS: "1",
+      MOTO_DEPLOY_ROLLBACK_HEALTH_INTERVAL_SECS: "0",
+      MOTO_DEPLOY_ROLLBACK_HEALTH_TIMEOUT_SECS: "1",
+    });
+    const install = runScript(
+      "deploy-production.sh",
+      [
+        "install",
+        "--source-root",
+        path.join(artifact, "opt"),
+        "--release",
+        "2.0.0-hdu222",
+        "--no-start",
+      ],
+      env
+    );
+    expect(install.code, `${install.stdout}\n${install.stderr}`).toBe(0);
+    const enableTasks = runScript(
+      "deploy-production.sh",
+      [
+        "configure",
+        "--enable-tasks",
+        "--tasks-trusted-origin",
+        "https://tasks.tailnet.ts.net",
+        "--accept-single-operator-tailnet-trust",
+        "--no-start",
+      ],
+      env
+    );
+    expect(enableTasks.code, `${enableTasks.stdout}\n${enableTasks.stderr}`).toBe(0);
+    const enableAi = runScript(
+      "deploy-production.sh",
+      [
+        "configure",
+        "--enable-ai-usage-opencode",
+        "--enable-ai-usage-local",
+        "--ai-usage-credential-file",
+        credentialFile,
+        "--no-start",
+      ],
+      env
+    );
+    expect(enableAi.code, `${enableAi.stdout}\n${enableAi.stderr}`).toBe(0);
+
+    const taskDb = createSqliteFixture(path.join(taskStateDir, "tasks.sqlite3"), 1);
+    fs.chmodSync(taskDb, 0o600);
+    const aiDb = createSqliteFixture(path.join(aiStateDir, "usage.sqlite3"), 1);
+    fs.chmodSync(aiDb, 0o600);
+    fs.mkdirSync(path.join(aiLocalDir, "nested"), { recursive: true });
+    const localMarker = path.join(aiLocalDir, "usage-input.json");
+    fs.writeFileSync(localMarker, '{"schema_version":1}\n');
+    fs.chmodSync(localMarker, 0o640);
+
+    const legacyDir = path.join(env.MOTO_DEPLOY_ROOT, "releases", "1.0.0-hdl111");
+    fs.cpSync(
+      path.join(artifact, "opt", "releases", "1.0.0-hdl111"),
+      legacyDir,
+      { recursive: true }
+    );
+    fs.rmSync(path.join(legacyDir, "bin", "moto-workspace-publisher"));
+    fs.rmSync(path.join(legacyDir, "bin", "moto-ai-usage-publisher"));
+    const legacySums = fs
+      .readFileSync(path.join(legacyDir, "SHA256SUMS"), "utf8")
+      .split("\n")
+      .filter(
+        (line) =>
+          !line.includes("moto-workspace-publisher") &&
+          !line.includes("moto-ai-usage-publisher")
+      )
+      .join("\n");
+    fs.writeFileSync(path.join(legacyDir, "SHA256SUMS"), legacySums);
+
+    const stateRoot = path.join(root, "systemctl-state");
+    const seedService = (unit: string, enabled: boolean, active: boolean) => {
+      fs.mkdirSync(stateRoot, { recursive: true });
+      fs.writeFileSync(
+        path.join(stateRoot, `${unit}.enabled`),
+        `${enabled ? "enabled" : "disabled"}\n`
+      );
+      fs.writeFileSync(
+        path.join(stateRoot, `${unit}.active`),
+        `${active ? "active" : "inactive"}\n`
+      );
+    };
+    const serviceState = (unit: string, kind: "enabled" | "active") => {
+      const file = path.join(stateRoot, `${unit}.${kind}`);
+      if (!fs.existsSync(file)) return kind === "enabled" ? "disabled" : "inactive";
+      return fs.readFileSync(file, "utf8").trim();
+    };
+    seedService(API_UNIT, true, true);
+    seedService(COLLECTOR_UNIT, true, true);
+    seedService(WORKSPACE_UNIT, true, true);
+    seedService(DOCKER_UNIT, false, false);
+    seedService(AI_UNIT, true, true);
+    seedService(UNRELATED_UNIT, true, true);
+
+    const envDir = env.MOTO_DEPLOY_ETC_DIR;
+    const unitDir = env.MOTO_DEPLOY_SYSTEMD_DIR;
+    const envNames = [
+      "api.env",
+      "collector.env",
+      "publisher.env",
+      "docker-publisher.env",
+      "ai-usage-publisher.env",
+    ];
+    const unitNames = [
+      API_UNIT,
+      COLLECTOR_UNIT,
+      WORKSPACE_UNIT,
+      DOCKER_UNIT,
+      AI_UNIT,
+    ];
+    const snapshotEnv = Object.fromEntries(
+      envNames.map((name) => [name, fs.readFileSync(path.join(envDir, name), "utf8")])
+    );
+    const snapshotUnits = Object.fromEntries(
+      unitNames.map((name) => [name, fs.readFileSync(path.join(unitDir, name), "utf8")])
+    );
+    const snapshotServices = Object.fromEntries(
+      ALL_SERVICE_UNITS.map((unit) => [
+        unit,
+        {
+          enabled: serviceState(unit, "enabled"),
+          active: serviceState(unit, "active"),
+        },
+      ])
+    );
+    const snapshot = {
+      env: snapshotEnv,
+      units: snapshotUnits,
+      services: snapshotServices,
+      current: fs.readlinkSync(path.join(env.MOTO_DEPLOY_ROOT, "current")),
+      releases: fs.readdirSync(path.join(env.MOTO_DEPLOY_ROOT, "releases")).sort(),
+      taskBytes: fs.readFileSync(taskDb),
+      aiBytes: fs.readFileSync(aiDb),
+      credentialBytes: fs.readFileSync(credentialFile),
+      localMarkerBytes: fs.readFileSync(localMarker),
+    };
+    const rollback = (extra: Record<string, string> = {}) =>
+      runScript(
+        "deploy-production.sh",
+        ["rollback", "--release", "1.0.0-hdl111"],
+        { ...env, ...extra }
+      );
+    const expectPersistentStatePreserved = () => {
+      expect(fs.readFileSync(taskDb)).toEqual(snapshot.taskBytes);
+      expect(fs.readFileSync(aiDb)).toEqual(snapshot.aiBytes);
+      expect(fs.readFileSync(credentialFile)).toEqual(snapshot.credentialBytes);
+      expect(fs.readFileSync(localMarker)).toEqual(snapshot.localMarkerBytes);
+      expect(fs.statSync(taskDb).mode & 0o777).toBe(0o600);
+      expect(fs.statSync(aiDb).mode & 0o777).toBe(0o600);
+      expect(fs.statSync(credentialFile).mode & 0o777).toBe(0o640);
+      expect(fs.existsSync(taskDb + "-wal")).toBe(false);
+      expect(fs.existsSync(taskDb + "-shm")).toBe(false);
+      expect(fs.existsSync(aiDb + "-wal")).toBe(false);
+      expect(fs.existsSync(aiDb + "-shm")).toBe(false);
+    };
+    const expectDeploymentRestored = () => {
+      expect(fs.readlinkSync(path.join(env.MOTO_DEPLOY_ROOT, "current"))).toBe(snapshot.current);
+      expect(fs.readdirSync(path.join(env.MOTO_DEPLOY_ROOT, "releases")).sort()).toEqual(
+        snapshot.releases
+      );
+      for (const name of envNames) {
+        expect(fs.readFileSync(path.join(envDir, name), "utf8"), name).toBe(snapshot.env[name]);
+      }
+      for (const name of unitNames) {
+        expect(fs.readFileSync(path.join(unitDir, name), "utf8"), name).toBe(
+          snapshot.units[name]
+        );
+      }
+      for (const unit of ALL_SERVICE_UNITS) {
+        expect(serviceState(unit, "enabled"), `${unit} enabled`).toBe(
+          snapshot.services[unit].enabled
+        );
+        expect(serviceState(unit, "active"), `${unit} active`).toBe(
+          snapshot.services[unit].active
+        );
+      }
+      expect(
+        fs
+          .readdirSync(env.MOTO_DEPLOY_ROOT)
+          .filter((name) => name.startsWith(".current.rollback"))
+      ).toEqual([]);
+    };
+    const expectUnrelatedUntouched = (log: string) => {
+      expect(log).not.toContain(UNRELATED_UNIT);
+      expect(serviceState(UNRELATED_UNIT, "enabled")).toBe("enabled");
+      expect(serviceState(UNRELATED_UNIT, "active")).toBe("active");
+    };
+    const expectNoSecret = (output: string) => {
+      expect(output).not.toContain("synthetic-harden-secret-not-real");
+    };
+    return {
+      root,
+      env,
+      envDir,
+      unitDir,
+      taskDb,
+      aiDb,
+      credentialFile,
+      localMarker,
+      legacyDir,
+      rollback,
+      serviceState,
+      expectPersistentStatePreserved,
+      expectDeploymentRestored,
+      expectUnrelatedUntouched,
+      expectNoSecret,
+    };
+  }
+
+  test("activation failure restores previous release, configuration, units, and service states", () => {
+    const fx = makeRollbackFixture("activation-failure");
+    const beforeLogLength = fakeLog(fx.root).length;
+    const result = fx.rollback({ FAKE_SYSTEMCTL_RESTART_FAIL_COUNT: "1" });
+    expect(result.code).not.toBe(0);
+    expect(result.stderr).toContain("rollback failed during rollback activation");
+    expect(`${result.stdout}\n${result.stderr}`).toContain("rollback recovery complete");
+    fx.expectDeploymentRestored();
+    fx.expectPersistentStatePreserved();
+    fx.expectUnrelatedUntouched(fakeLog(fx.root).slice(beforeLogLength));
+    expect(fs.existsSync(fx.legacyDir)).toBe(true);
+    expect(fs.existsSync(path.join(fx.env.MOTO_DEPLOY_ROOT, "releases", "2.0.0-hdu222"))).toBe(
+      true
+    );
+    fx.expectNoSecret(`${result.stdout}\n${result.stderr}`);
+  }, 30000);
+
+  test("failure during legacy service disable recovers before release activation", () => {
+    const fx = makeRollbackFixture("disable-failure");
+    const result = fx.rollback({ FAKE_SYSTEMCTL_DISABLE_FAIL_COUNT: "1" });
+    expect(result.code).not.toBe(0);
+    expect(result.stderr).toContain("failed to stop/disable workspace publisher for legacy rollback");
+    expect(`${result.stdout}\n${result.stderr}`).toContain("rollback recovery complete");
+    fx.expectDeploymentRestored();
+    fx.expectPersistentStatePreserved();
+    fx.expectUnrelatedUntouched(fakeLog(fx.root));
+    expect(result.stdout).not.toContain("rollback complete to");
+    fx.expectNoSecret(`${result.stdout}\n${result.stderr}`);
+  }, 30000);
+
+  test("bounded post-activation health verification failure restores deployment and reports failure", () => {
+    const fx = makeRollbackFixture("verification-failure");
+    const beforeLogLength = fakeLog(fx.root).length;
+    const result = fx.rollback({ FAKE_CURL_HEALTH_FAIL_COUNT: "1" });
+    expect(result.code).not.toBe(0);
+    expect(result.stderr).toContain("rollback post-activation health verification failed");
+    expect(result.stderr).toContain("loopback API health check failed");
+    expect(`${result.stdout}\n${result.stderr}`).toContain("rollback recovery complete");
+    const delta = fakeLog(fx.root).slice(beforeLogLength);
+    expect(delta).toContain("curl -fsS --max-time 3 http://127.0.0.1:3000/api/health");
+    fx.expectDeploymentRestored();
+    fx.expectPersistentStatePreserved();
+    fx.expectUnrelatedUntouched(delta);
+    fx.expectNoSecret(`${result.stdout}\n${result.stderr}`);
+
+    // Persistent health failure during automatic recovery must block recovery confirmation.
+    const second = fx.rollback({ FAKE_CURL_HEALTH_FAIL: "1" });
+    expect(second.code).not.toBe(0);
+    expect(second.stderr).toContain("rollback recovery failed with");
+    expect(second.stderr).toContain("recovery health verification failed");
+    expect(second.stderr).toContain("loopback API health check failed after recovery");
+    expect(second.stderr).toContain("Manual recovery required");
+    expect(`${second.stdout}\n${second.stderr}`).not.toContain("rollback recovery complete");
+    fx.expectDeploymentRestored();
+    fx.expectPersistentStatePreserved();
+    fx.expectNoSecret(`${second.stdout}\n${second.stderr}`);
+  }, 30000);
+
+  test("recovery failure reports all failures and manual guidance while restoring files and preserving state", () => {
+    const fx = makeRollbackFixture("recovery-failure");
+    const beforeLogLength = fakeLog(fx.root).length;
+    const result = fx.rollback({
+      FAKE_SYSTEMCTL_RESTART_FAIL: "1",
+      FAKE_SYSTEMCTL_START_FAIL: "1",
+    });
+    expect(result.code).not.toBe(0);
+    expect(result.stderr).toContain("rollback recovery failed with");
+    expect(result.stderr).toContain("rollback recovery:");
+    expect(result.stderr).toContain("recovery incomplete");
+    expect(result.stderr).toContain("Manual recovery required");
+    expect(result.stderr).toContain("Persistent task/AI usage state, credentials, and unrelated services");
+    expect(result.stderr).toContain("docs/production-deployment.md");
+    expect(`${result.stdout}\n${result.stderr}`).not.toContain("rollback recovery complete");
+    expect(result.stdout).not.toContain("rollback complete to");
+    // Independent artifact restoration still succeeds even when service restoration fails.
+    expect(fs.readlinkSync(path.join(fx.env.MOTO_DEPLOY_ROOT, "current"))).toBe(
+      "releases/2.0.0-hdu222"
+    );
+    expect(fs.existsSync(fx.legacyDir)).toBe(true);
+    expect(fs.readFileSync(path.join(fx.envDir, "ai-usage-publisher.env"), "utf8")).toContain(
+      "MOTO_AI_USAGE_OPENCODE_ENABLED=true"
+    );
+    expect(fs.readFileSync(path.join(fx.envDir, "collector.env"), "utf8")).toContain(
+      `MOTO_AI_USAGE_METADATA_DIR=`
+    );
+    expect(fs.readFileSync(path.join(fx.unitDir, AI_UNIT), "utf8")).toContain("LoadCredential=");
+    fx.expectPersistentStatePreserved();
+    fx.expectUnrelatedUntouched(fakeLog(fx.root).slice(beforeLogLength));
+    fx.expectNoSecret(`${result.stdout}\n${result.stderr}`);
+  }, 30000);
+
+  test("refuses rollback across incompatible task or AI usage database schemas before mutation", () => {
+    const fx = makeRollbackFixture("schema-guard");
+    const beforeCurrent = fs.readlinkSync(path.join(fx.env.MOTO_DEPLOY_ROOT, "current"));
+    const beforeTask = fs.readFileSync(fx.taskDb);
+    const beforeAi = fs.readFileSync(fx.aiDb);
+    const beforeLog = fakeLog(fx.root);
+    const beforeCollectorEnv = fs.readFileSync(path.join(fx.envDir, "collector.env"), "utf8");
+    const beforeApiEnv = fs.readFileSync(path.join(fx.envDir, "api.env"), "utf8");
+
+    const taskResult = run("sqlite3", [fx.taskDb, "PRAGMA user_version = 2;"]);
+    expect(taskResult.code).toBe(0);
+    const taskSchemaBytes = fs.readFileSync(fx.taskDb);
+    const beforeTaskFailureLog = fakeLog(fx.root);
+    const taskRollback = fx.rollback({});
+    expect(taskRollback.code).not.toBe(0);
+    expect(taskRollback.stderr).toContain("supports task schema version 1");
+    expect(taskRollback.stderr).toContain("live task database is schema version 2");
+    expect(taskRollback.stderr).toContain("refusing unsafe rollback");
+    expect(fs.readFileSync(fx.taskDb)).toEqual(taskSchemaBytes);
+    expect(fs.readFileSync(fx.aiDb)).toEqual(beforeAi);
+    expect(fs.readlinkSync(path.join(fx.env.MOTO_DEPLOY_ROOT, "current"))).toBe(beforeCurrent);
+    expect(fs.readFileSync(path.join(fx.envDir, "collector.env"), "utf8")).toBe(beforeCollectorEnv);
+    expect(fs.readFileSync(path.join(fx.envDir, "api.env"), "utf8")).toBe(beforeApiEnv);
+    expect(fakeLog(fx.root).slice(beforeLog.length)).toBe("");
+    expect(fakeLog(fx.root).slice(beforeTaskFailureLog.length)).toBe("");
+
+    expect(run("sqlite3", [fx.taskDb, "PRAGMA user_version = 1;"]).code).toBe(0);
+    expect(run("sqlite3", [fx.aiDb, "PRAGMA user_version = 2;"]).code).toBe(0);
+    const aiSchemaBytes = fs.readFileSync(fx.aiDb);
+    const taskRestoredBytes = fs.readFileSync(fx.taskDb);
+    const aiCapableDir = path.join(fx.env.MOTO_DEPLOY_ROOT, "releases", "1.5.0-hda111");
+    fs.cpSync(
+      path.join(fx.env.MOTO_DEPLOY_ROOT, "releases", "2.0.0-hdu222"),
+      aiCapableDir,
+      { recursive: true }
+    );
+    const beforeAiFailureLog = fakeLog(fx.root);
+    const aiRollback = runScript(
+      "deploy-production.sh",
+      ["rollback", "--release", "1.5.0-hda111"],
+      fx.env
+    );
+    expect(aiRollback.code).not.toBe(0);
+    expect(aiRollback.stderr).toContain("supports AI usage schema version 1");
+    expect(aiRollback.stderr).toContain("live AI usage database is schema version 2");
+    expect(aiRollback.stderr).toContain("refusing unsafe rollback");
+    expect(fs.readFileSync(fx.taskDb)).toEqual(taskRestoredBytes);
+    expect(fs.readFileSync(fx.aiDb)).toEqual(aiSchemaBytes);
+    expect(fs.readlinkSync(path.join(fx.env.MOTO_DEPLOY_ROOT, "current"))).toBe(beforeCurrent);
+    expect(fakeLog(fx.root).slice(beforeAiFailureLog.length)).toBe("");
+
+    expect(run("sqlite3", [fx.aiDb, "PRAGMA user_version = 1;"]).code).toBe(0);
+    const compatibleTaskBytes = fs.readFileSync(fx.taskDb);
+    const compatibleAiBytes = fs.readFileSync(fx.aiDb);
+    const compatible = fx.rollback({});
+    expect(compatible.code, `${compatible.stdout}\n${compatible.stderr}`).toBe(0);
+    expect(fs.readlinkSync(path.join(fx.env.MOTO_DEPLOY_ROOT, "current"))).toBe(
+      "releases/1.0.0-hdl111"
+    );
+    expect(fs.readFileSync(fx.taskDb)).toEqual(compatibleTaskBytes);
+    expect(fs.readFileSync(fx.aiDb)).toEqual(compatibleAiBytes);
+    expect(fs.existsSync(fx.legacyDir)).toBe(true);
+    expect(fs.existsSync(path.join(fx.env.MOTO_DEPLOY_ROOT, "releases", "2.0.0-hdu222"))).toBe(
+      true
+    );
+    expect(fs.existsSync(fx.taskDb + "-wal")).toBe(false);
+    expect(fs.existsSync(fx.taskDb + "-shm")).toBe(false);
+    expect(fs.existsSync(fx.aiDb + "-wal")).toBe(false);
+    expect(fs.existsSync(fx.aiDb + "-shm")).toBe(false);
+    expect(fs.statSync(fx.taskDb).mode & 0o777).toBe(0o600);
+    expect(fs.statSync(fx.aiDb).mode & 0o777).toBe(0o600);
+    expect(fs.readFileSync(fx.credentialFile, "utf8")).toContain("synthetic-harden-secret");
+    expect(fs.existsSync(fx.localMarker)).toBe(true);
+    expect(beforeTask).not.toEqual(taskSchemaBytes);
+  }, 30000);
+  test("prepares fallback releases from source checkout metadata without replacing retained releases", () => {
+    const outputRoot = makeTemp("fallback-package");
+    const staticRoot = makeTemp("fallback-static");
+    makeStaticDir(staticRoot);
+    const env = testEnv(outputRoot);
+    const retainedDir = path.join(env.MOTO_DEPLOY_ROOT, "releases", "0.1.0-761bcd7");
+    fs.mkdirSync(retainedDir, { recursive: true });
+    const retainedManifestPath = path.join(retainedDir, "release.json");
+    fs.writeFileSync(retainedManifestPath, '{"retained":"do-not-modify"}\n');
+    const sourceRepo = makeSourceRepo("fallback-761bcd7", 1, 1, "0.1.0");
+    const packaged = runScript("package-release.sh", [
+      "--source-repo",
+      sourceRepo,
+      "--output-root",
+      env.MOTO_DEPLOY_ROOT,
+      "--release-name",
+      "0.1.0-761bcd7-fallback",
+      "--version",
+      "0.1.0",
+      "--git-commit",
+      "761bcd7",
+      "--api-bin",
+      compatibleStub(),
+      "--collector-bin",
+      compatibleStub(),
+      "--publisher-bin",
+      compatibleStub(),
+      "--docker-publisher-bin",
+      compatibleStub(),
+      "--ai-usage-publisher-bin",
+      compatibleStub(),
+      "--static-dir",
+      path.join(staticRoot, "web-build"),
+    ]);
+    expect(packaged.code, `${packaged.stdout}\n${packaged.stderr}`).toBe(0);
+    expect(fs.existsSync(path.join(env.MOTO_DEPLOY_ROOT, "current"))).toBe(false);
+    expect(fs.readFileSync(retainedManifestPath, "utf8")).toBe('{"retained":"do-not-modify"}\n');
+    const fallbackManifest = JSON.parse(
+      fs.readFileSync(
+        path.join(env.MOTO_DEPLOY_ROOT, "releases", "0.1.0-761bcd7-fallback", "release.json"),
+        "utf8"
+      )
+    );
+    expect(fallbackManifest.version).toBe("0.1.0");
+    expect(fallbackManifest.git_commit).toBe("761bcd7");
+    expect(fallbackManifest.release).toBe("0.1.0-761bcd7-fallback");
+    expect(fallbackManifest.task_schema_version).toBe(1);
+    expect(fallbackManifest.ai_usage_schema_version).toBe(1);
+
+    // Packaging metadata is derived from the source checkout, not hardcoded.
+    const schemaSource = makeSourceRepo("schema-source", 4, 7, "0.2.0");
+    const schemaPackaged = runScript("package-release.sh", [
+      "--source-repo",
+      schemaSource,
+      "--output-root",
+      env.MOTO_DEPLOY_ROOT,
+      "--release-name",
+      "0.2.0-schema-source-check",
+      "--api-bin",
+      compatibleStub(),
+      "--collector-bin",
+      compatibleStub(),
+      "--publisher-bin",
+      compatibleStub(),
+      "--docker-publisher-bin",
+      compatibleStub(),
+      "--ai-usage-publisher-bin",
+      compatibleStub(),
+      "--static-dir",
+      path.join(staticRoot, "web-build"),
+    ]);
+    expect(schemaPackaged.code, `${schemaPackaged.stdout}\n${schemaPackaged.stderr}`).toBe(0);
+    const schemaManifest = JSON.parse(
+      fs.readFileSync(
+        path.join(env.MOTO_DEPLOY_ROOT, "releases", "0.2.0-schema-source-check", "release.json"),
+        "utf8"
+      )
+    );
+    expect(schemaManifest.task_schema_version).toBe(4);
+    expect(schemaManifest.ai_usage_schema_version).toBe(7);
+  }, 30000);
+
+  test("refuses legacy unmetadata retained release until a compatible fallback release is prepared from source", () => {
+    const fx = makeRollbackFixture("legacy-metadata");
+    const oldRetainedDir = path.join(fx.env.MOTO_DEPLOY_ROOT, "releases", "0.1.0-761bcd7");
+    fs.cpSync(path.join(fx.env.MOTO_DEPLOY_ROOT, "releases", "2.0.0-hdu222"), oldRetainedDir, {
+      recursive: true,
+    });
+    rewriteReleaseManifest(oldRetainedDir, (manifest) => {
+      manifest.release = "0.1.0-761bcd7";
+      manifest.version = "0.1.0";
+      manifest.git_commit = "761bcd7";
+      delete manifest.task_schema_version;
+      delete manifest.ai_usage_schema_version;
+    });
+    const oldManifestPath = path.join(oldRetainedDir, "release.json");
+    const oldManifestBytes = fs.readFileSync(oldManifestPath);
+    const oldSumsBytes = fs.readFileSync(path.join(oldRetainedDir, "SHA256SUMS"));
+    const beforeLog = fakeLog(fx.root);
+    const beforeCurrent = fs.readlinkSync(path.join(fx.env.MOTO_DEPLOY_ROOT, "current"));
+    const beforeEnv = fs.readFileSync(path.join(fx.envDir, "api.env"), "utf8");
+    const legacyRollback = runScript(
+      "deploy-production.sh",
+      ["rollback", "--release", "0.1.0-761bcd7"],
+      fx.env
+    );
+    expect(legacyRollback.code).not.toBe(0);
+    expect(legacyRollback.stderr).toContain("lacks task_schema_version metadata");
+    expect(legacyRollback.stderr).toContain("Do not modify retained release manifests");
+    expect(legacyRollback.stderr).toContain("compatible fallback release");
+    expect(fakeLog(fx.root).slice(beforeLog.length)).toBe("");
+    expect(fs.readFileSync(oldManifestPath)).toEqual(oldManifestBytes);
+    expect(fs.readFileSync(path.join(oldRetainedDir, "SHA256SUMS"))).toEqual(oldSumsBytes);
+    expect(fs.readlinkSync(path.join(fx.env.MOTO_DEPLOY_ROOT, "current"))).toBe(beforeCurrent);
+    expect(fs.readFileSync(path.join(fx.envDir, "api.env"), "utf8")).toBe(beforeEnv);
+    fx.expectPersistentStatePreserved();
+
+    // Prepare a new fallback release from the original source commit using truthful schema metadata.
+    const fallbackSource = makeSourceRepo("legacy-fallback", 1, 1, "0.1.0");
+    const staticRoot = makeTemp("legacy-fallback-static");
+    makeStaticDir(staticRoot);
+    const packaged = runScript("package-release.sh", [
+      "--source-repo",
+      fallbackSource,
+      "--output-root",
+      fx.env.MOTO_DEPLOY_ROOT,
+      "--release-name",
+      "0.1.0-761bcd7-fallback",
+      "--version",
+      "0.1.0",
+      "--git-commit",
+      "761bcd7",
+      "--api-bin",
+      compatibleStub(),
+      "--collector-bin",
+      compatibleStub(),
+      "--publisher-bin",
+      compatibleStub(),
+      "--docker-publisher-bin",
+      compatibleStub(),
+      "--ai-usage-publisher-bin",
+      compatibleStub(),
+      "--static-dir",
+      path.join(staticRoot, "web-build"),
+    ]);
+    expect(packaged.code, `${packaged.stdout}\n${packaged.stderr}`).toBe(0);
+    expect(fs.readFileSync(oldManifestPath)).toEqual(oldManifestBytes);
+    const fallbackRollback = runScript(
+      "deploy-production.sh",
+      ["rollback", "--release", "0.1.0-761bcd7-fallback"],
+      fx.env
+    );
+    expect(fallbackRollback.code, `${fallbackRollback.stdout}\n${fallbackRollback.stderr}`).toBe(0);
+    expect(fs.readlinkSync(path.join(fx.env.MOTO_DEPLOY_ROOT, "current"))).toBe(
+      "releases/0.1.0-761bcd7-fallback"
+    );
+    expect(fs.readFileSync(oldManifestPath)).toEqual(oldManifestBytes);
+    expect(fs.existsSync(oldRetainedDir)).toBe(true);
+    fx.expectPersistentStatePreserved();
+  }, 40000);
+
+  test("refuses rollback that could migrate a database beyond previous release recovery support", () => {
+    const fx = makeRollbackFixture("migration-guard");
+    const migrationSource = makeSourceRepo("migration-target", 2, 1, "1.5.0");
+    const staticRoot = makeTemp("migration-static");
+    makeStaticDir(staticRoot);
+    const packaged = runScript("package-release.sh", [
+      "--source-repo",
+      migrationSource,
+      "--output-root",
+      fx.env.MOTO_DEPLOY_ROOT,
+      "--release-name",
+      "1.5.0-mig222",
+      "--api-bin",
+      compatibleStub(),
+      "--collector-bin",
+      compatibleStub(),
+      "--publisher-bin",
+      compatibleStub(),
+      "--docker-publisher-bin",
+      compatibleStub(),
+      "--ai-usage-publisher-bin",
+      compatibleStub(),
+      "--static-dir",
+      path.join(staticRoot, "web-build"),
+    ]);
+    expect(packaged.code, `${packaged.stdout}\n${packaged.stderr}`).toBe(0);
+    const beforeCurrent = fs.readlinkSync(path.join(fx.env.MOTO_DEPLOY_ROOT, "current"));
+    const beforeTask = fs.readFileSync(fx.taskDb);
+    const beforeLog = fakeLog(fx.root);
+    const result = runScript(
+      "deploy-production.sh",
+      ["rollback", "--release", "1.5.0-mig222"],
+      fx.env
+    );
+    expect(result.code).not.toBe(0);
+    expect(result.stderr).toContain("may migrate task database from schema version 1 to 2");
+    expect(result.stderr).toContain("previous release 2.0.0-hdu222 supports only task schema version 1");
+    expect(result.stderr).toContain("automatic recovery to the previous release");
+    expect(fs.readFileSync(fx.taskDb)).toEqual(beforeTask);
+    expect(fs.readlinkSync(path.join(fx.env.MOTO_DEPLOY_ROOT, "current"))).toBe(beforeCurrent);
+    expect(fakeLog(fx.root).slice(beforeLog.length)).toBe("");
+    fx.expectPersistentStatePreserved();
+
+    // A previous release supporting the target schema makes the migration window safe.
+    const previousFutureDir = path.join(fx.env.MOTO_DEPLOY_ROOT, "releases", "2.0.0-future");
+    fs.cpSync(path.join(fx.env.MOTO_DEPLOY_ROOT, "releases", "2.0.0-hdu222"), previousFutureDir, {
+      recursive: true,
+    });
+    rewriteReleaseManifest(previousFutureDir, (manifest) => {
+      manifest.release = "2.0.0-future";
+      manifest.task_schema_version = 2;
+      manifest.ai_usage_schema_version = 1;
+    });
+    const currentLink = path.join(fx.env.MOTO_DEPLOY_ROOT, "current");
+    fs.rmSync(currentLink);
+    fs.symlinkSync("releases/2.0.0-future", currentLink);
+    const allowed = runScript(
+      "deploy-production.sh",
+      ["rollback", "--release", "1.5.0-mig222", "--no-start"],
+      fx.env
+    );
+    expect(allowed.code, `${allowed.stdout}\n${allowed.stderr}`).toBe(0);
+    expect(fs.readlinkSync(currentLink)).toBe("releases/1.5.0-mig222");
+    expect(fs.readFileSync(fx.taskDb)).toEqual(beforeTask);
+    fx.expectPersistentStatePreserved();
+  }, 40000);
+
 });

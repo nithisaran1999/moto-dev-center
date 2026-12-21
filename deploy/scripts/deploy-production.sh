@@ -140,6 +140,8 @@ TX_MODIFIED_ENV_PUBLISHER=0
 TX_MODIFIED_ENV_DOCKER_PUBLISHER=0
 TX_MODIFIED_ENV_AI_USAGE=0
 ROLLBACK_ERRORS=()
+ROLLBACK_FAILURE_PHASE=""
+ROLLBACK_HEALTH_LAST_REASON=""
 TX_PREV_API_ENABLED=0
 TX_PREV_COLLECTOR_ENABLED=0
 TX_PREV_PUBLISHER_ENABLED=0
@@ -307,6 +309,8 @@ begin_install_tx() {
   TX_MODIFIED_ENV_DOCKER_PUBLISHER=0
   TX_MODIFIED_ENV_AI_USAGE=0
   ROLLBACK_ERRORS=()
+  ROLLBACK_FAILURE_PHASE=""
+  ROLLBACK_HEALTH_LAST_REASON=""
   TX_PREV_API_ENABLED=0
   TX_PREV_COLLECTOR_ENABLED=0
   TX_PREV_PUBLISHER_ENABLED=0
@@ -392,6 +396,7 @@ mark_install_tx_success() {
   TX_SERVICE_MODIFIED_DOCKER_PUBLISHER=0
   TX_SERVICE_MODIFIED_AI_USAGE=0
   ROLLBACK_ERRORS=()
+  ROLLBACK_FAILURE_PHASE=""
 }
 
 service_is_enabled() {
@@ -543,21 +548,26 @@ restore_service_activity_after_rollback() {
 
 restore_tx_artifact_needed() {
   local modified_flag="$1"
-  [[ "${TX_ROLLBACK_SCOPE:-all}" != "ai_configure" || "$modified_flag" -eq 1 ]]
+  case "${TX_ROLLBACK_SCOPE:-all}" in
+    all) return 0 ;;
+    *) [[ "$modified_flag" -eq 1 ]] ;;
+  esac
 }
 
 restore_tx_unit_file() {
   local path="$1" backup_name="$2" existed="$3" modified="$4"
   restore_tx_artifact_needed "$modified" || return 0
-  if [[ -f "$path" && ! -L "$path" ]]; then
-    if [[ "$existed" -eq 1 && -n "$TX_UNIT_BACKUP_DIR" && -f "$TX_UNIT_BACKUP_DIR/$backup_name" ]]; then
+  if [[ "$existed" -eq 1 ]]; then
+    if [[ -n "${TX_UNIT_BACKUP_DIR:-}" && -f "$TX_UNIT_BACKUP_DIR/$backup_name" ]]; then
       if ! install -m 0644 -o 0 -g 0 "$TX_UNIT_BACKUP_DIR/$backup_name" "$path"; then
         record_rollback_failure "restore unit file $backup_name"
       fi
     else
-      if ! rm -f -- "$path"; then
-        record_rollback_failure "remove unit file $backup_name"
-      fi
+      record_rollback_failure "missing unit backup for $backup_name"
+    fi
+  elif [[ -e "$path" || -L "$path" ]]; then
+    if ! rm -f -- "$path"; then
+      record_rollback_failure "remove unit file $backup_name"
     fi
   fi
 }
@@ -574,24 +584,34 @@ restore_tx_env_file() {
       if ! rm -f -- "$path"; then
         record_rollback_failure "remove environment file $backup_name"
       fi
+    elif [[ "${TX_ROLLBACK_SCOPE:-all}" != "all" && "$modified" -eq 1 ]]; then
+      record_rollback_failure "missing environment backup for $backup_name"
     fi
   elif [[ "$created" -eq 1 ]]; then
     if ! rm -f -- "$path"; then
       record_rollback_failure "remove environment file $backup_name"
     fi
+  elif [[ "${TX_ROLLBACK_SCOPE:-all}" != "all" && "$modified" -eq 1 ]]; then
+    record_rollback_failure "missing environment backup for $backup_name"
   fi
 }
 
 rollback_failed_install() {
-  local tmp_link user group
-  echo "ERROR: installation failed; rolling back deployment changes" >&2
+  local tmp_link user group err scope phase
+  scope="${TX_ROLLBACK_SCOPE:-all}"
+  phase="${ROLLBACK_FAILURE_PHASE:-activation}"
+  if [[ "$scope" == "rollback" ]]; then
+    echo "ERROR: rollback failed during ${phase}; recovering previous release, configuration, and service states" >&2
+  else
+    echo "ERROR: installation failed; rolling back deployment changes" >&2
+  fi
   restore_service_state_after_failed_upgrade
   restore_tx_unit_file "$UNIT_API" "moto-dev-center-api.service" "$TX_API_UNIT_EXISTED" "$TX_MODIFIED_UNIT_API"
   restore_tx_unit_file "$UNIT_COLLECTOR" "moto-dev-center-collector.service" "$TX_COLLECTOR_UNIT_EXISTED" "$TX_MODIFIED_UNIT_COLLECTOR"
   restore_tx_unit_file "$UNIT_PUBLISHER" "moto-dev-center-workspace-publisher.service" "$TX_PUBLISHER_UNIT_EXISTED" "$TX_MODIFIED_UNIT_PUBLISHER"
   restore_tx_unit_file "$UNIT_DOCKER_PUBLISHER" "moto-dev-center-docker-publisher.service" "$TX_DOCKER_PUBLISHER_UNIT_EXISTED" "$TX_MODIFIED_UNIT_DOCKER_PUBLISHER"
   restore_tx_unit_file "$UNIT_AI_USAGE" "moto-dev-center-ai-usage-publisher.service" "$TX_AI_USAGE_UNIT_EXISTED" "$TX_MODIFIED_UNIT_AI_USAGE"
-  if [[ "${TX_ROLLBACK_SCOPE:-all}" != "ai_configure" ]]; then
+  if [[ "$scope" != "ai_configure" ]]; then
     if [[ "$TX_CURRENT_EXISTED" -eq 1 && -n "$TX_PREVIOUS_CURRENT" ]]; then
       tmp_link="$DEPLOY_ROOT/.current.rollback.$$"
       if ln -s "$TX_PREVIOUS_CURRENT" "$tmp_link"; then
@@ -612,7 +632,7 @@ rollback_failed_install() {
   restore_tx_env_file "$PUBLISHER_ENV" "publisher.env" "$TX_CREATED_ENV_PUBLISHER" "$TX_MODIFIED_ENV_PUBLISHER"
   restore_tx_env_file "$DOCKER_PUBLISHER_ENV" "docker-publisher.env" "$TX_CREATED_ENV_DOCKER_PUBLISHER" "$TX_MODIFIED_ENV_DOCKER_PUBLISHER"
   restore_tx_env_file "$AI_USAGE_ENV" "ai-usage-publisher.env" "$TX_CREATED_ENV_AI_USAGE" "$TX_MODIFIED_ENV_AI_USAGE"
-  if [[ "${TX_ROLLBACK_SCOPE:-all}" != "ai_configure" ]]; then
+  if [[ "$scope" == "all" ]]; then
     if [[ "$TX_API_USER_EXISTED" -eq 1 ]]; then
       usermod -g "$TX_API_PREV_PRIMARY_GROUP" "$API_USER" >/dev/null 2>&1 || record_rollback_failure "restore primary group for $API_USER"
       usermod -G "$TX_API_PREV_SUPP_GROUPS" "$API_USER" >/dev/null 2>&1 || record_rollback_failure "restore supplementary groups for $API_USER"
@@ -630,28 +650,33 @@ rollback_failed_install() {
       groupdel "$group" >/dev/null 2>&1 || record_rollback_failure "remove created group $group"
     done
   fi
-  if [[ "$TX_CREATED_RUNTIME_DIR" -eq 1 ]]; then
-    rmdir "$RUNTIME_DIR" >/dev/null 2>&1 || record_rollback_failure "remove created runtime directory $RUNTIME_DIR"
-  fi
-  if [[ "$TX_CREATED_WORKSPACE_METADATA_DIR" -eq 1 ]]; then
-    rmdir "$WORKSPACE_METADATA_DIR" >/dev/null 2>&1 || record_rollback_failure "remove created workspace metadata directory $WORKSPACE_METADATA_DIR"
-  fi
-  if [[ "$TX_CREATED_DOCKER_BRIDGE_DIR" -eq 1 ]]; then
-    rmdir "$DOCKER_BRIDGE_DIR" >/dev/null 2>&1 || record_rollback_failure "remove created Docker bridge directory $DOCKER_BRIDGE_DIR"
-  fi
-  if [[ "$TX_CREATED_AI_USAGE_METADATA_DIR" -eq 1 ]]; then
-    rmdir "$AI_USAGE_METADATA_DIR" >/dev/null 2>&1 || record_rollback_failure "remove created AI usage runtime directory $AI_USAGE_METADATA_DIR"
-  fi
-  if [[ "$TX_CREATED_AI_USAGE_CREDENTIAL_DIR" -eq 1 ]]; then
-    rmdir "$AI_USAGE_CREDENTIAL_DIR" >/dev/null 2>&1 || record_rollback_failure "remove created AI usage credential directory $AI_USAGE_CREDENTIAL_DIR"
-  fi
-  if [[ "$TX_CREATED_TASKS_DIR" -eq 1 ]]; then
-    rmdir "$TASKS_STATE_DIR" >/dev/null 2>&1 || record_rollback_failure "remove created empty task state directory $TASKS_STATE_DIR"
-  fi
-  if [[ "${TX_ROLLBACK_SCOPE:-all}" != "ai_configure" && -n "${TX_NEW_RELEASE_DIR:-}" && -d "$TX_NEW_RELEASE_DIR" && "$TX_NEW_RELEASE_DIR" == "$DEPLOY_ROOT/releases/"* ]]; then
-    rm -rf -- "$TX_NEW_RELEASE_DIR" || record_rollback_failure "remove staged release $TX_NEW_RELEASE_DIR"
+  if [[ "$scope" == "all" ]]; then
+    if [[ "$TX_CREATED_RUNTIME_DIR" -eq 1 ]]; then
+      rmdir "$RUNTIME_DIR" >/dev/null 2>&1 || record_rollback_failure "remove created runtime directory $RUNTIME_DIR"
+    fi
+    if [[ "$TX_CREATED_WORKSPACE_METADATA_DIR" -eq 1 ]]; then
+      rmdir "$WORKSPACE_METADATA_DIR" >/dev/null 2>&1 || record_rollback_failure "remove created workspace metadata directory $WORKSPACE_METADATA_DIR"
+    fi
+    if [[ "$TX_CREATED_DOCKER_BRIDGE_DIR" -eq 1 ]]; then
+      rmdir "$DOCKER_BRIDGE_DIR" >/dev/null 2>&1 || record_rollback_failure "remove created Docker bridge directory $DOCKER_BRIDGE_DIR"
+    fi
+    if [[ "$TX_CREATED_AI_USAGE_METADATA_DIR" -eq 1 ]]; then
+      rmdir "$AI_USAGE_METADATA_DIR" >/dev/null 2>&1 || record_rollback_failure "remove created AI usage runtime directory $AI_USAGE_METADATA_DIR"
+    fi
+    if [[ "$TX_CREATED_AI_USAGE_CREDENTIAL_DIR" -eq 1 ]]; then
+      rmdir "$AI_USAGE_CREDENTIAL_DIR" >/dev/null 2>&1 || record_rollback_failure "remove created AI usage credential directory $AI_USAGE_CREDENTIAL_DIR"
+    fi
+    if [[ "$TX_CREATED_TASKS_DIR" -eq 1 ]]; then
+      rmdir "$TASKS_STATE_DIR" >/dev/null 2>&1 || record_rollback_failure "remove created empty task state directory $TASKS_STATE_DIR"
+    fi
+    if [[ -n "${TX_NEW_RELEASE_DIR:-}" && -d "$TX_NEW_RELEASE_DIR" && "$TX_NEW_RELEASE_DIR" == "$DEPLOY_ROOT/releases/"* ]]; then
+      rm -rf -- "$TX_NEW_RELEASE_DIR" || record_rollback_failure "remove staged release $TX_NEW_RELEASE_DIR"
+    fi
   fi
   restore_service_activity_after_rollback
+  if [[ "$scope" == "rollback" && "${TX_SERVICE_STATE_MODIFIED:-0}" -eq 1 ]]; then
+    verify_rollback_recovery_health
+  fi
   cleanup_staging
   if [[ -n "${TX_UNIT_BACKUP_DIR:-}" && -d "$TX_UNIT_BACKUP_DIR" ]]; then
     rm -rf -- "$TX_UNIT_BACKUP_DIR" || true
@@ -659,15 +684,23 @@ rollback_failed_install() {
   if [[ -n "${TX_ENV_BACKUP_DIR:-}" && -d "$TX_ENV_BACKUP_DIR" ]]; then
     rm -rf -- "$TX_ENV_BACKUP_DIR" || true
   fi
-  if [[ "${TX_ROLLBACK_SCOPE:-all}" != "ai_configure" ]]; then
+  if [[ "$scope" == "all" ]]; then
     rmdir "$DEPLOY_ROOT/releases" >/dev/null 2>&1 || true
     rmdir "$ETC_DIR" >/dev/null 2>&1 || true
     rmdir "$SYSTEMD_DIR" >/dev/null 2>&1 || true
     rmdir "$DEPLOY_ROOT" >/dev/null 2>&1 || true
   fi
+  TX_UNIT_BACKUP_DIR=""
+  TX_ENV_BACKUP_DIR=""
   INSTALL_TX_ACTIVE=0
   if (( ${#ROLLBACK_ERRORS[@]} > 0 )); then
-    echo "ERROR: rollback completed with ${#ROLLBACK_ERRORS[@]} failure(s): ${ROLLBACK_ERRORS[*]}" >&2
+    echo "ERROR: rollback recovery failed with ${#ROLLBACK_ERRORS[@]} issue(s)" >&2
+    for err in "${ROLLBACK_ERRORS[@]}"; do
+      echo "ERROR: rollback recovery: ${err}" >&2
+    done
+    echo "ERROR: recovery incomplete; previous release/configuration/service state could not be confirmed restored. Manual recovery required: stop affected deployment services, inspect retained releases and deployment-owned env/unit files against backups, restore previous service enablement/activity, then run read-only status/verify. Persistent task/AI usage state, credentials, and unrelated services were not modified by rollback recovery. See docs/production-deployment.md." >&2
+  elif [[ "$scope" == "rollback" ]]; then
+    info "rollback recovery complete: previous release reference, configuration, unit files, and service states restored"
   fi
 }
 
@@ -1175,6 +1208,77 @@ validate_release_dir() {
     fi
   fi
   info "release validation passed: $release_dir"
+}
+
+release_manifest_schema_version() {
+  local release_dir="$1" key="$2" json
+  [[ -f "$release_dir/release.json" && ! -L "$release_dir/release.json" ]] || return 1
+  json="$(tr -d '\n' < "$release_dir/release.json")"
+  [[ "$json" =~ \"${key}\"[[:space:]]*:[[:space:]]*([0-9]+) ]] || return 1
+  printf '%s' "${BASH_REMATCH[1]}"
+}
+
+read_sqlite_schema_version() {
+  local db_path="$1" label="$2" version
+  [[ -f "$db_path" && ! -L "$db_path" ]] || fail "$label database must be a regular non-symlink file: $db_path"
+  command -v sqlite3 >/dev/null 2>&1 || fail "$label schema compatibility check requires sqlite3 host prerequisite"
+  if ! version="$(sqlite3 -batch -readonly "$db_path" 'PRAGMA user_version;' 2>/dev/null)"; then
+    fail "$label database schema version could not be read: $db_path"
+  fi
+  version="$(printf '%s' "$version" | tr -d '[:space:]')"
+  [[ "$version" =~ ^[0-9]+$ ]] || fail "$label database returned an invalid schema version"
+  printf '%s' "$version"
+}
+
+validate_rollback_schema_compatibility() {
+  local release_dir="$1" target_has_ai_usage_publisher="$2"
+  local previous_release_dir="" current_target
+  if [[ -L "$DEPLOY_ROOT/current" ]]; then
+    current_target="$(readlink -- "$DEPLOY_ROOT/current")"
+    if [[ "$current_target" == releases/* && "$current_target" != *..* && -d "$DEPLOY_ROOT/$current_target" && ! -L "$DEPLOY_ROOT/$current_target" ]]; then
+      previous_release_dir="$DEPLOY_ROOT/$current_target"
+    fi
+  fi
+  local task_db="$TASKS_STATE_DIR/tasks.sqlite3"
+  if [[ -e "$task_db" || -L "$task_db" ]]; then
+    local task_version target_task_version previous_task_version
+    task_version="$(read_sqlite_schema_version "$task_db" "task")"
+    if ! target_task_version="$(release_manifest_schema_version "$release_dir" task_schema_version)"; then
+      fail "rollback target $(basename -- "$release_dir") lacks task_schema_version metadata; refusing unsafe rollback across live task database schema version $task_version. Do not modify retained release manifests; prepare a compatible fallback release from the original source commit using deploy/scripts/package-release.sh with verified source schema constants."
+    fi
+    if (( task_version > target_task_version )); then
+      fail "rollback target $(basename -- "$release_dir") supports task schema version $target_task_version, but live task database is schema version $task_version; refusing unsafe rollback (use a compatible release or documented backup/restore procedure)"
+    fi
+    if (( target_task_version > task_version )); then
+      if [[ -z "$previous_release_dir" ]] || ! previous_task_version="$(release_manifest_schema_version "$previous_release_dir" task_schema_version)"; then
+        fail "rollback target $(basename -- "$release_dir") may migrate task database from schema version $task_version to $target_task_version, but the previous release lacks task_schema_version metadata; refusing unsafe rollback because automatic recovery to the previous release could not be confirmed"
+      fi
+      if (( previous_task_version < target_task_version )); then
+        fail "rollback target $(basename -- "$release_dir") may migrate task database from schema version $task_version to $target_task_version, but previous release $(basename -- "$previous_release_dir") supports only task schema version $previous_task_version; refusing unsafe rollback because automatic recovery to the previous release could not open the migrated database"
+      fi
+    fi
+  fi
+  if [[ "$target_has_ai_usage_publisher" -eq 1 ]]; then
+    local ai_db="$AI_USAGE_STATE_DIR/usage.sqlite3"
+    if [[ -e "$ai_db" || -L "$ai_db" ]]; then
+      local ai_version target_ai_version previous_ai_version
+      ai_version="$(read_sqlite_schema_version "$ai_db" "AI usage")"
+      if ! target_ai_version="$(release_manifest_schema_version "$release_dir" ai_usage_schema_version)"; then
+        fail "rollback target $(basename -- "$release_dir") lacks ai_usage_schema_version metadata; refusing unsafe rollback across live AI usage database schema version $ai_version. Do not modify retained release manifests; prepare a compatible fallback release from the original source commit using deploy/scripts/package-release.sh with verified source schema constants."
+      fi
+      if (( ai_version > target_ai_version )); then
+        fail "rollback target $(basename -- "$release_dir") supports AI usage schema version $target_ai_version, but live AI usage database is schema version $ai_version; refusing unsafe rollback (use a compatible release or documented backup/restore procedure)"
+      fi
+      if (( target_ai_version > ai_version )); then
+        if [[ -z "$previous_release_dir" ]] || ! previous_ai_version="$(release_manifest_schema_version "$previous_release_dir" ai_usage_schema_version)"; then
+          fail "rollback target $(basename -- "$release_dir") may migrate AI usage database from schema version $ai_version to $target_ai_version, but the previous release lacks ai_usage_schema_version metadata; refusing unsafe rollback because automatic recovery to the previous release could not be confirmed"
+        fi
+        if (( previous_ai_version < target_ai_version )); then
+          fail "rollback target $(basename -- "$release_dir") may migrate AI usage database from schema version $ai_version to $target_ai_version, but previous release $(basename -- "$previous_release_dir") supports only AI usage schema version $previous_ai_version; refusing unsafe rollback because automatic recovery to the previous release could not open the migrated database"
+        fi
+      fi
+    fi
+  fi
 }
 
 validate_artifact_release() {
@@ -3009,6 +3113,215 @@ do_upgrade() {
   mark_install_tx_success
   info "upgrade complete to $(basename -- "$release_dir"); previous releases retained"
 }
+rollback_health_check_once() {
+  local api_content="$1" target_has_publisher="$2" target_has_docker_publisher="$3" target_has_ai_usage_publisher="$4" current_docker_active="$5" ai_usage_content="$6"
+  local host port url health
+  ROLLBACK_HEALTH_LAST_REASON=""
+  if ! command -v systemctl >/dev/null 2>&1; then
+    ROLLBACK_HEALTH_LAST_REASON="systemctl unavailable for service health verification"
+    return 1
+  fi
+  if ! service_is_active moto-dev-center-api.service; then
+    ROLLBACK_HEALTH_LAST_REASON="API service is not active"
+    return 1
+  fi
+  if ! service_is_active moto-dev-center-collector.service; then
+    ROLLBACK_HEALTH_LAST_REASON="collector service is not active"
+    return 1
+  fi
+  if [[ "$target_has_publisher" -eq 1 ]]; then
+    if ! service_is_active moto-dev-center-workspace-publisher.service; then
+      ROLLBACK_HEALTH_LAST_REASON="workspace publisher service is not active for rollback target"
+      return 1
+    fi
+  elif service_is_active moto-dev-center-workspace-publisher.service; then
+    ROLLBACK_HEALTH_LAST_REASON="legacy rollback left workspace publisher service active"
+    return 1
+  fi
+  if [[ "$target_has_docker_publisher" -eq 1 && "$current_docker_active" -eq 1 ]]; then
+    if ! service_is_active moto-dev-center-docker-publisher.service; then
+      ROLLBACK_HEALTH_LAST_REASON="Docker publisher service is not active for configured Docker monitoring"
+      return 1
+    fi
+  elif service_is_active moto-dev-center-docker-publisher.service && [[ "$target_has_docker_publisher" -eq 0 && "$current_docker_active" -eq 1 ]]; then
+    ROLLBACK_HEALTH_LAST_REASON="legacy rollback left Docker publisher service active"
+    return 1
+  fi
+  if [[ "$target_has_ai_usage_publisher" -eq 0 ]]; then
+    if service_is_active moto-dev-center-ai-usage-publisher.service; then
+      ROLLBACK_HEALTH_LAST_REASON="legacy rollback left AI usage publisher service active"
+      return 1
+    fi
+  elif ai_usage_env_enabled "$ai_usage_content"; then
+    if ! service_is_active moto-dev-center-ai-usage-publisher.service; then
+      ROLLBACK_HEALTH_LAST_REASON="AI usage publisher service is not active for configured AI usage"
+      return 1
+    fi
+  fi
+  if ! command -v curl >/dev/null 2>&1; then
+    ROLLBACK_HEALTH_LAST_REASON="curl unavailable for loopback API health verification"
+    return 1
+  fi
+  host="$(env_value "$api_content" MOTO_DEV_CENTER_HOST)"
+  port="$(env_value "$api_content" MOTO_DEV_CENTER_PORT)"
+  if [[ "$host" == "::1" ]]; then
+    url="http://[::1]:${port}/api/health"
+  else
+    url="http://127.0.0.1:${port}/api/health"
+  fi
+  health="$(curl -fsS --max-time 3 "$url" 2>/dev/null || true)"
+  if ! grep -q '"status":"ok"' <<<"$health"; then
+    ROLLBACK_HEALTH_LAST_REASON="loopback API health check failed"
+    return 1
+  fi
+  return 0
+}
+
+verify_rollback_health() {
+  local api_content="$1" target_has_publisher="$2" target_has_docker_publisher="$3" target_has_ai_usage_publisher="$4" current_docker_active="$5" ai_usage_content="$6"
+  local attempts interval timeout start_epoch now attempt
+  attempts="${MOTO_DEPLOY_ROLLBACK_HEALTH_ATTEMPTS:-15}"
+  interval="${MOTO_DEPLOY_ROLLBACK_HEALTH_INTERVAL_SECS:-1}"
+  timeout="${MOTO_DEPLOY_ROLLBACK_HEALTH_TIMEOUT_SECS:-30}"
+  if [[ ! "$attempts" =~ ^[0-9]+$ || "$attempts" -lt 1 || "$attempts" -gt 120 ]]; then
+    fail "MOTO_DEPLOY_ROLLBACK_HEALTH_ATTEMPTS must be between 1 and 120"
+  fi
+  if [[ ! "$interval" =~ ^[0-9]+$ || "$interval" -gt 10 ]]; then
+    fail "MOTO_DEPLOY_ROLLBACK_HEALTH_INTERVAL_SECS must be between 0 and 10"
+  fi
+  if [[ ! "$timeout" =~ ^[0-9]+$ || "$timeout" -lt 1 || "$timeout" -gt 300 ]]; then
+    fail "MOTO_DEPLOY_ROLLBACK_HEALTH_TIMEOUT_SECS must be between 1 and 300"
+  fi
+  start_epoch="$(date +%s)"
+  for ((attempt = 1; attempt <= attempts; attempt++)); do
+    if rollback_health_check_once "$api_content" "$target_has_publisher" "$target_has_docker_publisher" "$target_has_ai_usage_publisher" "$current_docker_active" "$ai_usage_content"; then
+      info "rollback post-activation health verification passed (attempt $attempt/$attempts)"
+      return 0
+    fi
+    now="$(date +%s)"
+    if (( now - start_epoch >= timeout )); then
+      break
+    fi
+    if (( attempt < attempts && interval > 0 )); then
+      sleep "$interval"
+    fi
+  done
+  fail "rollback post-activation health verification failed: ${ROLLBACK_HEALTH_LAST_REASON:-health checks did not pass} (attempts=$attempts interval=${interval}s timeout=${timeout}s)"
+}
+
+tx_prev_service_enabled() {
+  case "$1" in
+    api) printf '%s' "$TX_PREV_API_ENABLED" ;;
+    collector) printf '%s' "$TX_PREV_COLLECTOR_ENABLED" ;;
+    publisher) printf '%s' "$TX_PREV_PUBLISHER_ENABLED" ;;
+    docker_publisher) printf '%s' "$TX_PREV_DOCKER_PUBLISHER_ENABLED" ;;
+    ai_usage) printf '%s' "$TX_PREV_AI_USAGE_ENABLED" ;;
+    *) return 1 ;;
+  esac
+}
+
+tx_prev_service_active() {
+  case "$1" in
+    api) printf '%s' "$TX_PREV_API_ACTIVE" ;;
+    collector) printf '%s' "$TX_PREV_COLLECTOR_ACTIVE" ;;
+    publisher) printf '%s' "$TX_PREV_PUBLISHER_ACTIVE" ;;
+    docker_publisher) printf '%s' "$TX_PREV_DOCKER_PUBLISHER_ACTIVE" ;;
+    ai_usage) printf '%s' "$TX_PREV_AI_USAGE_ACTIVE" ;;
+    *) return 1 ;;
+  esac
+}
+
+rollback_recovery_health_check_once() {
+  local keys=(api collector publisher docker_publisher ai_usage)
+  local units=(moto-dev-center-api.service moto-dev-center-collector.service moto-dev-center-workspace-publisher.service moto-dev-center-docker-publisher.service moto-dev-center-ai-usage-publisher.service)
+  local idx key unit expected_enabled expected_active actual_active api_content host port url health
+  ROLLBACK_HEALTH_LAST_REASON=""
+  command -v systemctl >/dev/null 2>&1 || { ROLLBACK_HEALTH_LAST_REASON="systemctl unavailable for recovery health verification"; return 1; }
+  for idx in "${!keys[@]}"; do
+    key="${keys[$idx]}"
+    unit="${units[$idx]}"
+    expected_enabled="$(tx_prev_service_enabled "$key")"
+    expected_active="$(tx_prev_service_active "$key")"
+    if [[ "$expected_enabled" -eq 1 ]]; then
+      if ! service_is_enabled "$unit"; then
+        ROLLBACK_HEALTH_LAST_REASON="recovered service $unit is not enabled as before"
+        return 1
+      fi
+    elif service_is_enabled "$unit"; then
+      ROLLBACK_HEALTH_LAST_REASON="recovered service $unit is unexpectedly enabled"
+      return 1
+    fi
+    actual_active=0
+    if service_is_active "$unit"; then actual_active=1; fi
+    if [[ "$actual_active" -ne "$expected_active" ]]; then
+      if [[ "$expected_active" -eq 1 ]]; then
+        ROLLBACK_HEALTH_LAST_REASON="recovered service $unit is not active as before"
+      else
+        ROLLBACK_HEALTH_LAST_REASON="recovered service $unit is unexpectedly active"
+      fi
+      return 1
+    fi
+  done
+  if [[ "$TX_PREV_API_ACTIVE" -eq 1 ]]; then
+    if [[ ! -f "$API_ENV" || -L "$API_ENV" ]]; then
+      ROLLBACK_HEALTH_LAST_REASON="restored API environment file is missing or symlinked"
+      return 1
+    fi
+    if ! command -v curl >/dev/null 2>&1; then
+      ROLLBACK_HEALTH_LAST_REASON="curl unavailable for loopback API recovery health verification"
+      return 1
+    fi
+    api_content="$(cat "$API_ENV")"
+    host="$(env_value "$api_content" MOTO_DEV_CENTER_HOST)"
+    port="$(env_value "$api_content" MOTO_DEV_CENTER_PORT)"
+    if [[ "$host" == "::1" ]]; then
+      url="http://[::1]:${port}/api/health"
+    else
+      url="http://127.0.0.1:${port}/api/health"
+    fi
+    health="$(curl -fsS --max-time 3 "$url" 2>/dev/null || true)"
+    if ! grep -q '"status":"ok"' <<<"$health"; then
+      ROLLBACK_HEALTH_LAST_REASON="loopback API health check failed after recovery"
+      return 1
+    fi
+  fi
+  return 0
+}
+
+verify_rollback_recovery_health() {
+  local attempts interval timeout start_epoch now attempt
+  attempts="${MOTO_DEPLOY_ROLLBACK_HEALTH_ATTEMPTS:-15}"
+  interval="${MOTO_DEPLOY_ROLLBACK_HEALTH_INTERVAL_SECS:-1}"
+  timeout="${MOTO_DEPLOY_ROLLBACK_HEALTH_TIMEOUT_SECS:-30}"
+  if [[ ! "$attempts" =~ ^[0-9]+$ || "$attempts" -lt 1 || "$attempts" -gt 120 ]]; then
+    record_rollback_failure "recovery health verification has invalid MOTO_DEPLOY_ROLLBACK_HEALTH_ATTEMPTS"
+    return 0
+  fi
+  if [[ ! "$interval" =~ ^[0-9]+$ || "$interval" -gt 10 ]]; then
+    record_rollback_failure "recovery health verification has invalid MOTO_DEPLOY_ROLLBACK_HEALTH_INTERVAL_SECS"
+    return 0
+  fi
+  if [[ ! "$timeout" =~ ^[0-9]+$ || "$timeout" -lt 1 || "$timeout" -gt 300 ]]; then
+    record_rollback_failure "recovery health verification has invalid MOTO_DEPLOY_ROLLBACK_HEALTH_TIMEOUT_SECS"
+    return 0
+  fi
+  start_epoch="$(date +%s)"
+  for ((attempt = 1; attempt <= attempts; attempt++)); do
+    if rollback_recovery_health_check_once; then
+      info "rollback recovery health verification passed (attempt $attempt/$attempts)"
+      return 0
+    fi
+    now="$(date +%s)"
+    if (( now - start_epoch >= timeout )); then
+      break
+    fi
+    if (( attempt < attempts && interval > 0 )); then
+      sleep "$interval"
+    fi
+  done
+  record_rollback_failure "recovery health verification failed: ${ROLLBACK_HEALTH_LAST_REASON:-previous service state not confirmed} (attempts=$attempts interval=${interval}s timeout=${timeout}s)"
+}
+
 do_rollback() {
   [[ "$ARTIFACT_ONLY" -eq 0 ]] || fail "--artifact-only is only valid with validate"
   [[ "$SOURCE_ROOT_SET" -eq 0 ]] || fail "--source-root is not supported by rollback"
@@ -3074,60 +3387,102 @@ do_rollback() {
   if [[ "$target_has_docker_publisher" -eq 1 && "$current_docker_active" -eq 1 ]]; then
     validate_docker_publisher_env_content "$docker_publisher_content" 0
   fi
-  if [[ "$target_has_publisher" -eq 0 ]] || [[ "$target_has_docker_publisher" -eq 0 && "$current_docker_active" -eq 1 ]] || [[ "$target_has_ai_usage_publisher" -eq 0 ]]; then
-    if [[ "$DRY_RUN" -eq 1 ]]; then
-      [[ "$target_has_publisher" -eq 0 ]] && info "[dry-run] stop and disable moto-dev-center-workspace-publisher.service for legacy system-only release"
-      [[ "$target_has_docker_publisher" -eq 0 && "$current_docker_active" -eq 1 ]] && info "[dry-run] stop and disable moto-dev-center-docker-publisher.service and remove collector Docker bridge additions for legacy Docker-disabled release"
-      [[ "$target_has_ai_usage_publisher" -eq 0 ]] && info "[dry-run] stop and disable moto-dev-center-ai-usage-publisher.service for release without AI usage publisher; preserve state/credentials"
-    elif [[ "$NO_START" -eq 1 ]]; then
-      [[ "$target_has_publisher" -eq 0 ]] && info "no-start: skipping workspace publisher stop/disable for legacy rollback"
-      [[ "$target_has_docker_publisher" -eq 0 && "$current_docker_active" -eq 1 ]] && info "no-start: skipping Docker publisher stop/disable for legacy rollback"
-      [[ "$target_has_ai_usage_publisher" -eq 0 ]] && info "no-start: skipping AI usage publisher stop/disable for legacy rollback"
+  validate_rollback_schema_compatibility "$target" "$target_has_ai_usage_publisher"
+
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    [[ "$target_has_publisher" -eq 0 ]] && info "[dry-run] stop and disable moto-dev-center-workspace-publisher.service for legacy system-only release"
+    [[ "$target_has_docker_publisher" -eq 0 && "$current_docker_active" -eq 1 ]] && info "[dry-run] stop and disable moto-dev-center-docker-publisher.service and remove collector Docker bridge additions for legacy Docker-disabled release"
+    [[ "$target_has_ai_usage_publisher" -eq 0 ]] && info "[dry-run] stop and disable moto-dev-center-ai-usage-publisher.service for release without AI usage publisher; preserve state/credentials"
+    info "[dry-run] atomically switch $DEPLOY_ROOT/current -> releases/$(basename -- "$target")"
+    info "[dry-run] bounded post-activation health verification (skipped with --no-start)"
+    if [[ "$NO_START" -eq 1 ]]; then
+      info "no-start: skipping rollback service restart and post-activation health checks"
     else
-      if command -v systemctl >/dev/null 2>&1; then
-        [[ "$target_has_publisher" -eq 0 ]] && systemctl disable --now moto-dev-center-workspace-publisher.service 2>/dev/null || true
-        [[ "$target_has_docker_publisher" -eq 0 && "$current_docker_active" -eq 1 ]] && systemctl disable --now moto-dev-center-docker-publisher.service 2>/dev/null || true
-        [[ "$target_has_ai_usage_publisher" -eq 0 ]] && systemctl disable --now moto-dev-center-ai-usage-publisher.service 2>/dev/null || true
+      info "[dry-run] systemctl daemon-reload and restart applicable deployment services under rollback transaction"
+    fi
+    if [[ "$target_has_publisher" -eq 0 ]]; then
+      info "rollback complete to $(basename -- "$target") (legacy system-only release; workspace publisher disabled, workspace metadata unavailable)"
+    elif [[ "$target_has_docker_publisher" -eq 0 ]]; then
+      info "rollback complete to $(basename -- "$target") (Docker publisher disabled; Docker monitoring disabled)"
+    else
+      info "rollback complete to $(basename -- "$target")"
+    fi
+    return 0
+  fi
+
+  begin_install_tx
+  TX_ROLLBACK_SCOPE="rollback"
+  ROLLBACK_FAILURE_PHASE="rollback activation"
+  if [[ "$NO_START" -ne 1 ]]; then
+    capture_service_state_for_upgrade
+    TX_SERVICE_STATE_MODIFIED=1
+    if [[ "$target_has_publisher" -eq 0 ]]; then
+      mark_service_modified publisher
+      if ! systemctl disable --now moto-dev-center-workspace-publisher.service 2>/dev/null; then
+        fail "failed to stop/disable workspace publisher for legacy rollback"
+      fi
+    fi
+    if [[ "$target_has_docker_publisher" -eq 0 && "$current_docker_active" -eq 1 ]]; then
+      mark_service_modified docker_publisher
+      if ! systemctl disable --now moto-dev-center-docker-publisher.service 2>/dev/null; then
+        fail "failed to stop/disable Docker publisher for legacy rollback"
+      fi
+    fi
+    if [[ "$target_has_ai_usage_publisher" -eq 0 ]]; then
+      mark_service_modified ai_usage
+      if ! systemctl disable --now moto-dev-center-ai-usage-publisher.service 2>/dev/null; then
+        fail "failed to stop/disable AI usage publisher for legacy rollback"
       fi
     fi
   fi
   activate_release "$target"
-  if [[ "$DRY_RUN" -ne 1 && "$target_has_ai_usage_publisher" -eq 0 ]]; then
+  if [[ "$target_has_ai_usage_publisher" -eq 0 ]]; then
+    TX_MODIFIED_ENV_AI_USAGE=1
     write_root_env_file "$AI_USAGE_ENV" "$ai_usage_content" "AI usage publisher environment file"
   fi
-  if [[ "$DRY_RUN" -ne 1 && ( ( "$target_has_docker_publisher" -eq 0 && "$current_docker_active" -eq 1 ) || "$target_has_ai_usage_publisher" -eq 0 ) ]]; then
+  if [[ ( "$target_has_docker_publisher" -eq 0 && "$current_docker_active" -eq 1 ) || "$target_has_ai_usage_publisher" -eq 0 ]]; then
+    TX_MODIFIED_ENV_COLLECTOR=1
     write_root_env_file "$COLLECTOR_ENV" "$collector_disable_content" "collector environment file"
     if [[ "$target_has_ai_usage_publisher" -eq 0 ]]; then
+      TX_MODIFIED_UNIT_AI_USAGE=1
+      TX_MODIFIED_UNIT_COLLECTOR=1
       reinstall_ai_usage_units
     else
+      TX_MODIFIED_UNIT_COLLECTOR=1
       reinstall_collector_unit_only
     fi
   fi
   if [[ "$NO_START" -ne 1 ]]; then
-    if [[ "$DRY_RUN" -eq 1 ]]; then
-      if [[ "$target_has_publisher" -eq 1 ]]; then
-        if [[ "$target_has_docker_publisher" -eq 1 && "$current_docker_active" -eq 1 ]]; then
-          info "[dry-run] systemctl daemon-reload; systemctl restart moto-dev-center-collector.service moto-dev-center-api.service moto-dev-center-workspace-publisher.service moto-dev-center-docker-publisher.service"
-        else
-          info "[dry-run] systemctl daemon-reload; systemctl restart moto-dev-center-collector.service moto-dev-center-api.service moto-dev-center-workspace-publisher.service"
-        fi
-      else
-        info "[dry-run] systemctl daemon-reload; systemctl restart moto-dev-center-collector.service moto-dev-center-api.service"
-      fi
-    else
-      systemctl daemon-reload
-      systemctl restart moto-dev-center-collector.service moto-dev-center-api.service
-      if [[ "$target_has_publisher" -eq 1 ]]; then
-        systemctl restart moto-dev-center-workspace-publisher.service
-      fi
-      if [[ "$target_has_docker_publisher" -eq 1 && "$current_docker_active" -eq 1 ]]; then
-        systemctl restart moto-dev-center-docker-publisher.service
-      fi
-      if [[ "$target_has_ai_usage_publisher" -eq 1 ]] && ai_usage_env_enabled "$ai_usage_content"; then
-        systemctl restart moto-dev-center-ai-usage-publisher.service
+    mark_service_modified api
+    mark_service_modified collector
+    if ! systemctl daemon-reload; then
+      fail "systemctl daemon-reload failed during rollback activation"
+    fi
+    if ! systemctl restart moto-dev-center-collector.service moto-dev-center-api.service; then
+      fail "failed to restart collector/API services during rollback activation"
+    fi
+    if [[ "$target_has_publisher" -eq 1 ]]; then
+      mark_service_modified publisher
+      if ! systemctl restart moto-dev-center-workspace-publisher.service; then
+        fail "failed to restart workspace publisher during rollback activation"
       fi
     fi
+    if [[ "$target_has_docker_publisher" -eq 1 && "$current_docker_active" -eq 1 ]]; then
+      mark_service_modified docker_publisher
+      if ! systemctl restart moto-dev-center-docker-publisher.service; then
+        fail "failed to restart Docker publisher during rollback activation"
+      fi
+    fi
+    if [[ "$target_has_ai_usage_publisher" -eq 1 ]] && ai_usage_env_enabled "$ai_usage_content"; then
+      mark_service_modified ai_usage
+      if ! systemctl restart moto-dev-center-ai-usage-publisher.service; then
+        fail "failed to restart AI usage publisher during rollback activation"
+      fi
+    fi
+    ROLLBACK_FAILURE_PHASE="rollback post-activation verification"
+    verify_rollback_health "$api_content" "$target_has_publisher" "$target_has_docker_publisher" "$target_has_ai_usage_publisher" "$current_docker_active" "$ai_usage_content"
   fi
+  mark_install_tx_success
   if [[ "$target_has_ai_usage_publisher" -eq 0 ]]; then
     info "AI usage publisher disabled for rollback target; AI usage state/credentials preserved and unavailable/disabled"
   fi

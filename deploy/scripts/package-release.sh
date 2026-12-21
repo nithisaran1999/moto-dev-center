@@ -5,14 +5,16 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 REPO_ROOT="$(cd -- "$SCRIPT_DIR/../.." && pwd -P)"
 
 DEPLOY_ROOT="${MOTO_DEPLOY_ROOT:-/opt/moto-dev-center}"
-API_BIN="${MOTO_API_BIN:-$REPO_ROOT/target/release/moto-dev-center-api}"
-COLLECTOR_BIN="${MOTO_COLLECTOR_BIN:-$REPO_ROOT/target/release/moto-collector}"
-PUBLISHER_BIN="${MOTO_PUBLISHER_BIN:-$REPO_ROOT/target/release/moto-workspace-publisher}"
-DOCKER_PUBLISHER_BIN="${MOTO_DOCKER_PUBLISHER_BIN:-$REPO_ROOT/target/release/moto-docker-publisher}"
-AI_USAGE_PUBLISHER_BIN="${MOTO_AI_USAGE_PUBLISHER_BIN:-$REPO_ROOT/target/release/moto-ai-usage-publisher}"
-STATIC_DIR="${MOTO_STATIC_DIR:-$REPO_ROOT/web/build}"
+SOURCE_REPO="${MOTO_SOURCE_REPO:-$REPO_ROOT}"
+API_BIN="${MOTO_API_BIN:-}"
+COLLECTOR_BIN="${MOTO_COLLECTOR_BIN:-}"
+PUBLISHER_BIN="${MOTO_PUBLISHER_BIN:-}"
+DOCKER_PUBLISHER_BIN="${MOTO_DOCKER_PUBLISHER_BIN:-}"
+AI_USAGE_PUBLISHER_BIN="${MOTO_AI_USAGE_PUBLISHER_BIN:-}"
+STATIC_DIR="${MOTO_STATIC_DIR:-}"
 VERSION=""
 GIT_COMMIT=""
+RELEASE_NAME_OVERRIDE=""
 ACTIVATE=0
 FORCE=0
 
@@ -20,14 +22,16 @@ usage() {
   cat <<'USAGE'
 usage: package-release.sh [options]
   --output-root DIR     deployment root (default /opt/moto-dev-center)
-  --api-bin FILE        moto-dev-center-api binary
+  --source-repo DIR     source checkout for version/commit/schema metadata (default current repo)
+  --api-bin FILE        moto-dev-center-api binary (default <source-repo>/target/release/...)
   --collector-bin FILE  moto-collector binary
   --publisher-bin FILE  moto-workspace-publisher binary
   --docker-publisher-bin FILE  moto-docker-publisher binary
   --ai-usage-publisher-bin FILE  moto-ai-usage-publisher binary
   --static-dir DIR      built SPA directory (contains index.html)
-  --version VERSION     release version (default workspace Cargo.toml version)
-  --git-commit COMMIT   git commit metadata (default current short SHA or nogit)
+  --version VERSION     release version (default source repo workspace Cargo.toml version)
+  --git-commit COMMIT   git commit metadata (default source repo short SHA or nogit)
+  --release-name NAME   explicit release directory name (avoids replacing retained releases)
   --activate            atomically point current at the packaged release
   --force               replace an existing same-named release directory
 USAGE
@@ -36,6 +40,7 @@ USAGE
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --output-root) DEPLOY_ROOT="$2"; shift 2 ;;
+    --source-repo) SOURCE_REPO="$2"; shift 2 ;;
     --api-bin) API_BIN="$2"; shift 2 ;;
     --collector-bin) COLLECTOR_BIN="$2"; shift 2 ;;
     --publisher-bin) PUBLISHER_BIN="$2"; shift 2 ;;
@@ -44,6 +49,7 @@ while [[ $# -gt 0 ]]; do
     --static-dir) STATIC_DIR="$2"; shift 2 ;;
     --version) VERSION="$2"; shift 2 ;;
     --git-commit) GIT_COMMIT="$2"; shift 2 ;;
+    --release-name) RELEASE_NAME_OVERRIDE="$2"; shift 2 ;;
     --activate) ACTIVATE=1; shift ;;
     --force) FORCE=1; shift ;;
     -h|--help) usage; exit 0 ;;
@@ -65,6 +71,38 @@ path_has_symlink_component() {
   done
   return 1
 }
+
+[[ -d "$SOURCE_REPO" ]] || fail "source repo directory missing: $SOURCE_REPO"
+SOURCE_REPO="$(cd -- "$SOURCE_REPO" && pwd -P)"
+[[ -n "$API_BIN" ]] || API_BIN="$SOURCE_REPO/target/release/moto-dev-center-api"
+[[ -n "$COLLECTOR_BIN" ]] || COLLECTOR_BIN="$SOURCE_REPO/target/release/moto-collector"
+[[ -n "$PUBLISHER_BIN" ]] || PUBLISHER_BIN="$SOURCE_REPO/target/release/moto-workspace-publisher"
+[[ -n "$DOCKER_PUBLISHER_BIN" ]] || DOCKER_PUBLISHER_BIN="$SOURCE_REPO/target/release/moto-docker-publisher"
+[[ -n "$AI_USAGE_PUBLISHER_BIN" ]] || AI_USAGE_PUBLISHER_BIN="$SOURCE_REPO/target/release/moto-ai-usage-publisher"
+[[ -n "$STATIC_DIR" ]] || STATIC_DIR="$SOURCE_REPO/web/build"
+
+extract_schema_version() {
+  local source_file="$1" label="$2" value
+  [[ -f "$source_file" && ! -L "$source_file" ]] || fail "missing $label schema source file: $source_file"
+  if ! value="$(awk '
+    /^[[:space:]]*(pub[[:space:]]+)?const[[:space:]]+SCHEMA_VERSION[[:space:]]*:[[:space:]]*i64[[:space:]]*=/ {
+      line=$0
+      sub(/^[^=]*=[[:space:]]*/, "", line)
+      sub(/[[:space:]]*;.*$/, "", line)
+      print line
+      found=1
+      exit
+    }
+    END { if (!found) exit 1 }
+  ' "$source_file")"; then
+    fail "could not determine $label schema version from $source_file"
+  fi
+  [[ "$value" =~ ^[1-9][0-9]*$ ]] || fail "invalid $label schema version constant in $source_file: ${value:-empty}"
+  printf '%s' "$value"
+}
+
+TASK_SCHEMA_VERSION="$(extract_schema_version "$SOURCE_REPO/crates/api/src/tasks/store.rs" "task")"
+AI_USAGE_SCHEMA_VERSION="$(extract_schema_version "$SOURCE_REPO/crates/ai-usage-publisher/src/store.rs" "AI usage")"
 
 [[ "$DEPLOY_ROOT" == /* ]] || fail "output root must be absolute: $DEPLOY_ROOT"
 case "$DEPLOY_ROOT" in
@@ -99,11 +137,11 @@ if [[ -L "$DEPLOY_ROOT/current" ]]; then
 fi
 
 if [[ -z "$VERSION" ]]; then
-  VERSION="$(awk -F'"' '/^version[[:space:]]*=/ {print $2; exit}' "$REPO_ROOT/Cargo.toml")"
+  VERSION="$(awk -F'"' '/^version[[:space:]]*=/ {print $2; exit}' "$SOURCE_REPO/Cargo.toml")"
   VERSION="${VERSION:-0.1.0}"
 fi
 if [[ -z "$GIT_COMMIT" ]]; then
-  if GIT_COMMIT="$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null)"; then
+  if GIT_COMMIT="$(git -C "$SOURCE_REPO" rev-parse --short HEAD 2>/dev/null)"; then
     :
   else
     GIT_COMMIT="nogit"
@@ -111,7 +149,13 @@ if [[ -z "$GIT_COMMIT" ]]; then
 fi
 SAFE_VERSION="$(printf '%s' "$VERSION" | tr -cs 'A-Za-z0-9._-' '-')"
 SAFE_COMMIT="$(printf '%s' "$GIT_COMMIT" | tr -cs 'A-Za-z0-9._-' '-')"
-RELEASE_NAME="${SAFE_VERSION}-${SAFE_COMMIT}"
+if [[ -n "$RELEASE_NAME_OVERRIDE" ]]; then
+  [[ "$RELEASE_NAME_OVERRIDE" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || fail "--release-name must be a simple release name: $RELEASE_NAME_OVERRIDE"
+  [[ "$RELEASE_NAME_OVERRIDE" != "." && "$RELEASE_NAME_OVERRIDE" != ".." && "$RELEASE_NAME_OVERRIDE" != *".."* ]] || fail "--release-name must not contain traversal: $RELEASE_NAME_OVERRIDE"
+  RELEASE_NAME="$RELEASE_NAME_OVERRIDE"
+else
+  RELEASE_NAME="${SAFE_VERSION}-${SAFE_COMMIT}"
+fi
 RELEASES_DIR="$DEPLOY_ROOT/releases"
 RELEASE_DIR="$RELEASES_DIR/$RELEASE_NAME"
 
@@ -158,8 +202,8 @@ find "$STAGING/share/web" -type d -exec chmod 0755 {} +
 find "$STAGING/share/web" -type f -exec chmod 0644 {} +
 
 # Capture license/readme metadata if available, without copying secrets.
-if [[ -f "$REPO_ROOT/README.md" ]]; then
-  install -m 0644 "$REPO_ROOT/README.md" "$STAGING/README.md"
+if [[ -f "$SOURCE_REPO/README.md" && ! -L "$SOURCE_REPO/README.md" ]]; then
+  install -m 0644 "$SOURCE_REPO/README.md" "$STAGING/README.md"
 fi
 
 json_escape() {
@@ -186,6 +230,8 @@ cat > "$STAGING/release.json" <<JSON
   "has_workspace_publisher": true,
   "has_docker_publisher": true,
   "has_ai_usage_publisher": true,
+  "task_schema_version": ${TASK_SCHEMA_VERSION},
+  "ai_usage_schema_version": ${AI_USAGE_SCHEMA_VERSION},
   "root_owned": $([[ "$(id -u)" -eq 0 ]] && echo true || echo false)
 }
 JSON
