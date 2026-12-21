@@ -21,11 +21,33 @@ import {
 	type SystemStatusResponse
 } from './infrastructure';
 import type {
+	OpenSpecChange,
 	OpenSpecChangeState,
 	OpenSpecStatusResponse,
 	OpenSpecWorkspaceKind
 } from './openspec.svelte';
 import type { ProjectsStatusResponse } from './projects.svelte';
+import {
+	buildDailyFocus,
+	type DailyFocusSourceState,
+	type DailyFocusView
+} from './dashboard-focus';
+import { buildAiUsageView, type AiUsageSourceState, type AiUsageView } from './dashboard-ai';
+
+export type {
+	DailyFocusGroup,
+	DailyFocusGroupKey,
+	DailyFocusSourceState,
+	DailyFocusTaskItem,
+	DailyFocusView
+} from './dashboard-focus';
+export type {
+	AiUsageLimitWindowView,
+	AiUsageLocalScopeView,
+	AiUsageProviderView,
+	AiUsageSourceState,
+	AiUsageView
+} from './dashboard-ai';
 import {
 	workspaceDomainState,
 	workspaceUiState,
@@ -58,6 +80,8 @@ export interface DashboardInput {
 	projects: SourceState<ProjectsStatusResponse>;
 	agents: SourceState<AgentsStatusResponse>;
 	openspec: SourceState<OpenSpecStatusResponse>;
+	tasks?: DailyFocusSourceState;
+	aiUsage?: AiUsageSourceState;
 }
 
 export const DASHBOARD_LINKS = {
@@ -66,7 +90,9 @@ export const DASHBOARD_LINKS = {
 	openspec: '/openspec',
 	worktrees: '/worktrees',
 	server: '/server',
-	containers: '/containers'
+	containers: '/containers',
+	tasks: '/tasks',
+	aiUsage: '/ai-usage'
 } as const;
 
 export const DASHBOARD_LINK_TARGETS = Object.values(DASHBOARD_LINKS);
@@ -141,6 +167,9 @@ export interface OpenSpecSummary {
 	availability: AvailabilityKind;
 	loading: boolean;
 	activeChanges: number | null;
+	workspaceCount: number | null;
+	workspaceOccurrences: number | null;
+	divergentProgressCount: number | null;
 	completedTasks: number | null;
 	totalTasks: number | null;
 	progressPercent: number | null;
@@ -220,6 +249,20 @@ export interface ActiveAgentItem {
 	branch: string | null;
 }
 
+export interface OpenSpecWorkspaceItem {
+	workspaceQualifiedId: string;
+	projectName: string;
+	projectPath: string;
+	workspacePath: string;
+	workspaceKind: OpenSpecWorkspaceKind;
+	branch: string | null;
+	detachedHead: boolean;
+	state: OpenSpecChangeState;
+	completedTasks: number;
+	totalTasks: number;
+	progressPercent: number;
+}
+
 export interface OpenSpecChangeItem {
 	name: string;
 	state: OpenSpecChangeState;
@@ -232,10 +275,30 @@ export interface OpenSpecChangeItem {
 	workspaceKind: OpenSpecWorkspaceKind;
 	branch: string | null;
 	detachedHead: boolean;
+	workspaceQualifiedId: string;
+	workspaces: OpenSpecWorkspaceItem[];
+	divergentProgress: boolean;
+	minProgressPercent: number;
+	maxProgressPercent: number;
+	taskSummaryLabel: string;
+	progressSummaryLabel: string;
+}
+
+export interface WorktreeBranchItem {
+	kind: 'project' | 'worktree';
+	projectName: string;
+	path: string;
+	branch: string | null;
+	detachedHead: boolean;
+	dirty: boolean;
+	hasConflicts: boolean;
+	conflicted: number;
+	activeAgents: number;
 }
 
 export interface ActiveDevelopmentView {
 	dirty: ListState<DirtyWorkItem>;
+	branches: ListState<WorktreeBranchItem>;
 	agents: ListState<ActiveAgentItem> & { monitoring: AgentMonitoringStatus };
 	openspec: ListState<OpenSpecChangeItem>;
 }
@@ -293,10 +356,24 @@ export interface BackendStatus {
 	availability: AvailabilityKind;
 }
 
+export interface ServiceHealthItem {
+	key: 'backend' | 'collector' | 'docker';
+	label: string;
+	availability: AvailabilityKind;
+	statusLabel: string;
+	detail: string;
+	href: string | null;
+}
+
+export interface ServiceHealthView {
+	items: ServiceHealthItem[];
+}
+
 export interface InfrastructureView {
 	system: SystemInfrastructure;
 	sources: SourceStatus[];
 	backend: BackendStatus;
+	serviceHealth: ServiceHealthView;
 }
 
 export type AttentionKind =
@@ -309,7 +386,9 @@ export type AttentionKind =
 	| 'stale_agent'
 	| 'unhealthy_container'
 	| 'container_health_unavailable'
-	| 'truncated';
+	| 'truncated'
+	| 'task_error'
+	| 'ai_usage_error';
 
 export interface AttentionItem {
 	kind: AttentionKind;
@@ -321,6 +400,7 @@ export interface AttentionItem {
 
 export interface AttentionView {
 	items: AttentionItem[];
+	informational: AttentionItem[];
 	complete: boolean;
 }
 
@@ -336,6 +416,8 @@ export interface ProvenanceView {
 
 export interface DashboardView {
 	backend: BackendStatus;
+	dailyFocus: DailyFocusView;
+	aiUsage: AiUsageView;
 	summary: {
 		projects: ProjectSummary;
 		agents: AgentSummary;
@@ -619,6 +701,124 @@ function activeOpenSpecChanges(source: SourceState<OpenSpecStatusResponse>) {
 	return snapshot ? snapshot.changes.filter((change) => change.state !== 'archived') : [];
 }
 
+function openSpecStateRank(state: OpenSpecChangeState): number {
+	switch (state) {
+		case 'planning':
+			return 0;
+		case 'implementation':
+			return 1;
+		case 'tasks_complete':
+			return 2;
+		default:
+			return 3;
+	}
+}
+
+function clampPercent(value: number): number {
+	if (!Number.isFinite(value)) return 0;
+	return Math.min(100, Math.max(0, Math.round(value)));
+}
+
+function groupOpenSpecChanges(changes: OpenSpecChange[]): OpenSpecChangeItem[] {
+	const grouped = new Map<
+		string,
+		{ name: string; projectPath: string; workspaces: OpenSpecWorkspaceItem[] }
+	>();
+	for (const change of changes) {
+		const workspaceItem: OpenSpecWorkspaceItem = {
+			workspaceQualifiedId: `${change.workspace.workspace_path}:${change.name}`,
+			projectName: change.workspace.project_name,
+			projectPath: change.workspace.project_path,
+			workspacePath: change.workspace.workspace_path,
+			workspaceKind: change.workspace.workspace_kind,
+			branch: change.workspace.branch,
+			detachedHead: change.workspace.detached_head,
+			state: change.state,
+			completedTasks: change.completed_tasks,
+			totalTasks: change.total_tasks,
+			progressPercent: clampPercent(change.progress_percent)
+		};
+		const key = `${change.workspace.project_path}:${change.name}`;
+		const existing = grouped.get(key);
+		if (existing) {
+			existing.workspaces.push(workspaceItem);
+		} else {
+			grouped.set(key, {
+				name: change.name,
+				projectPath: change.workspace.project_path,
+				workspaces: [workspaceItem]
+			});
+		}
+	}
+
+	const groups: OpenSpecChangeItem[] = [];
+	for (const { name, workspaces } of grouped.values()) {
+		workspaces.sort((left, right) => {
+			const stateDifference = openSpecStateRank(left.state) - openSpecStateRank(right.state);
+			if (stateDifference !== 0) return stateDifference;
+			const progressDifference = right.progressPercent - left.progressPercent;
+			if (progressDifference !== 0) return progressDifference;
+			const branchDifference = (left.branch ?? '').localeCompare(right.branch ?? '');
+			if (branchDifference !== 0) return branchDifference;
+			return left.workspacePath.localeCompare(right.workspacePath);
+		});
+		const representative = workspaces[0];
+		const progressValues = workspaces.map((workspace) => workspace.progressPercent);
+		const minProgressPercent = Math.min(...progressValues);
+		const maxProgressPercent = Math.max(...progressValues);
+		const completedValues = workspaces.map((workspace) => workspace.completedTasks);
+		const minCompletedTasks = Math.min(...completedValues);
+		const maxCompletedTasks = Math.max(...completedValues);
+		const allTotalsEqual = workspaces.every(
+			(workspace) => workspace.totalTasks === representative.totalTasks
+		);
+		const divergentProgress =
+			workspaces.length > 1 &&
+			workspaces.some(
+				(workspace) =>
+					workspace.completedTasks !== representative.completedTasks ||
+					workspace.totalTasks !== representative.totalTasks ||
+					workspace.progressPercent !== representative.progressPercent
+			);
+		const taskSummaryLabel = divergentProgress
+			? allTotalsEqual
+				? `${minCompletedTasks}–${maxCompletedTasks} / ${representative.totalTasks} tasks`
+				: `${minCompletedTasks}–${maxCompletedTasks} tasks (totals vary)`
+			: `${representative.completedTasks} / ${representative.totalTasks} tasks`;
+		const progressSummaryLabel = divergentProgress
+			? `${minProgressPercent}%–${maxProgressPercent}%`
+			: `${representative.progressPercent}%`;
+		groups.push({
+			name,
+			state: representative.state,
+			completedTasks: representative.completedTasks,
+			totalTasks: representative.totalTasks,
+			progressPercent: representative.progressPercent,
+			projectName: representative.projectName,
+			projectPath: representative.projectPath,
+			workspacePath: representative.workspacePath,
+			workspaceKind: representative.workspaceKind,
+			branch: representative.branch,
+			detachedHead: representative.detachedHead,
+			workspaceQualifiedId: representative.workspaceQualifiedId,
+			workspaces,
+			divergentProgress,
+			minProgressPercent,
+			maxProgressPercent,
+			taskSummaryLabel,
+			progressSummaryLabel
+		});
+	}
+	groups.sort((left, right) => {
+		const stateDifference = openSpecStateRank(left.state) - openSpecStateRank(right.state);
+		if (stateDifference !== 0) return stateDifference;
+		const projectDifference = left.projectPath.localeCompare(right.projectPath);
+		if (projectDifference !== 0) return projectDifference;
+		return left.name.localeCompare(right.name);
+	});
+	return groups;
+}
+
 function buildOpenSpecSummary(source: SourceState<OpenSpecStatusResponse>): OpenSpecSummary {
 	const status = source.status;
 	const snapshot = status?.snapshot ?? null;
@@ -637,6 +837,9 @@ function buildOpenSpecSummary(source: SourceState<OpenSpecStatusResponse>): Open
 			availability: workspaceState === 'disabled' ? 'disabled' : 'unavailable',
 			loading: source.loading,
 			activeChanges: null,
+			workspaceCount: null,
+			workspaceOccurrences: null,
+			divergentProgressCount: null,
 			completedTasks: null,
 			totalTasks: null,
 			progressPercent: null,
@@ -653,11 +856,14 @@ function buildOpenSpecSummary(source: SourceState<OpenSpecStatusResponse>): Open
 	}
 
 	const active = activeOpenSpecChanges(source);
+	const groups = groupOpenSpecChanges(active);
+	const uniqueWorkspaces = new Set(active.map((change) => change.workspace.workspace_path)).size;
+	const divergentProgressCount = groups.filter((group) => group.divergentProgress).length;
 	let completedTasks = 0;
 	let totalTasks = 0;
-	for (const change of active) {
-		completedTasks += change.completed_tasks;
-		totalTasks += change.total_tasks;
+	for (const group of groups) {
+		completedTasks += group.completedTasks;
+		totalTasks += group.totalTasks;
 	}
 	const progressPercent = totalTasks > 0 ? Math.round((completedTasks / totalTasks) * 100) : 0;
 	const truncated = snapshot.truncated;
@@ -665,14 +871,26 @@ function buildOpenSpecSummary(source: SourceState<OpenSpecStatusResponse>): Open
 	const summaryTruncated =
 		truncated || domainState?.status === 'partial' || domainState?.truncated || false;
 	const stalePublisher = workspaceState === 'stale';
+	const occurrenceDetail =
+		active.length > 1 || uniqueWorkspaces > 1
+			? ` · ${active.length} ${active.length === 1 ? 'occurrence' : 'occurrences'} across ${uniqueWorkspaces} ${uniqueWorkspaces === 1 ? 'workspace' : 'workspaces'}`
+			: '';
+	const divergenceDetail =
+		divergentProgressCount > 0
+			? ` · ${divergentProgressCount} with differing worktree progress`
+			: '';
+	const baseDetail = `${stalePublisher ? `Stale publisher snapshot (${workspace?.snapshot_age_seconds ?? 'unknown'}s old). ` : ''}${groups.length} active ${groups.length === 1 ? 'change' : 'changes'}${occurrenceDetail}${divergenceDetail}`;
 	const detail =
 		totalTasks > 0
-			? `${stalePublisher ? `Stale publisher snapshot (${workspace?.snapshot_age_seconds ?? 'unknown'}s old). ` : ''}${active.length} active ${active.length === 1 ? 'change' : 'changes'} · ${completedTasks} / ${totalTasks} tasks (${progressPercent}%)${summaryTruncated ? ' (partial)' : ''}`
-			: `${stalePublisher ? `Stale publisher snapshot (${workspace?.snapshot_age_seconds ?? 'unknown'}s old). ` : ''}${active.length} active ${active.length === 1 ? 'change' : 'changes'} · no tasks${summaryTruncated ? ' (partial)' : ''}`;
+			? `${baseDetail} · ${completedTasks} / ${totalTasks} tasks (${progressPercent}%)${summaryTruncated ? ' (partial)' : ''}`
+			: `${baseDetail} · no tasks${summaryTruncated ? ' (partial)' : ''}`;
 	return {
 		availability: stalePublisher ? 'stale' : summaryTruncated ? 'partial' : 'available',
 		loading: source.loading,
-		activeChanges: active.length,
+		activeChanges: groups.length,
+		workspaceCount: uniqueWorkspaces,
+		workspaceOccurrences: active.length,
+		divergentProgressCount,
 		completedTasks,
 		totalTasks,
 		progressPercent,
@@ -971,6 +1189,95 @@ function buildDirtyList(source: SourceState<ProjectsStatusResponse>): ListState<
 	};
 }
 
+function buildBranchesList(
+	projectsSource: SourceState<ProjectsStatusResponse>,
+	agentsSource: SourceState<AgentsStatusResponse>
+): ListState<WorktreeBranchItem> {
+	const status = projectsSource.status;
+	const snapshot = status?.snapshot ?? null;
+	if (snapshot === null) {
+		return unavailableList(
+			projectsSource.loading,
+			projectsSource.error,
+			status?.collector.last_error ?? 'Projects unavailable.'
+		);
+	}
+
+	const activeAgentPaths = new Map<string, number>();
+	const agentSnapshot = agentsSource.status?.snapshot ?? null;
+	if (agentSnapshot) {
+		for (const agent of agentSnapshot.agents) {
+			if (agent.state !== 'working' && agent.state !== 'waiting' && agent.state !== 'idle') {
+				continue;
+			}
+			const path = agent.workspace.workspace_path;
+			activeAgentPaths.set(path, (activeAgentPaths.get(path) ?? 0) + 1);
+		}
+	}
+
+	const items: WorktreeBranchItem[] = [];
+	for (const project of snapshot.projects) {
+		items.push({
+			kind: 'project',
+			projectName: project.name,
+			path: project.path,
+			branch: project.branch,
+			detachedHead: project.detached_head,
+			dirty: !project.working_tree.clean,
+			hasConflicts: project.working_tree.has_conflicts,
+			conflicted: project.working_tree.conflicted,
+			activeAgents: activeAgentPaths.get(project.path) ?? 0
+		});
+		for (const worktree of project.worktrees) {
+			items.push({
+				kind: 'worktree',
+				projectName: project.name,
+				path: worktree.path,
+				branch: worktree.branch,
+				detachedHead: worktree.detached_head,
+				dirty: !worktree.working_tree.clean,
+				hasConflicts: worktree.working_tree.has_conflicts,
+				conflicted: worktree.working_tree.conflicted,
+				activeAgents: activeAgentPaths.get(worktree.path) ?? 0
+			});
+		}
+	}
+	items.sort((left, right) => {
+		const leftConflict = left.hasConflicts || left.conflicted > 0 ? 1 : 0;
+		const rightConflict = right.hasConflicts || right.conflicted > 0 ? 1 : 0;
+		if (leftConflict !== rightConflict) return rightConflict - leftConflict;
+		const leftDirty = left.dirty ? 1 : 0;
+		const rightDirty = right.dirty ? 1 : 0;
+		if (leftDirty !== rightDirty) return rightDirty - leftDirty;
+		const leftActive = left.activeAgents > 0 ? 1 : 0;
+		const rightActive = right.activeAgents > 0 ? 1 : 0;
+		if (leftActive !== rightActive) return rightActive - leftActive;
+		if (left.kind !== right.kind) return left.kind === 'worktree' ? -1 : 1;
+		const branchDifference = (left.branch ?? '').localeCompare(right.branch ?? '');
+		if (branchDifference !== 0) return branchDifference;
+		return left.path.localeCompare(right.path);
+	});
+
+	const truncated = snapshot.truncated;
+	const dirtyCount = items.filter((item) => item.dirty).length;
+	const conflictedCount = items.filter((item) => item.hasConflicts || item.conflicted > 0).length;
+	const activeCount = items.filter((item) => item.activeAgents > 0).length;
+	return {
+		items,
+		availability: truncated ? 'partial' : items.length === 0 ? 'empty' : 'available',
+		loading: projectsSource.loading,
+		error: projectsSource.error,
+		detail:
+			items.length === 0
+				? truncated
+					? 'No project or worktree branches shown; discovery was truncated.'
+					: 'No projects or worktrees discovered.'
+				: `${items.length} ${items.length === 1 ? 'branch' : 'branches'} · ${dirtyCount} dirty · ${activeCount} active${conflictedCount > 0 ? ` · ${conflictedCount} conflicted` : ''}${truncated ? ' (partial)' : ''}`,
+		truncated,
+		provenance: snapshot.environment
+	};
+}
+
 function buildActiveAgentsList(
 	source: SourceState<AgentsStatusResponse>
 ): ListState<ActiveAgentItem> & { monitoring: AgentMonitoringStatus } {
@@ -1017,7 +1324,12 @@ function buildActiveAgentsList(
 
 	const items: ActiveAgentItem[] = [];
 	for (const agent of snapshot.agents) {
-		if (agent.state !== 'working' && agent.state !== 'waiting' && agent.state !== 'idle') {
+		if (
+			agent.state !== 'working' &&
+			agent.state !== 'waiting' &&
+			agent.state !== 'idle' &&
+			agent.state !== 'stale'
+		) {
 			continue;
 		}
 		items.push({
@@ -1033,6 +1345,22 @@ function buildActiveAgentsList(
 			branch: agent.workspace.branch
 		});
 	}
+	const stateRank: Record<AgentState, number> = {
+		working: 0,
+		waiting: 1,
+		idle: 2,
+		stale: 3,
+		completed: 4,
+		error: 5,
+		unknown: 6
+	};
+	items.sort((left, right) => {
+		const rank = stateRank[left.state] - stateRank[right.state];
+		if (rank !== 0) return rank;
+		const branch = (left.branch ?? '').localeCompare(right.branch ?? '');
+		if (branch !== 0) return branch;
+		return left.workspacePath.localeCompare(right.workspacePath);
+	});
 
 	const truncated = snapshot.truncated;
 	return {
@@ -1052,11 +1380,6 @@ function buildActiveAgentsList(
 	};
 }
 
-function clampPercent(value: number): number {
-	if (!Number.isFinite(value)) return 0;
-	return Math.min(100, Math.max(0, Math.round(value)));
-}
-
 function buildOpenSpecList(
 	source: SourceState<OpenSpecStatusResponse>
 ): ListState<OpenSpecChangeItem> {
@@ -1070,26 +1393,14 @@ function buildOpenSpecList(
 		);
 	}
 
-	const items: OpenSpecChangeItem[] = activeOpenSpecChanges(source).map((change) => ({
-		name: change.name,
-		state: change.state,
-		completedTasks: change.completed_tasks,
-		totalTasks: change.total_tasks,
-		progressPercent: clampPercent(change.progress_percent),
-		projectName: change.workspace.project_name,
-		projectPath: change.workspace.project_path,
-		workspacePath: change.workspace.workspace_path,
-		workspaceKind: change.workspace.workspace_kind,
-		branch: change.workspace.branch,
-		detachedHead: change.workspace.detached_head
-	}));
-	items.sort((left, right) => {
-		const leftComplete = left.state === 'tasks_complete' ? 1 : 0;
-		const rightComplete = right.state === 'tasks_complete' ? 1 : 0;
-		return leftComplete - rightComplete;
-	});
-
+	const active = activeOpenSpecChanges(source);
+	const items = groupOpenSpecChanges(active);
+	const uniqueWorkspaces = new Set(active.map((change) => change.workspace.workspace_path)).size;
 	const truncated = snapshot.truncated;
+	const occurrenceDetail =
+		active.length > 1 || uniqueWorkspaces > 1
+			? ` · ${active.length} ${active.length === 1 ? 'occurrence' : 'occurrences'} across ${uniqueWorkspaces} ${uniqueWorkspaces === 1 ? 'workspace' : 'workspaces'}`
+			: '';
 	return {
 		items,
 		availability: truncated ? 'partial' : items.length === 0 ? 'empty' : 'available',
@@ -1100,7 +1411,7 @@ function buildOpenSpecList(
 				? truncated
 					? 'No active OpenSpec changes shown; results were truncated.'
 					: 'No active OpenSpec changes.'
-				: `${items.length} active ${items.length === 1 ? 'change' : 'changes'}${truncated ? ' (partial)' : ''}`,
+				: `${items.length} active ${items.length === 1 ? 'change' : 'changes'}${occurrenceDetail}${truncated ? ' (partial)' : ''}`,
 		truncated,
 		provenance: snapshot.environment
 	};
@@ -1194,6 +1505,90 @@ function buildSystemInfrastructure(
 	};
 }
 
+function buildServiceHealth(
+	sources: SourceStatus[],
+	backend: BackendStatus,
+	containers: ContainerSummary
+): ServiceHealthView {
+	const backendItem: ServiceHealthItem = {
+		key: 'backend',
+		label: 'Backend API',
+		availability: backend.availability,
+		statusLabel: backend.label,
+		detail:
+			backend.state === 'connected'
+				? 'Health endpoint reports ok.'
+				: backend.state === 'checking'
+					? 'Health check pending.'
+					: 'Health endpoint unavailable.',
+		href: null
+	};
+
+	const withStatus = sources.filter((source) => source.hasStatus);
+	const disconnected = withStatus.filter((source) => source.connected === false);
+	const stale = withStatus.filter((source) => source.freshness === 'stale');
+	const missing = sources.filter((source) => !source.hasSnapshot);
+	let collectorAvailability: AvailabilityKind = 'available';
+	let collectorLabel = 'Connected';
+	let collectorDetail = `${withStatus.length} collector ${withStatus.length === 1 ? 'domain' : 'domains'} reported.`;
+	if (withStatus.length === 0) {
+		collectorAvailability = 'unavailable';
+		collectorLabel = 'Unknown';
+		collectorDetail = 'No collector status has been received.';
+	} else if (disconnected.length > 0) {
+		collectorAvailability = 'unavailable';
+		collectorLabel = 'Disconnected';
+		collectorDetail = `${disconnected.map((source) => source.label).join(', ')} disconnected.`;
+	} else if (stale.length > 0) {
+		collectorAvailability = 'stale';
+		collectorLabel = 'Stale';
+		collectorDetail = `${stale.map((source) => source.label).join(', ')} stale.`;
+	} else if (missing.length > 0) {
+		collectorAvailability = 'unavailable';
+		collectorLabel = 'Partial';
+		collectorDetail = `${missing.map((source) => source.label).join(', ')} have no snapshot.`;
+	}
+
+	const dockerStatus = containers.dockerStatus;
+	const dockerLabel =
+		dockerStatus === 'disabled'
+			? 'Disabled'
+			: dockerStatus === 'unsupported'
+				? 'Unsupported'
+				: dockerStatus === 'unavailable'
+					? 'Unavailable'
+					: dockerStatus === 'available'
+						? containers.availability === 'partial'
+							? 'Available (partial)'
+							: containers.availability === 'stale'
+								? 'Available (stale)'
+								: 'Available'
+						: 'Unknown';
+	const dockerItem: ServiceHealthItem = {
+		key: 'docker',
+		label: 'Docker',
+		availability: containers.availability,
+		statusLabel: dockerLabel,
+		detail: containers.detail,
+		href: DASHBOARD_LINKS.containers
+	};
+
+	return {
+		items: [
+			backendItem,
+			{
+				key: 'collector',
+				label: 'Collector',
+				availability: collectorAvailability,
+				statusLabel: collectorLabel,
+				detail: collectorDetail,
+				href: null
+			},
+			dockerItem
+		]
+	};
+}
+
 function buildBackendStatus(state: HealthState): BackendStatus {
 	switch (state) {
 		case 'connected':
@@ -1255,7 +1650,8 @@ function collectStaleAgents(
 
 function collectUnhealthyContainers(
 	source: SourceState<ContainersStatusResponse>,
-	items: AttentionItem[]
+	items: AttentionItem[],
+	informational: AttentionItem[]
 ): void {
 	const snapshot = source.status?.snapshot ?? null;
 	if (snapshot === null) {
@@ -1296,13 +1692,26 @@ function collectUnhealthyContainers(
 	}
 	if (snapshot.docker.status !== 'available') {
 		const reason = snapshot.docker.reason ? `: ${snapshot.docker.reason}` : '.';
-		items.push({
-			kind: 'container_health_unavailable',
-			severity: 'warning',
-			title: 'Container health cannot be evaluated',
-			detail: `Docker is ${snapshot.docker.status}${reason}`,
-			href: DASHBOARD_LINKS.containers
-		});
+		if (snapshot.docker.status === 'disabled' || snapshot.docker.status === 'unsupported') {
+			informational.push({
+				kind: 'container_health_unavailable',
+				severity: 'info',
+				title:
+					snapshot.docker.status === 'disabled'
+						? 'Docker monitoring disabled'
+						: 'Docker monitoring unsupported',
+				detail: `Docker is ${snapshot.docker.status}${reason}`,
+				href: DASHBOARD_LINKS.containers
+			});
+		} else {
+			items.push({
+				kind: 'container_health_unavailable',
+				severity: 'warning',
+				title: 'Container health cannot be evaluated',
+				detail: `Docker is ${snapshot.docker.status}${reason}`,
+				href: DASHBOARD_LINKS.containers
+			});
+		}
 		return;
 	}
 
@@ -1329,6 +1738,7 @@ function collectUnhealthyContainers(
 
 function buildAttention(input: DashboardInput, sources: SourceStatus[]): AttentionView {
 	const items: AttentionItem[] = [];
+	const informational: AttentionItem[] = [];
 
 	if (input.healthState === 'unavailable') {
 		items.push({
@@ -1392,9 +1802,9 @@ function buildAttention(input: DashboardInput, sources: SourceStatus[]): Attenti
 			source.workspaceState !== 'legacy'
 		) {
 			if (source.workspaceState === 'disabled') {
-				items.push({
+				informational.push({
 					kind: 'unavailable',
-					severity: 'warning',
+					severity: 'info',
 					title: `${source.label} workspace publisher disabled`,
 					detail:
 						'Workspace metadata bridge is not configured; published metadata is not being collected.',
@@ -1452,7 +1862,61 @@ function buildAttention(input: DashboardInput, sources: SourceStatus[]): Attenti
 
 	collectConflicts(input.projects.status, items);
 	collectStaleAgents(input.agents.status, items);
-	collectUnhealthyContainers(input.containers, items);
+	collectUnhealthyContainers(input.containers, items, informational);
+
+	const agentSnapshot = input.agents.status?.snapshot;
+	const piBridge = agentSnapshot?.integrations.find(
+		(integration) => integration.kind === 'pi_project_status_bridge'
+	);
+	if (piBridge && (piBridge.status === 'disabled' || piBridge.status === 'unsupported')) {
+		informational.push({
+			kind: 'unavailable',
+			severity: 'info',
+			title:
+				piBridge.status === 'disabled'
+					? 'Agent monitoring disabled'
+					: 'Agent monitoring unsupported',
+			detail: 'Pi agent lifecycle metadata is not being collected.',
+			href: DASHBOARD_LINKS.agents
+		});
+	}
+
+	if (input.tasks?.featureError) {
+		const disabled = input.tasks.featureError.code === 'tasks_disabled';
+		const target = disabled ? informational : items;
+		target.push({
+			kind: 'task_error',
+			severity: disabled ? 'info' : 'warning',
+			title: disabled ? 'Task management disabled' : 'Tasks unavailable',
+			detail: input.tasks.featureError.message,
+			href: DASHBOARD_LINKS.tasks
+		});
+	} else if (input.tasks?.error) {
+		items.push({
+			kind: 'task_error',
+			severity: 'destructive',
+			title: 'Tasks request failed',
+			detail: input.tasks.error,
+			href: DASHBOARD_LINKS.tasks
+		});
+	}
+	if (input.aiUsage?.error) {
+		items.push({
+			kind: 'ai_usage_error',
+			severity: 'destructive',
+			title: 'AI usage request failed',
+			detail: input.aiUsage.error,
+			href: DASHBOARD_LINKS.aiUsage
+		});
+	} else if (input.aiUsage?.status?.metadata.availability === 'disabled') {
+		informational.push({
+			kind: 'ai_usage_error',
+			severity: 'info',
+			title: 'AI usage disabled',
+			detail: 'AI usage monitoring is disabled by opt-in configuration.',
+			href: DASHBOARD_LINKS.aiUsage
+		});
+	}
 
 	const complete =
 		input.healthState === 'connected' &&
@@ -1470,9 +1934,10 @@ function buildAttention(input: DashboardInput, sources: SourceStatus[]): Attenti
 					source.workspaceState === 'empty' ||
 					source.workspaceState === 'legacy')
 		) &&
-		items.length === 0;
+		items.length === 0 &&
+		informational.length === 0;
 
-	return { items, complete };
+	return { items, informational, complete };
 }
 
 function buildProvenance(input: DashboardInput): ProvenanceView {
@@ -1501,7 +1966,7 @@ export function environmentLabelFor(environment: CollectionEnvironment | null): 
 	return environment ? environmentLabel(environment) : null;
 }
 
-export function buildDashboardView(input: DashboardInput): DashboardView {
+export function buildDashboardView(input: DashboardInput, now: Date = new Date()): DashboardView {
 	const system = buildSystemInfrastructure(input.system);
 	const sources: SourceStatus[] = [
 		sourceStatus('system', input.system),
@@ -1515,14 +1980,20 @@ export function buildDashboardView(input: DashboardInput): DashboardView {
 	const agents = buildAgentSummary(input.agents);
 	const openspec = buildOpenSpecSummary(input.openspec);
 	const containers = buildContainerSummary(input.containers);
+	const dailyFocus = buildDailyFocus(input.tasks, now);
+	const aiUsage = buildAiUsageView(input.aiUsage, now.getTime());
 	const anyLoading =
 		system.loading ||
 		input.containers.loading ||
 		input.projects.loading ||
 		input.agents.loading ||
-		input.openspec.loading;
+		input.openspec.loading ||
+		(input.tasks?.loading ?? false) ||
+		(input.aiUsage?.loading ?? false);
 	return {
 		backend,
+		dailyFocus,
+		aiUsage,
 		summary: {
 			projects,
 			agents,
@@ -1532,13 +2003,15 @@ export function buildDashboardView(input: DashboardInput): DashboardView {
 		},
 		activeDevelopment: {
 			dirty: buildDirtyList(input.projects),
+			branches: buildBranchesList(input.projects, input.agents),
 			agents: buildActiveAgentsList(input.agents),
 			openspec: buildOpenSpecList(input.openspec)
 		},
 		infrastructure: {
 			system,
 			sources,
-			backend
+			backend,
+			serviceHealth: buildServiceHealth(sources, backend, containers)
 		},
 		attention: buildAttention(input, sources),
 		provenance: buildProvenance(input),

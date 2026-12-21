@@ -2,6 +2,7 @@ import { SvelteDate } from 'svelte/reactivity';
 import { PUBLIC_API_BASE_URL } from '$app/env/public';
 import {
 	buildAiUsageQueryString,
+	defaultAiUsageQuery,
 	parseAiUsageResponse,
 	type AiUsageQueryParams,
 	type AiUsageStatusResponse
@@ -20,27 +21,19 @@ export class AiUsageStore {
 	error = $state<string | null>(null);
 	loading = $state(true);
 	lastUpdatedAt = $state<Date | null>(null);
-	query = $state<AiUsageQueryParams>({
-		period: 'daily',
-		from: '',
-		to: '',
-		provider: '',
-		model: '',
-		project: '',
-		worktree: '',
-		session: ''
-	});
+	query = $state<AiUsageQueryParams>(defaultAiUsageQuery());
 	#timer: ReturnType<typeof setInterval> | undefined;
 	#inFlight = false;
+	#queryOverride: AiUsageQueryParams | undefined;
 
-	async refresh(): Promise<void> {
+	async refresh(queryOverride?: AiUsageQueryParams): Promise<void> {
 		if (this.#inFlight) return;
 		this.#inFlight = true;
 		this.loading = true;
 		const controller = new AbortController();
 		const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
 		try {
-			const queryString = buildAiUsageQueryString(this.query);
+			const queryString = buildAiUsageQueryString(queryOverride ?? this.query);
 			const response = await fetch(
 				`${apiBaseUrl()}/api/ai-usage${queryString.length > 0 ? `?${queryString}` : ''}`,
 				{
@@ -74,16 +67,18 @@ export class AiUsageStore {
 		this.query = { ...this.query, ...patch };
 		void this.refresh();
 	}
-	start(): void {
+	start(queryOverride?: AiUsageQueryParams): void {
 		if (this.#timer !== undefined) return;
-		void this.refresh();
-		this.#timer = setInterval(() => void this.refresh(), POLL_INTERVAL_MS);
+		this.#queryOverride = queryOverride;
+		void this.refresh(queryOverride);
+		this.#timer = setInterval(() => void this.refresh(this.#queryOverride), POLL_INTERVAL_MS);
 	}
 	stop(): void {
 		if (this.#timer !== undefined) {
 			clearInterval(this.#timer);
 			this.#timer = undefined;
 		}
+		this.#queryOverride = undefined;
 	}
 }
 export const aiUsage = new AiUsageStore();
