@@ -718,6 +718,142 @@ describe("production packaging and compatibility", () => {
   });
 });
 
+describe("root compatibility self-check identity", () => {
+  const currentUser = run("id", ["-un"]).stdout.trim() || os.userInfo().username;
+  const currentUid = process.getuid?.() ?? 0;
+  const currentGid = process.getgid?.() ?? 0;
+
+  function makeFakeRootCompat(root: string, options: { runuser?: boolean } = {}) {
+    const bin = path.join(root, "compat-root-bin");
+    const log = path.join(root, "compat-root.log");
+    fs.mkdirSync(bin, { recursive: true });
+    const write = (name: string, body: string) => {
+      const file = path.join(bin, name);
+      fs.writeFileSync(file, body);
+      fs.chmodSync(file, 0o755);
+    };
+    write(
+      "id",
+      `#!/usr/bin/env bash
+set -euo pipefail
+if [[ "\${1:-}" == "-u" ]]; then
+  if [[ $# -eq 1 ]]; then echo 0; exit 0; fi
+  target="\${@: -1}"
+  case "$target" in
+    root) echo 0 ;;
+    nobody) echo 65534 ;;
+    "${currentUser}") echo ${currentUid} ;;
+    *) exec /usr/bin/id "$@" ;;
+  esac
+  exit 0
+fi
+if [[ "\${1:-}" == "-g" && $# -ge 2 && "\${@: -1}" == "${currentUser}" ]]; then
+  echo ${currentGid}
+  exit 0
+fi
+exec /usr/bin/id "$@"
+`
+    );
+    if (options.runuser !== false) {
+      write(
+        "runuser",
+        `#!/usr/bin/env bash
+set -euo pipefail
+user=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -u) user="\${2:-}"; shift 2 ;;
+    --) shift; break ;;
+    *) shift ;;
+  esac
+done
+echo "runuser $user" >> "$FAKE_COMPAT_LOG"
+if [[ "$user" == "nobody" || "$user" == "root" || -z "$user" ]]; then
+  echo "simulated inability to run compatibility check as $user" >&2
+  exit 1
+fi
+exec "$@"
+`
+      );
+    }
+    write(
+      "setpriv",
+      `#!/usr/bin/env bash
+set -euo pipefail
+echo "setpriv $*" >> "$FAKE_COMPAT_LOG"
+while [[ $# -gt 0 ]]; do
+  if [[ "$1" == "--" ]]; then shift; break; fi
+  shift
+done
+exec "$@"
+`
+    );
+    return { bin, log };
+  }
+
+  function makePrivateBinary(root: string): string {
+    const privateDir = path.join(root, "private");
+    fs.mkdirSync(privateDir, { mode: 0o700 });
+    const binary = path.join(privateDir, "moto-dev-center-api");
+    fs.copyFileSync(compatibleStub(), binary);
+    fs.chmodSync(binary, 0o755);
+    return binary;
+  }
+
+  test("runs root self-check as the invoking unprivileged user for private artifacts", () => {
+    const root = makeTemp("compat-root-sudo");
+    const binary = makePrivateBinary(root);
+    const fake = makeFakeRootCompat(root);
+    const result = runScript("check-binary-compat.sh", [binary], {
+      PATH: `${fake.bin}:${process.env.PATH ?? ""}`,
+      FAKE_COMPAT_LOG: fake.log,
+      SUDO_USER: currentUser,
+      SUDO_UID: String(currentUid),
+      SUDO_GID: String(currentGid),
+    });
+    expect(result.code, `${result.stdout}\n${result.stderr}`).toBe(0);
+    expect(result.stdout).toContain("compatible:");
+    const log = fs.readFileSync(fake.log, "utf8");
+    expect(log).toContain(`runuser ${currentUser}`);
+    expect(log).not.toContain("runuser nobody");
+  }, 30000);
+
+  test("falls back to the artifact owner rather than nobody when no sudo user is set", () => {
+    const root = makeTemp("compat-root-owner");
+    const binary = makePrivateBinary(root);
+    const fake = makeFakeRootCompat(root);
+    const result = runScript("check-binary-compat.sh", [binary], {
+      PATH: `${fake.bin}:${process.env.PATH ?? ""}`,
+      FAKE_COMPAT_LOG: fake.log,
+      SUDO_USER: "",
+      SUDO_UID: "",
+      SUDO_GID: "",
+    });
+    expect(result.code, `${result.stdout}\n${result.stderr}`).toBe(0);
+    const log = fs.readFileSync(fake.log, "utf8");
+    expect(log).toContain(`runuser ${currentUser}`);
+    expect(log).not.toContain("runuser nobody");
+  }, 30000);
+
+  test("setpriv fallback uses the selected unprivileged uid and group, not hardcoded nobody", () => {
+    const root = makeTemp("compat-root-setpriv");
+    const binary = makePrivateBinary(root);
+    const fake = makeFakeRootCompat(root, { runuser: false });
+    const result = runScript("check-binary-compat.sh", [binary], {
+      PATH: `${fake.bin}:/usr/bin:/bin`,
+      FAKE_COMPAT_LOG: fake.log,
+      SUDO_USER: currentUser,
+      SUDO_UID: String(currentUid),
+      SUDO_GID: String(currentGid),
+    });
+    expect(result.code, `${result.stdout}\n${result.stderr}`).toBe(0);
+    const log = fs.readFileSync(fake.log, "utf8");
+    expect(log).toContain(`--reuid=${currentUid}`);
+    expect(log).toContain(`--regid=${currentGid}`);
+    expect(log).not.toContain("--reuid=65534");
+  }, 30000);
+});
+
 describe("system-monitoring-only initial config and explicit opt-in", () => {
   test("initial install leaves project roots and Pi bridge unconfigured", () => {
     const root = makeTemp("initial-system-only");
@@ -6366,4 +6502,81 @@ exit 0
       expect(state.snapshot()).toEqual(before);
     }
   }, 30000);
+  test("root stage dry-run validates private packaged artifacts under the invoking unprivileged user", () => {
+    const root = makeTemp("stage-compat-root");
+    const admin = makeFakeAdmin(root);
+    const state = makeProductionState(root);
+    const artifact = makeStagingArtifact("compat-root");
+    const compatBin = path.join(root, "compat-root-bin");
+    const compatLog = path.join(root, "compat-root.log");
+    fs.mkdirSync(compatBin, { recursive: true });
+    const currentUser = run("id", ["-un"]).stdout.trim() || os.userInfo().username;
+    const currentUid = process.getuid?.() ?? 0;
+    const currentGid = process.getgid?.() ?? 0;
+    const write = (name: string, body: string) => {
+      const file = path.join(compatBin, name);
+      fs.writeFileSync(file, body);
+      fs.chmodSync(file, 0o755);
+    };
+    write(
+      "id",
+      `#!/usr/bin/env bash
+set -euo pipefail
+if [[ "\${1:-}" == "-u" ]]; then
+  if [[ $# -eq 1 ]]; then echo 0; exit 0; fi
+  target="\${@: -1}"
+  case "$target" in
+    root) echo 0 ;;
+    nobody) echo 65534 ;;
+    "${currentUser}") echo ${currentUid} ;;
+    *) exec /usr/bin/id "$@" ;;
+  esac
+  exit 0
+fi
+exec /usr/bin/id "$@"
+`
+    );
+    write(
+      "runuser",
+      `#!/usr/bin/env bash
+set -euo pipefail
+user=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -u) user="\${2:-}"; shift 2 ;;
+    --) shift; break ;;
+    *) shift ;;
+  esac
+done
+echo "runuser $user" >> "$FAKE_COMPAT_LOG"
+if [[ "$user" == "nobody" || "$user" == "root" || -z "$user" ]]; then
+  echo "simulated inability to run compatibility check as $user" >&2
+  exit 1
+fi
+exec "$@"
+`
+    );
+    const env = {
+      ...admin.env(root),
+      PATH: `${compatBin}:${admin.bin}:${process.env.PATH ?? ""}`,
+      FAKE_COMPAT_LOG: compatLog,
+      SUDO_USER: currentUser,
+      SUDO_UID: String(currentUid),
+      SUDO_GID: String(currentGid),
+    };
+    const before = state.snapshot();
+    const result = runScript(
+      "deploy-production.sh",
+      stageArgs(artifact.sourceRoot, artifact.releaseName, ["--dry-run"]),
+      env
+    );
+    expect(result.code, `${result.stdout}\n${result.stderr}`).toBe(0);
+    expect(result.stderr).not.toContain("compatibility failure");
+    expect(result.stdout).toContain("[dry-run]");
+    const log = fs.readFileSync(compatLog, "utf8");
+    expect(log).toContain(`runuser ${currentUser}`);
+    expect(log).not.toContain("runuser nobody");
+    expect(state.snapshot()).toEqual(before);
+  }, 30000);
+
 });
