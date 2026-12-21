@@ -47,7 +47,7 @@ DOCKER_PUBLISHER_ENV="$ETC_DIR/docker-publisher.env"
 UNIT_DOCKER_PUBLISHER="$SYSTEMD_DIR/moto-dev-center-docker-publisher.service"
 
 ACTION="${1:-}"
-[[ -n "$ACTION" ]] || { echo "usage: deploy-production.sh <package|validate|install|upgrade|status|verify|rollback|uninstall> [options]" >&2; exit 2; }
+[[ -n "$ACTION" ]] || { echo "usage: deploy-production.sh <package|validate|stage|install|upgrade|status|verify|rollback|uninstall|configure> [options]" >&2; exit 2; }
 shift || true
 
 DRY_RUN=0
@@ -89,6 +89,10 @@ ACCEPT_EFFECTIVE_READ_RISK=0
 SOURCE_ROOT=""
 SOURCE_ROOT_SET=0
 STAGING_ROOT=""
+STAGE_TX_ACTIVE=0
+STAGE_TX_CREATED_DEPLOY_ROOT=0
+STAGE_TX_CREATED_RELEASES_DIR=0
+STAGE_TX_PUBLISHED_DIR=""
 INSTALL_TX_ACTIVE=0
 TX_CURRENT_EXISTED=0
 TX_PREVIOUS_CURRENT=""
@@ -164,6 +168,7 @@ usage() {
 usage: deploy-production.sh <action> [options]
 Actions:
   validate   Validate release, loopback/static config, socket and Docker policy
+  stage      Validate and atomically stage an inactive release without activation
   install    Install release, accounts, runtime directory, units, env files
   upgrade    Validate and atomically switch to a new release, then restart
   status     Read-only deployment status summary
@@ -173,7 +178,7 @@ Actions:
   configure  Explicit later opt-in/clear for project roots or Pi bridge
 Options:
   --release NAME|DIR   release to validate/install/upgrade/rollback
-  --source-root DIR    for install: packaged deployment root (with releases/<name>)
+  --source-root DIR    for stage/install/upgrade: packaged deployment root (with releases/<name>)
   --dry-run            print planned changes without modifying host
   --no-start           install/activate files without starting services
   --artifact-only      validate packaged release artifacts only (with --source-root; no production env access)
@@ -255,8 +260,22 @@ run_or_print() {
 }
 
 cleanup_staging() {
-  if [[ -n "${STAGING_ROOT:-}" && -d "$STAGING_ROOT" && "$STAGING_ROOT" == "$DEPLOY_ROOT/releases/.staging."* ]]; then
-    rm -rf -- "$STAGING_ROOT"
+  if [[ -n "${STAGING_ROOT:-}" && -d "$STAGING_ROOT" && ! -L "$STAGING_ROOT" && "$STAGING_ROOT" == "$DEPLOY_ROOT/releases/.staging."* ]]; then
+    rm -rf -- "$STAGING_ROOT" || true
+  fi
+  if [[ "${STAGE_TX_ACTIVE:-0}" -eq 1 ]]; then
+    if [[ -n "${STAGE_TX_PUBLISHED_DIR:-}" && -d "$STAGE_TX_PUBLISHED_DIR" && ! -L "$STAGE_TX_PUBLISHED_DIR" && "$STAGE_TX_PUBLISHED_DIR" == "$DEPLOY_ROOT/releases/"* ]]; then
+      rm -rf -- "$STAGE_TX_PUBLISHED_DIR" || true
+    fi
+    if [[ "${STAGE_TX_CREATED_RELEASES_DIR:-0}" -eq 1 && -d "$DEPLOY_ROOT/releases" && ! -L "$DEPLOY_ROOT/releases" ]]; then
+      rmdir "$DEPLOY_ROOT/releases" >/dev/null 2>&1 || true
+    fi
+    if [[ "${STAGE_TX_CREATED_DEPLOY_ROOT:-0}" -eq 1 && -d "$DEPLOY_ROOT" && ! -L "$DEPLOY_ROOT" ]]; then
+      rmdir "$DEPLOY_ROOT" >/dev/null 2>&1 || true
+    fi
+    STAGE_TX_CREATED_DEPLOY_ROOT=0
+    STAGE_TX_CREATED_RELEASES_DIR=0
+    STAGE_TX_PUBLISHED_DIR=""
   fi
 }
 
@@ -1163,6 +1182,36 @@ env_value() {
   grep -E "^${key}=" <<<"$content" | tail -n1 | cut -d= -f2- || true
 }
 
+validate_release_name() {
+  local name="$1"
+  [[ -n "$name" && "$name" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*$ ]] || fail "invalid release name: ${name:-empty}"
+  [[ "$name" != "." && "$name" != ".." && "$name" != *".."* ]] || fail "release name must not contain traversal or hidden path segments: $name"
+}
+
+validate_release_tree_permissions() {
+  local release_dir="$1" label="$2"
+  [[ -d "$release_dir" && ! -L "$release_dir" ]] || fail "$label must be a real directory: $release_dir"
+  if [[ -n "$(find "$release_dir" -type l -print -quit)" ]]; then
+    fail "$label must not contain symlinks: $release_dir"
+  fi
+  if [[ -n "$(find "$release_dir" ! -type d ! -type f -print -quit)" ]]; then
+    fail "$label must contain only regular files and directories: $release_dir"
+  fi
+  if [[ -n "$(find "$release_dir" -perm /022 -print -quit)" ]]; then
+    fail "$label must not contain group/world-writable entries: $release_dir"
+  fi
+}
+
+validate_release_manifest() {
+  local release_dir="$1" manifest="$release_dir/release.json" key
+  [[ -f "$manifest" && ! -L "$manifest" ]] || fail "release manifest missing, not regular, or symlinked: $manifest"
+  grep -Eq '"name"[[:space:]]*:[[:space:]]*"moto-dev-center"' "$manifest" || fail "release manifest name must be moto-dev-center"
+  for key in version git_commit release; do
+    grep -Eq "\"${key}\"[[:space:]]*:[[:space:]]*\"[^\"]+\"" "$manifest" || fail "release manifest missing non-empty $key"
+  done
+  grep -Eq '"compatibility_verified"[[:space:]]*:[[:space:]]*true' "$manifest" || fail "release manifest lacks compatibility verification"
+}
+
 validate_release_structure() {
   local release_dir="$1" allow_legacy="${2:-0}"
   [[ -d "$release_dir" ]] || fail "release directory missing: $release_dir"
@@ -1171,10 +1220,10 @@ validate_release_structure() {
     fail "release must not contain symlinks: $release_dir"
   fi
   [[ -f "$release_dir/release.json" ]] || fail "release.json missing: $release_dir"
+  validate_release_manifest "$release_dir"
   [[ -f "$release_dir/SHA256SUMS" ]] || fail "SHA256SUMS missing: $release_dir"
   awk 'NF != 2 { exit 1 } { p=$2; if (p ~ /^\// || p ~ /(^|\/)\.\.($|\/)/) exit 1; if (!(p == "release.json" || p == "README.md" || p ~ /^(bin|share)\//)) exit 1 }' "$release_dir/SHA256SUMS" || fail "SHA256SUMS contains an unsafe path"
   (cd "$release_dir" && sha256sum -c --status SHA256SUMS) || fail "release checksum verification failed: $release_dir"
-  grep -q '"compatibility_verified": true' "$release_dir/release.json" || fail "release manifest lacks compatibility verification"
   [[ -x "$release_dir/bin/moto-dev-center-api" ]] || fail "missing executable API binary"
   [[ -x "$release_dir/bin/moto-collector" ]] || fail "missing executable collector binary"
   if [[ "$allow_legacy" -ne 1 ]]; then
@@ -1303,7 +1352,7 @@ resolve_source_release() {
   [[ -d "$releases" && ! -L "$releases" ]] || fail "source root has no releases directory: $source_root"
   if [[ -n "$RELEASE_ARG" ]]; then
     name="$RELEASE_ARG"
-    [[ "$name" =~ ^[A-Za-z0-9._-]+$ ]] || fail "--release must be a plain release name with --source-root: $RELEASE_ARG"
+    validate_release_name "$name"
   else
     local names=()
     while IFS= read -r line; do [[ -n "$line" ]] && names+=("$line"); done < <(
@@ -1311,37 +1360,54 @@ resolve_source_release() {
     )
     [[ ${#names[@]} -eq 1 ]] || fail "source root must contain exactly one release or specify --release"
     name="${names[0]}"
+    validate_release_name "$name"
   fi
   candidate="$releases/$name"
   [[ -d "$candidate" && ! -L "$candidate" ]] || fail "source release not found or symlinked: $candidate"
   candidate="$(readlink -f -- "$candidate")"
-  [[ "$candidate" == "$releases/"* ]] || fail "source release escapes releases directory: $name"
+  [[ "$candidate" == "$releases/"* && "$candidate" != "$releases" ]] || fail "source release escapes releases directory: $name"
   printf '%s\n' "$candidate"
 }
 
+stage_release_copy() {
+  local source_release="$1" dest_dir="$2" name staging
+  name="$(basename -- "$dest_dir")"
+  validate_release_name "$name"
+  [[ "$name" == "$(basename -- "$source_release")" ]] || fail "staged release name must match source release name: $name"
+  [[ ! -e "$dest_dir" && ! -L "$dest_dir" ]] || fail "release already installed at $dest_dir; refusing to overwrite existing release"
+  [[ -d "$DEPLOY_ROOT/releases" && ! -L "$DEPLOY_ROOT/releases" ]] || fail "releases directory must be a real directory: $DEPLOY_ROOT/releases"
+  validate_release_tree_permissions "$source_release" "source release"
+  validate_release_structure "$source_release"
+  local cmd
+  for cmd in mktemp cp find chmod chown mv; do
+    command -v "$cmd" >/dev/null 2>&1 || fail "host prerequisite command missing: $cmd"
+  done
+  staging="$(mktemp -d "$DEPLOY_ROOT/releases/.staging.XXXXXX")" || fail "failed to create staging directory"
+  chmod 0755 "$staging" || fail "failed to set staging directory permissions"
+  STAGING_ROOT="$staging"
+  cp -a "$source_release/." "$staging/" || fail "failed to copy source release into staging"
+  find "$staging" -type d -exec chmod 0755 {} + || fail "failed to set staged directory permissions"
+  find "$staging" -type f -exec chmod u=rwX,go=rX {} + || fail "failed to set staged file permissions"
+  chown -R 0:0 "$staging" || fail "failed to set staged ownership"
+  validate_release_tree_permissions "$staging" "staged release"
+  validate_release_dir "$staging"
+  if ! mv -T -n -- "$staging" "$dest_dir"; then
+    fail "failed to atomically publish staged release at $dest_dir"
+  fi
+  if [[ -e "$staging" || -L "$staging" ]]; then
+    fail "release already installed at $dest_dir; concurrent staging attempt refused"
+  fi
+  STAGING_ROOT=""
+  STAGED_RELEASE_DIR="$dest_dir"
+}
+
 stage_source_release() {
-  local source_release="$1" name dest_dir staging
+  local source_release="$1" name dest_dir
   name="$(basename -- "$source_release")"
   dest_dir="$DEPLOY_ROOT/releases/$name"
-  [[ ! -e "$dest_dir" && ! -L "$dest_dir" ]] || fail "release already installed at $dest_dir; use upgrade/rollback instead"
-  validate_release_structure "$source_release"
   install -d -m 0755 -o 0 -g 0 "$DEPLOY_ROOT" "$DEPLOY_ROOT/releases" "$ETC_DIR"
-  staging="$(mktemp -d "$DEPLOY_ROOT/releases/.staging.XXXXXX")"
-  chmod 0755 "$staging"
-  STAGING_ROOT="$staging"
-  cp -a "$source_release/." "$staging/"
-  find "$staging" -type d -exec chmod 0755 {} +
-  find "$staging" -type f -exec chmod go-w {} +
-  chown -R 0:0 "$staging"
-  if ! validate_release_dir "$staging"; then
-    rm -rf -- "$staging"
-    STAGING_ROOT=""
-    fail "staged release validation failed"
-  fi
-  mv "$staging" "$dest_dir"
-  STAGING_ROOT=""
+  stage_release_copy "$source_release" "$dest_dir"
   TX_NEW_RELEASE_DIR="$dest_dir"
-  STAGED_RELEASE_DIR="$dest_dir"
 }
 
 validate_production_task_origin() {
@@ -2813,6 +2879,49 @@ verify_production() {
     fail "production verification failed with $failures issue(s)"
   fi
   info "production verification passed"
+}
+
+do_stage() {
+  [[ "$SOURCE_ROOT_SET" -eq 1 ]] || fail "stage requires --source-root DIR"
+  [[ -n "$RELEASE_ARG" ]] || fail "stage requires --release NAME"
+  [[ "$ARTIFACT_ONLY" -eq 0 ]] || fail "--artifact-only is only valid with validate"
+  [[ "$NO_START" -eq 0 ]] || fail "--no-start is not supported by stage"
+  require_root
+  validate_deploy_paths
+  validate_release_name "$RELEASE_ARG"
+  local source_release source_name dest_dir
+  source_release="$(resolve_source_release "$SOURCE_ROOT")"
+  source_name="$(basename -- "$source_release")"
+  [[ "$source_name" == "$RELEASE_ARG" ]] || fail "source release name $source_name does not match --release $RELEASE_ARG"
+  [[ ! -L "$DEPLOY_ROOT" && ! -L "$DEPLOY_ROOT/releases" ]] || fail "deployment root and releases directory must not be symlinks"
+  dest_dir="$DEPLOY_ROOT/releases/$source_name"
+  [[ ! -e "$dest_dir" && ! -L "$dest_dir" ]] || fail "release already exists at $dest_dir; refusing to overwrite existing release"
+  validate_release_tree_permissions "$source_release" "source release"
+  validate_artifact_release "$source_release"
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    info "[dry-run] validate source release $source_name at $source_release (checksums, manifest, permissions, compatibility, required artifacts)"
+    info "[dry-run] copy into a transaction-owned root-owned staging directory under $DEPLOY_ROOT/releases and validate the staged copy before publish"
+    info "[dry-run] atomically publish inactive release at $dest_dir with no-overwrite protection; do not activate current release or modify services/accounts/configuration/credentials/databases"
+    return 0
+  fi
+  STAGE_TX_ACTIVE=1
+  if [[ ! -e "$DEPLOY_ROOT" && ! -L "$DEPLOY_ROOT" ]]; then
+    STAGE_TX_CREATED_DEPLOY_ROOT=1
+  fi
+  if [[ ! -e "$DEPLOY_ROOT/releases" && ! -L "$DEPLOY_ROOT/releases" ]]; then
+    STAGE_TX_CREATED_RELEASES_DIR=1
+  fi
+  install -d -m 0755 -o 0 -g 0 "$DEPLOY_ROOT/releases" || fail "failed to create deployment releases directory"
+  [[ -d "$DEPLOY_ROOT/releases" && ! -L "$DEPLOY_ROOT/releases" ]] || fail "releases directory must be a real directory: $DEPLOY_ROOT/releases"
+  stage_release_copy "$source_release" "$dest_dir"
+  STAGE_TX_PUBLISHED_DIR="$dest_dir"
+  validate_release_dir "$dest_dir"
+  STAGE_TX_ACTIVE=0
+  STAGE_TX_CREATED_DEPLOY_ROOT=0
+  STAGE_TX_CREATED_RELEASES_DIR=0
+  STAGE_TX_PUBLISHED_DIR=""
+  STAGED_RELEASE_DIR=""
+  info "inactive release staged: $(basename -- "$dest_dir") at $dest_dir; current release, services, accounts, configuration, credentials, and databases unchanged; not activated"
 }
 
 do_validate() {
@@ -4503,6 +4612,7 @@ do_uninstall() {
 
 case "$ACTION" in
   validate) do_validate ;;
+  stage) do_stage ;;
   install) do_install ;;
   upgrade) do_upgrade ;;
   status) status_summary ;;
