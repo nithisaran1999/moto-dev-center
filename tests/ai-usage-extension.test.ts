@@ -263,13 +263,14 @@ describe('AI usage capture from verified Pi events', () => {
 		const repo = makeChildDir(root, 'repo');
 		const workspace = makeChildDir(root, 'workspace');
 		const usageDir = makeChildDir(root, 'usage');
-		const previousUsage = process.env.MOTO_AI_USAGE_DIR;
-		const previousStatus = process.env.MOTO_AGENT_STATUS_DIR;
-		const previousProjectRoots = process.env.MOTO_PROJECT_ROOTS;
+		const inheritedMotoEnv = Object.fromEntries(
+			Object.entries(process.env).filter(([key]) => key.startsWith('MOTO_'))
+		);
 		const originalCwd = process.cwd();
 		try {
-			delete process.env.MOTO_AI_USAGE_DIR;
-			delete process.env.MOTO_AGENT_STATUS_DIR;
+			for (const key of Object.keys(process.env)) {
+				if (key.startsWith('MOTO_')) delete process.env[key];
+			}
 			const disabledHandlers = new Map<string, (event: unknown, ctx: unknown) => void>();
 			const disabledPi = {
 				on(event: string, handler: (event: unknown, ctx: unknown) => void) {
@@ -358,12 +359,12 @@ describe('AI usage capture from verified Pi events', () => {
 			// No lifecycle status file was created when status dir is unset.
 			expect(fs.readdirSync(root).filter((name) => name.startsWith('usage-'))).toHaveLength(0);
 		} finally {
-			if (previousUsage === undefined) delete process.env.MOTO_AI_USAGE_DIR;
-			else process.env.MOTO_AI_USAGE_DIR = previousUsage;
-			if (previousStatus === undefined) delete process.env.MOTO_AGENT_STATUS_DIR;
-			else process.env.MOTO_AGENT_STATUS_DIR = previousStatus;
-			if (previousProjectRoots === undefined) delete process.env.MOTO_PROJECT_ROOTS;
-			else process.env.MOTO_PROJECT_ROOTS = previousProjectRoots;
+			for (const key of Object.keys(process.env)) {
+				if (key.startsWith('MOTO_')) delete process.env[key];
+			}
+			for (const [key, value] of Object.entries(inheritedMotoEnv)) {
+				if (value !== undefined) process.env[key] = value;
+			}
 			expect(originalCwd).toBeDefined();
 		}
 	});

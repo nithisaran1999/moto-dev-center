@@ -14,10 +14,22 @@ function makeTemp(label: string): string {
   return dir;
 }
 
+function isolatedInheritedEnv(): Record<string, string | undefined> {
+  return Object.fromEntries(
+    Object.entries(process.env).filter(([key]) => !key.startsWith("MOTO_"))
+  );
+}
+
+function cleanEnv(env: Record<string, string | undefined>): Record<string, string> {
+  return Object.fromEntries(
+    Object.entries(env).filter((entry): entry is [string, string] => entry[1] !== undefined)
+  );
+}
+
 function run(command: string, args: string[], env: Record<string, string | undefined> = {}) {
   const result = Bun.spawnSync([command, ...args], {
     cwd: REPO_ROOT,
-    env: { ...process.env, ...env } as Record<string, string>,
+    env: cleanEnv({ ...isolatedInheritedEnv(), ...env }),
     stdout: "pipe",
     stderr: "pipe",
   });
@@ -102,7 +114,7 @@ function launcherEnv(
 ) {
   const fake = writeFakeDocker(root);
   const env: Record<string, string | undefined> = {
-    ...process.env,
+    ...isolatedInheritedEnv(),
     PATH: `${fake.bin}:${process.env.PATH ?? ""}`,
     FAKE_DOCKER_LOG: fake.log,
     MOTO_AI_USAGE_LOCAL_DIR: dir,
@@ -404,7 +416,7 @@ describe("opt-in DevContainer local AI usage configuration", () => {
     fs.chmodSync(fakePi, 0o755);
 
     const baseEnv: Record<string, string | undefined> = {
-      ...process.env,
+      ...isolatedInheritedEnv(),
       HOME: root,
       PATH: `${bin}:${process.env.PATH ?? ""}`,
       FAKE_PI_LOG: piLog,
@@ -496,7 +508,7 @@ describe("opt-in DevContainer local AI usage configuration", () => {
     });
 
     const baseEnv: Record<string, string | undefined> = {
-      ...process.env,
+      ...isolatedInheritedEnv(),
       PATH: `${sshDir}:${process.env.PATH ?? ""}`,
       PI_SHARED_DIR: sharedDir,
       SSH_AUTH_SOCK: sshSocket,
@@ -507,7 +519,7 @@ describe("opt-in DevContainer local AI usage configuration", () => {
       if (extra.MOTO_AI_USAGE_GROUP === undefined) delete env.MOTO_AI_USAGE_GROUP;
       const result = Bun.spawnSync(["/usr/bin/env", "bash", path.join(SCRIPTS, "workspace-verify.sh")], {
         cwd: repo,
-        env: env as Record<string, string>,
+        env: cleanEnv(env),
         stdout: "pipe",
         stderr: "pipe",
       });
