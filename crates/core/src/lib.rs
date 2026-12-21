@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod ai_usage;
 pub mod collector;
+pub mod lifecycle;
 pub mod tasks;
 pub mod workspace;
 
@@ -44,6 +45,17 @@ pub use collector::{
     ProjectsStatusResponse, ProtocolErrorCode, ProtocolMethod, ProtocolRequest, ProtocolResponse,
     ProtocolResult, RemoteInfo, RemoteProvider, SharedServiceKind, SnapshotFreshness, SwapUsage,
     SystemSnapshot, SystemStatusResponse, WorkingTreeStatus, sanitize_docker_reason,
+};
+pub use lifecycle::{
+    AgentCleanupImpact, AgentLifecycleAssessment, CleanupReadiness, CleanupReadinessState,
+    DEFAULT_LIFECYCLE_ABANDONED_AFTER_SECS, DEFAULT_LIFECYCLE_ACTIVE_WINDOW_SECS,
+    IntegrationBranchSource, LifecycleAgentContext, LifecycleReason, LifecycleReasonCode,
+    LifecycleSourceContext, LifecycleTaskContext, LifecycleTaskRecord, LifecycleTaskReference,
+    LifecycleWorkspaceKind, MAX_LIFECYCLE_REASON_CHARS, MAX_LIFECYCLE_REF_CHARS,
+    MAX_LIFECYCLE_TASK_ASSOCIATIONS, MAX_LIFECYCLE_UNPUSHED_COMMITS, TaskContextAvailability,
+    WorkspaceLifecycleContext, WorkspaceLifecycleResponse, WorktreeActivityState, WorktreeGitState,
+    WorktreeLifecycle, WorktreeLifecycleAssessment, WorktreeMergeState, WorktreeUnpushedState,
+    bounded_reason, validate_reason, validate_ref_like,
 };
 pub use tasks::{
     AssociationResolution, AssociationResolutionState, CreateTaskRequest, EditTaskRequest,

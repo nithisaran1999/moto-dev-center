@@ -18,13 +18,13 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use moto_dev_center_core::{
     AssociationResolution, AssociationResolutionState, CreateTaskRequest, EditTaskRequest,
-    OpenSpecChangeRef, OpenSpecSnapshot, OpenSpecStatusResponse, ProjectDiscoverySnapshot,
-    ProjectsStatusResponse, RevisionRequest, SnapshotFreshness, TASK_DEFAULT_LIMIT,
-    TASK_MAX_BODY_BYTES, TASK_MAX_LIMIT, TASK_MAX_OFFSET, TASKS_ENABLED_ENV, TASKS_STATE_DIR_ENV,
-    TASKS_TRUSTED_ORIGIN_ENV, Task, TaskArchivedFilter, TaskAssociations, TaskListQuery,
-    TaskListResponse, TaskPriority, TaskSortField, TaskStatus, TaskView, TransitionTaskRequest,
-    normalize_description, normalize_origin, normalize_reference, normalize_search,
-    normalize_title, origin_header_matches, validate_due_date,
+    LifecycleTaskRecord, MAX_LIFECYCLE_TASK_ASSOCIATIONS, OpenSpecChangeRef, OpenSpecSnapshot,
+    OpenSpecStatusResponse, ProjectDiscoverySnapshot, ProjectsStatusResponse, RevisionRequest,
+    SnapshotFreshness, TASK_DEFAULT_LIMIT, TASK_MAX_BODY_BYTES, TASK_MAX_LIMIT, TASK_MAX_OFFSET,
+    TASKS_ENABLED_ENV, TASKS_STATE_DIR_ENV, TASKS_TRUSTED_ORIGIN_ENV, Task, TaskArchivedFilter,
+    TaskAssociations, TaskListQuery, TaskListResponse, TaskPriority, TaskSortField, TaskStatus,
+    TaskView, TransitionTaskRequest, normalize_description, normalize_origin, normalize_reference,
+    normalize_search, normalize_title, origin_header_matches, validate_due_date,
 };
 use serde::Serialize;
 
@@ -186,6 +186,31 @@ impl TaskService {
         }
     }
 
+    pub(crate) fn read_lifecycle_associations(
+        &self,
+    ) -> Result<LifecycleTaskData, LifecycleTaskError> {
+        match self.inner.as_ref() {
+            TaskServiceState::Disabled => Err(LifecycleTaskError::Disabled),
+            TaskServiceState::Unavailable { code, .. } => {
+                if *code == "task_storage_schema_incompatible" {
+                    Err(LifecycleTaskError::Incompatible)
+                } else {
+                    Err(LifecycleTaskError::Unavailable)
+                }
+            }
+            TaskServiceState::Ready { store, .. } => {
+                let store = store.clone();
+                match store.list_lifecycle_associations(MAX_LIFECYCLE_TASK_ASSOCIATIONS) {
+                    Ok((records, truncated)) => Ok(LifecycleTaskData { records, truncated }),
+                    Err(store::StoreError::SchemaIncompatible) => {
+                        Err(LifecycleTaskError::Incompatible)
+                    }
+                    Err(_) => Err(LifecycleTaskError::Unavailable),
+                }
+            }
+        }
+    }
+
     pub fn is_ready(&self) -> bool {
         matches!(self.inner.as_ref(), TaskServiceState::Ready { .. })
     }
@@ -197,6 +222,36 @@ impl TaskService {
             TaskServiceState::Ready { .. } => "enabled",
         }
     }
+}
+
+/// Read-only task lifecycle lookup error categories.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LifecycleTaskError {
+    Disabled,
+    Unavailable,
+    Incompatible,
+}
+
+impl LifecycleTaskError {
+    pub(crate) fn reason(self) -> &'static str {
+        match self {
+            Self::Disabled => {
+                "Task management is disabled by default; task associations cannot be verified"
+            }
+            Self::Unavailable => {
+                "Task storage is unavailable or failed validation; task associations cannot be verified"
+            }
+            Self::Incompatible => {
+                "Task storage schema is incompatible; task associations cannot be verified"
+            }
+        }
+    }
+}
+
+/// Read-only task association data for lifecycle assessment.
+pub(crate) struct LifecycleTaskData {
+    pub(crate) records: Vec<LifecycleTaskRecord>,
+    pub(crate) truncated: bool,
 }
 
 /// Structured task API error body.
@@ -1139,5 +1194,105 @@ fn hex_value(byte: u8) -> Option<u8> {
         b'a'..=b'f' => Some(byte - b'a' + 10),
         b'A'..=b'F' => Some(byte - b'A' + 10),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_task_tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "moto-lifecycle-task-service-{label}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        path
+    }
+
+    #[test]
+    fn disabled_and_misconfigured_task_services_never_open_storage() {
+        let root = temp_dir("disabled");
+        let missing = root.join("must-not-be-created");
+        let disabled = TaskService::from_config(&TasksConfig::from_values(
+            Some("false"),
+            Some(missing.to_str().unwrap()),
+            Some("http://localhost:5173"),
+        ));
+        assert!(matches!(
+            disabled.read_lifecycle_associations(),
+            Err(LifecycleTaskError::Disabled)
+        ));
+        assert!(!missing.exists());
+
+        let invalid = TaskService::from_config(&TasksConfig::from_values(
+            Some("true"),
+            Some(missing.to_str().unwrap()),
+            None,
+        ));
+        assert!(matches!(
+            invalid.read_lifecycle_associations(),
+            Err(LifecycleTaskError::Unavailable)
+        ));
+        assert!(!missing.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn unsafe_unavailable_and_newer_schema_task_storage_fail_closed() {
+        let unsafe_dir = temp_dir("unsafe");
+        fs::set_permissions(&unsafe_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let service = TaskService::from_config(&TasksConfig::from_values(
+            Some("true"),
+            unsafe_dir.to_str(),
+            Some("http://localhost:5173"),
+        ));
+        assert!(matches!(
+            service.read_lifecycle_associations(),
+            Err(LifecycleTaskError::Unavailable)
+        ));
+        assert!(!unsafe_dir.join("tasks.sqlite3").exists());
+        fs::remove_dir_all(unsafe_dir).unwrap();
+
+        let newer_dir = temp_dir("newer");
+        let database = newer_dir.join("tasks.sqlite3");
+        let connection = rusqlite::Connection::open(&database).unwrap();
+        connection
+            .execute_batch("PRAGMA user_version = 99;")
+            .unwrap();
+        drop(connection);
+        fs::set_permissions(&database, fs::Permissions::from_mode(0o600)).unwrap();
+        let before = fs::read(&database).unwrap();
+        let service = TaskService::from_config(&TasksConfig::from_values(
+            Some("true"),
+            newer_dir.to_str(),
+            Some("http://localhost:5173"),
+        ));
+        assert!(matches!(
+            service.read_lifecycle_associations(),
+            Err(LifecycleTaskError::Incompatible)
+        ));
+        assert_eq!(fs::read(&database).unwrap(), before);
+        fs::remove_dir_all(newer_dir).unwrap();
+    }
+
+    #[test]
+    fn ready_task_service_returns_bounded_association_context() {
+        let dir = temp_dir("ready");
+        let service = TaskService::from_config(&TasksConfig::from_values(
+            Some("true"),
+            dir.to_str(),
+            Some("http://localhost:5173"),
+        ));
+        let data = service
+            .read_lifecycle_associations()
+            .expect("ready service reads lifecycle associations");
+        assert!(data.records.is_empty());
+        assert!(!data.truncated);
+        fs::remove_dir_all(dir).unwrap();
     }
 }

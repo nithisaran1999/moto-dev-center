@@ -73,7 +73,8 @@ async fn main() {
         config.project_roots.clone(),
         config.gitlab_hosts.clone(),
         config.discovery_limits.clone(),
-    );
+    )
+    .with_integration_branches(config.integration_branches.clone());
     let agent_monitoring = AgentMonitoringConfig::new(
         config.agent_status_dir.clone(),
         config.agent_stale_after,

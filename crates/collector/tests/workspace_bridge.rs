@@ -10,10 +10,11 @@ use moto_dev_center_collector::{
     SystemConfig,
 };
 use moto_dev_center_core::{
-    AgentMonitoringSnapshot, CollectionEnvironment, DiscoveredProject, OpenSpecSnapshot,
-    ProjectDiscoverySnapshot, ProtocolResponse, ProtocolResult, RemoteInfo, RemoteProvider,
-    SnapshotFreshness, WorkingTreeStatus, WorkspaceDomainSnapshot, WorkspaceDomainStatus,
-    WorkspaceMetadataDomains, WorkspaceMetadataFile, WorkspaceMetadataSource,
+    AgentMonitoringSnapshot, CollectionEnvironment, DiscoveredProject, IntegrationBranchSource,
+    OpenSpecSnapshot, ProjectDiscoverySnapshot, ProjectWorktree, ProtocolResponse, ProtocolResult,
+    RemoteInfo, RemoteProvider, SnapshotFreshness, WorkingTreeStatus, WorkspaceDomainSnapshot,
+    WorkspaceDomainStatus, WorkspaceMetadataDomains, WorkspaceMetadataFile,
+    WorkspaceMetadataSource, WorktreeLifecycle, WorktreeMergeState, WorktreeUnpushedState,
 };
 use moto_dev_center_workspace::bridge::{
     BridgeAccess, SNAPSHOT_FILE_NAME, effective_uid, write_snapshot_atomic,
@@ -50,6 +51,23 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
+fn sample_lifecycle() -> WorktreeLifecycle {
+    WorktreeLifecycle {
+        integration_branch: Some("develop".to_owned()),
+        integration_branch_source: IntegrationBranchSource::WorkmuxBaseBranch,
+        integration_branch_reason: None,
+        merge_state: WorktreeMergeState::Merged,
+        merge_reason: None,
+        unpushed_state: WorktreeUnpushedState::Some,
+        unpushed_commits: Some(2),
+        unpushed_commits_truncated: false,
+        upstream_ref: Some("refs/remotes/origin/feature".to_owned()),
+        unpushed_reason: None,
+        last_observed_activity_unix_ms: Some(1_700_000_000_000),
+        activity_reason: None,
+    }
+}
+
 fn project_snapshot(collected_at: u64) -> ProjectDiscoverySnapshot {
     ProjectDiscoverySnapshot {
         collected_at_unix_ms: collected_at,
@@ -72,7 +90,21 @@ fn project_snapshot(collected_at: u64) -> ProjectDiscoverySnapshot {
                 provider: RemoteProvider::Github,
                 sanitized_url: Some("github.com/example/bridge-fixture".to_owned()),
             },
-            worktrees: Vec::new(),
+            worktrees: vec![ProjectWorktree {
+                path: "/home/moto/projects/bridge-fixture-worktree".to_owned(),
+                branch: Some("feature".to_owned()),
+                detached_head: false,
+                head_commit: Some("0123456789abcdef0123456789abcdef01234567".to_owned()),
+                working_tree: WorkingTreeStatus {
+                    clean: true,
+                    staged: 0,
+                    unstaged: 0,
+                    untracked: 0,
+                    conflicted: 0,
+                    has_conflicts: false,
+                },
+                lifecycle: Some(sample_lifecycle()),
+            }],
         }],
         truncated: false,
     }
@@ -309,4 +341,88 @@ async fn bridge_rejects_wrong_permissions_and_oversized_snapshot() {
     assert_eq!(status.freshness, SnapshotFreshness::Unavailable);
 
     let _ = BridgeAccess::default();
+}
+
+#[tokio::test]
+async fn bridge_accepts_legacy_and_extended_lifecycle_snapshots_and_rejects_malformed_fields() {
+    let dir = TempDir::new("lifecycle-validation");
+    let now = now_ms();
+    let uid = effective_uid();
+    let snapshot_path = dir.path().join(SNAPSHOT_FILE_NAME);
+    let extended = snapshot(now);
+    write_snapshot_atomic(dir.path(), &extended, None, uid).unwrap();
+
+    let response = call(
+        "get_projects",
+        Some(dir.path()),
+        &ProjectDiscoveryConfig::default(),
+    )
+    .await;
+    let ProtocolResult::Ok {
+        projects: Some(projects),
+        workspace_metadata: Some(status),
+        ..
+    } = response.result
+    else {
+        panic!("extended lifecycle snapshot should be accepted");
+    };
+    assert_eq!(status.source, WorkspaceMetadataSource::Bridge);
+    assert_eq!(projects.environment, CollectionEnvironment::Host);
+    assert_eq!(
+        projects.projects[0].worktrees[0].lifecycle,
+        Some(sample_lifecycle())
+    );
+
+    let mut legacy = serde_json::to_value(&extended).unwrap();
+    legacy["domains"]["projects"]["snapshot"]["projects"][0]["worktrees"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("lifecycle");
+    fs::write(&snapshot_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    fs::set_permissions(&snapshot_path, fs::Permissions::from_mode(0o600)).unwrap();
+    let response = call(
+        "get_projects",
+        Some(dir.path()),
+        &ProjectDiscoveryConfig::default(),
+    )
+    .await;
+    let ProtocolResult::Ok {
+        projects: Some(projects),
+        ..
+    } = response.result
+    else {
+        panic!("legacy schema-v1 lifecycle absence should be accepted");
+    };
+    assert!(projects.projects[0].worktrees[0].lifecycle.is_none());
+
+    for (field, value) in [
+        ("merge_state", serde_json::json!("not-a-state")),
+        ("unpushed_commits", serde_json::json!(501)),
+        ("integration_branch", serde_json::json!("bad branch")),
+        ("merge_reason", serde_json::json!("bad\nreason")),
+        ("last_observed_activity_unix_ms", serde_json::json!(0)),
+        ("unexpected_lifecycle_field", serde_json::json!(true)),
+    ] {
+        let mut malformed = serde_json::to_value(&extended).unwrap();
+        malformed["domains"]["projects"]["snapshot"]["projects"][0]["worktrees"][0]["lifecycle"]
+            [field] = value;
+        fs::write(&snapshot_path, serde_json::to_vec(&malformed).unwrap()).unwrap();
+        fs::set_permissions(&snapshot_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let response = call(
+            "get_projects",
+            Some(dir.path()),
+            &ProjectDiscoveryConfig::default(),
+        )
+        .await;
+        let ProtocolResult::Ok {
+            projects: None,
+            workspace_metadata: Some(status),
+            ..
+        } = response.result
+        else {
+            panic!("malformed lifecycle field {field} must fail closed");
+        };
+        assert_eq!(status.freshness, SnapshotFreshness::Unavailable);
+        assert!(status.error.is_some());
+    }
 }

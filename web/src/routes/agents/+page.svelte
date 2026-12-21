@@ -1,11 +1,16 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
+	import { page } from '$app/state';
+	import ArrowUpDown from '@lucide/svelte/icons/arrow-up-down';
 	import Bot from '@lucide/svelte/icons/bot';
+	import ChevronDown from '@lucide/svelte/icons/chevron-down';
+	import ChevronRight from '@lucide/svelte/icons/chevron-right';
 	import CircleX from '@lucide/svelte/icons/circle-x';
 	import FolderKanban from '@lucide/svelte/icons/folder-kanban';
 	import GitBranch from '@lucide/svelte/icons/git-branch';
 	import LoaderCircle from '@lucide/svelte/icons/loader-circle';
 	import RefreshCw from '@lucide/svelte/icons/refresh-cw';
+	import Search from '@lucide/svelte/icons/search';
 	import { Badge } from '#lib/components/ui/badge';
 	import { Button } from '#lib/components/ui/button';
 	import {
@@ -22,12 +27,37 @@
 		type AgentRecord,
 		type AgentState
 	} from '#lib/agents.svelte';
+	import { lifecycle } from '#lib/lifecycle.svelte';
+	import {
+		AGENT_LIFECYCLE_STATES,
+		defaultAgentFilters,
+		defaultAgentSort,
+		filterAgents,
+		lifecycleLabel,
+		parseAgentDeepLink,
+		searchAgents,
+		sortAgents,
+		summarizeAgents,
+		tasksHref,
+		worktreesHref,
+		type AgentAssociationFilter,
+		type AgentCleanupImpact,
+		type AgentFilters,
+		type AgentSort,
+		type AgentSortField
+	} from '#lib/lifecycle';
 	import {
 		workspaceDomainState,
 		workspaceStateLabel,
 		workspaceStateMessage,
 		workspaceUiState
 	} from '#lib/workspace-metadata';
+
+	let filters = $state<AgentFilters>(defaultAgentFilters());
+	let deepLinkInvalid = $state(false);
+	let searchQuery = $state('');
+	let sort = $state<AgentSort>(defaultAgentSort());
+	let expanded = $state<Record<string, boolean>>({});
 
 	const snapshot = $derived(agents.status?.snapshot ?? null);
 	const freshness = $derived(agents.status?.freshness ?? 'unavailable');
@@ -50,10 +80,84 @@
 	);
 	const workspaceMessage = $derived(workspaceStateMessage(workspaceState, workspace));
 	const agentsWorkspaceDomain = $derived(workspaceDomainState(workspace, 'agents'));
+	const lifecycleSnapshot = $derived(lifecycle.status);
+	const lifecycleAgents = $derived(lifecycleSnapshot?.agents ?? []);
+	const filteredLifecycleAgents = $derived(
+		sortAgents(searchAgents(filterAgents(lifecycleAgents, filters), searchQuery), sort)
+	);
+	const displayedAgents = $derived(lifecycleSnapshot ? filteredLifecycleAgents : agentList);
+	const agentSummary = $derived(summarizeAgents(lifecycleAgents));
+	const summaryItems = $derived(
+		lifecycleSnapshot
+			? [
+					{ label: 'Total', value: agentSummary.total },
+					{ label: 'Working', value: agentSummary.working },
+					{ label: 'Idle', value: agentSummary.idle },
+					{ label: 'Waiting', value: agentSummary.waiting },
+					{ label: 'Stale', value: agentSummary.stale },
+					{ label: 'Unknown', value: agentSummary.unknown },
+					{ label: 'Completed', value: agentSummary.completed },
+					{ label: 'Error', value: agentSummary.error },
+					{ label: 'Blocking cleanup', value: agentSummary.blocking },
+					{ label: 'Unassociated', value: agentSummary.unassociated }
+				]
+			: []
+	);
+	const allVisibleExpanded = $derived(
+		displayedAgents.length > 0 &&
+			displayedAgents.every((agent) => expanded[`${agent.agent_type}:${agent.session_id}`] === true)
+	);
+	const hasAgentFilters = $derived(
+		searchQuery.trim() !== '' ||
+			filters.lifecycle !== '' ||
+			filters.association !== '' ||
+			filters.workspace !== ''
+	);
+	const lifecycleById = $derived(
+		new Map(
+			lifecycleAgents.map((agent) => [`${agent.agent_type}:${agent.session_id}`, agent.cleanup])
+		)
+	);
+	const lifecycleContextWarnings = $derived.by(() => {
+		const context = lifecycleSnapshot?.context;
+		if (!context) return [];
+		const warnings: string[] = [];
+		if (context.projects.freshness !== 'fresh')
+			warnings.push(`Project context is ${context.projects.freshness}.`);
+		if (!context.projects.connected) warnings.push('Project collector is disconnected.');
+		if (context.projects.truncated) warnings.push('Project context is truncated.');
+		if (context.agents.freshness !== 'fresh')
+			warnings.push(`Agent context is ${context.agents.freshness}.`);
+		if (!context.agents.connected) warnings.push('Agent collector is disconnected.');
+		if (context.agents.truncated) warnings.push('Agent context is truncated.');
+		if (
+			context.agents.integrations.some(
+				(integration) =>
+					integration.kind === 'pi_project_status_bridge' && integration.status !== 'active'
+			)
+		) {
+			warnings.push('Pi agent monitoring is not active; absence of agents is not proven.');
+		}
+		if (context.tasks.availability !== 'available')
+			warnings.push(`Task context is ${context.tasks.availability}.`);
+		if (context.tasks.truncated) warnings.push('Task association context is truncated.');
+		return warnings;
+	});
 
 	onMount(() => {
+		const deepLink = parseAgentDeepLink(page.url.search);
+		filters = {
+			lifecycle: deepLink.lifecycle,
+			association: deepLink.association,
+			workspace: deepLink.workspace
+		};
+		deepLinkInvalid = deepLink.invalid;
 		agents.start();
-		return () => agents.stop();
+		lifecycle.start();
+		return () => {
+			agents.stop();
+			lifecycle.stop();
+		};
 	});
 
 	function integrationFor(kind: AgentIntegrationKind) {
@@ -159,6 +263,60 @@
 				return 'Unassociated';
 		}
 	}
+
+	function cleanupImpact(agent: AgentRecord): AgentCleanupImpact | null {
+		return lifecycleById.get(`${agent.agent_type}:${agent.session_id}`) ?? null;
+	}
+
+	function cleanupBadgeLabel(agent: AgentRecord): string {
+		if (agent.state === 'idle') return 'Idle — not safe to terminate';
+		const impact = cleanupImpact(agent);
+		if (impact?.blocks_cleanup) return 'Blocks cleanup; manual review required';
+		if (impact) return 'Terminal agent context';
+		return 'Cleanup impact unavailable';
+	}
+
+	function toggleSort(field: AgentSortField): void {
+		if (sort.field === field) {
+			sort = { field, direction: sort.direction === 'asc' ? 'desc' : 'asc' };
+		} else {
+			sort = { field, direction: field === 'heartbeat' ? 'desc' : 'asc' };
+		}
+	}
+
+	function ariaSort(field: AgentSortField): 'ascending' | 'descending' | 'none' {
+		if (sort.field !== field) return 'none';
+		return sort.direction === 'asc' ? 'ascending' : 'descending';
+	}
+
+	function rowKey(agent: AgentRecord): string {
+		return `${agent.agent_type}:${agent.session_id}`;
+	}
+
+	function toggleRow(key: string): void {
+		expanded = { ...expanded, [key]: expanded[key] !== true };
+	}
+
+	function toggleAllVisible(): void {
+		const next = { ...expanded };
+		for (const agent of displayedAgents) {
+			next[rowKey(agent)] = !allVisibleExpanded;
+		}
+		expanded = next;
+	}
+
+	function clearAgentFilters(): void {
+		filters = defaultAgentFilters();
+		searchQuery = '';
+		sort = defaultAgentSort();
+		expanded = {};
+		deepLinkInvalid = false;
+	}
+
+	function refreshAll(): void {
+		void agents.refresh();
+		void lifecycle.refresh();
+	}
 </script>
 
 <div class="space-y-6">
@@ -200,10 +358,12 @@
 			<Button
 				variant="outline"
 				size="sm"
-				disabled={agents.loading}
-				onclick={() => agents.refresh()}
+				disabled={agents.loading || lifecycle.loading}
+				onclick={refreshAll}
 			>
-				<RefreshCw class={agents.loading ? 'size-3.5 animate-spin' : 'size-3.5'} />
+				<RefreshCw
+					class={agents.loading || lifecycle.loading ? 'size-3.5 animate-spin' : 'size-3.5'}
+				/>
 				Refresh
 			</Button>
 		</div>
@@ -232,6 +392,53 @@
 				</CardTitle>
 				<CardDescription>{agents.error}</CardDescription>
 			</CardHeader>
+		</Card>
+	{/if}
+
+	{#if lifecycle.error}
+		<Card class="border-amber-500/40">
+			<CardHeader>
+				<CardTitle class="flex items-center gap-2 text-base">
+					<CircleX class="size-4 text-amber-600" />
+					Lifecycle assessment unavailable
+				</CardTitle>
+				<CardDescription>
+					{lifecycle.error} Existing agent metadata remains visible below; cleanup impact is not inferred.
+				</CardDescription>
+			</CardHeader>
+			<CardContent>
+				<Button variant="outline" size="sm" onclick={() => lifecycle.refresh()}>
+					<RefreshCw class="size-3.5" /> Retry lifecycle
+				</Button>
+			</CardContent>
+		</Card>
+	{/if}
+
+	{#if deepLinkInvalid}
+		<Card class="border-amber-500/40">
+			<CardContent class="py-3 text-sm">
+				Invalid or unsupported lifecycle query parameters were ignored safely. Clear filters to
+				reset the view.
+			</CardContent>
+		</Card>
+	{/if}
+
+	{#if lifecycleContextWarnings.length > 0}
+		<Card class="border-amber-500/40">
+			<CardHeader>
+				<CardTitle class="text-base">Lifecycle context is degraded</CardTitle>
+				<CardDescription>
+					Agent and cleanup-impact states retain their stale, disabled, unavailable, or truncated
+					context.
+				</CardDescription>
+			</CardHeader>
+			<CardContent>
+				<ul class="list-disc space-y-1 pl-5 text-sm text-muted-foreground">
+					{#each lifecycleContextWarnings as warning (warning)}
+						<li>{warning}</li>
+					{/each}
+				</ul>
+			</CardContent>
 		</Card>
 	{/if}
 
@@ -349,15 +556,21 @@
 			</Card>
 		{/if}
 
-		<Card>
-			<CardHeader>
-				<CardTitle class="text-base">Monitoring integrations</CardTitle>
-				<CardDescription>
+		<details class="rounded-lg border bg-card">
+			<summary
+				class="flex cursor-pointer list-none items-center justify-between gap-2 px-4 py-3 text-base font-semibold"
+			>
+				<span>Monitoring integrations</span>
+				<Badge variant="outline">
+					{snapshot.integrations.length}
+					{snapshot.integrations.length === 1 ? 'integration' : 'integrations'}
+				</Badge>
+			</summary>
+			<div class="space-y-2 border-t px-4 py-3 text-sm">
+				<p class="text-xs text-muted-foreground">
 					Native Workmux status is unsupported in this containerized architecture; the opt-in Pi
 					bridge reports lifecycle metadata only.
-				</CardDescription>
-			</CardHeader>
-			<CardContent class="space-y-2 text-sm">
+				</p>
 				{#each snapshot.integrations as integration (integration.kind)}
 					<div
 						class="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-muted/30 px-3 py-2"
@@ -369,21 +582,130 @@
 					</div>
 				{/each}
 				{#if piBridge && piBridge.status !== 'active'}
-					<Card class="border-amber-500/40">
-						<CardContent class="py-4 text-sm">
-							<p class="font-medium">Agent monitoring is not currently reporting</p>
-							<p class="mt-1 text-muted-foreground">
-								The Pi status bridge integration is
-								{integrationStatusLabel(piBridge.status).toLowerCase()}. No live agent activity can
-								be inferred from an inactive bridge.
-							</p>
-						</CardContent>
-					</Card>
+					<div class="rounded-md border border-amber-500/40 p-3 text-sm">
+						<p class="font-medium">Agent monitoring is not currently reporting</p>
+						<p class="mt-1 text-muted-foreground">
+							The Pi status bridge integration is
+							{integrationStatusLabel(piBridge.status).toLowerCase()}. No live agent activity can be
+							inferred from an inactive bridge.
+						</p>
+					</div>
 				{/if}
-			</CardContent>
-		</Card>
+			</div>
+		</details>
 
-		{#if agentList.length === 0}
+		{#if summaryItems.length > 0}
+			<div
+				class="grid grid-cols-2 gap-2 sm:grid-cols-4 xl:grid-cols-5"
+				aria-label="Agent summary counts"
+			>
+				{#each summaryItems as item (item.label)}
+					<div class="rounded-md border bg-muted/20 px-3 py-2">
+						<div class="text-[11px] font-medium text-muted-foreground">{item.label}</div>
+						<div class="text-lg font-semibold tabular-nums">{item.value}</div>
+					</div>
+				{/each}
+			</div>
+		{/if}
+
+		{#if lifecycleSnapshot}
+			<Card>
+				<CardHeader>
+					<CardTitle class="text-base">Agent lifecycle filters</CardTitle>
+					<CardDescription>
+						Showing {filteredLifecycleAgents.length} of {lifecycleAgents.length} agent records by effective
+						lifecycle and exact association.
+					</CardDescription>
+				</CardHeader>
+				<CardContent class="space-y-3">
+					<div class="flex flex-wrap items-end gap-2">
+						<label class="min-w-[14rem] flex-1 space-y-1 text-xs font-medium text-muted-foreground">
+							Search agents
+							<span class="relative block">
+								<Search
+									class="pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2 text-muted-foreground"
+								/>
+								<input
+									class="h-9 w-full rounded-md border bg-background pr-2 pl-7 text-sm text-foreground"
+									type="search"
+									placeholder="Agent, session, state, workspace, branch, or cleanup impact"
+									value={searchQuery}
+									oninput={(event) => (searchQuery = event.currentTarget.value)}
+									aria-label="Search agents"
+								/>
+							</span>
+						</label>
+						<Button
+							variant="outline"
+							size="sm"
+							onclick={toggleAllVisible}
+							disabled={displayedAgents.length === 0}
+						>
+							{allVisibleExpanded ? 'Collapse visible rows' : 'Expand visible rows'}
+						</Button>
+						<Button
+							variant="outline"
+							size="sm"
+							onclick={clearAgentFilters}
+							disabled={!hasAgentFilters}
+						>
+							Clear lifecycle filters
+						</Button>
+						{#if filters.workspace}<Badge variant="outline">
+								Workspace: {filters.workspace}
+							</Badge>{/if}
+					</div>
+					<div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+						<label class="space-y-1 text-xs font-medium text-muted-foreground">
+							Lifecycle state
+							<select
+								class="h-9 w-full rounded-md border bg-background px-2 text-sm text-foreground"
+								value={filters.lifecycle}
+								onchange={(event) =>
+									(filters.lifecycle = event.currentTarget.value as AgentState | '')}
+								aria-label="Filter agents by lifecycle state"
+							>
+								<option value="">All lifecycle states</option>
+								{#each AGENT_LIFECYCLE_STATES as state (state)}
+									<option value={state}>{lifecycleLabel(state)}</option>
+								{/each}
+							</select>
+						</label>
+						<label class="space-y-1 text-xs font-medium text-muted-foreground">
+							Association
+							<select
+								class="h-9 w-full rounded-md border bg-background px-2 text-sm text-foreground"
+								value={filters.association}
+								onchange={(event) =>
+									(filters.association = event.currentTarget.value as AgentAssociationFilter)}
+								aria-label="Filter agents by workspace association"
+							>
+								<option value="">All associations</option>
+								<option value="associated">Associated</option>
+								<option value="unassociated">Unassociated</option>
+							</select>
+						</label>
+					</div>
+				</CardContent>
+			</Card>
+		{/if}
+
+		{#if lifecycleSnapshot && displayedAgents.length === 0 && agentList.length > 0}
+			<Card>
+				<CardHeader>
+					<CardTitle class="text-base">No agents match lifecycle filters</CardTitle>
+					<CardDescription>
+						Unknown canonical targets never fabricate agent matches. Clear the filters to see
+						reported agents.
+					</CardDescription>
+				</CardHeader>
+				<CardContent>
+					<Button variant="outline" size="sm" onclick={clearAgentFilters}>
+						Clear lifecycle filters
+					</Button>
+				</CardContent>
+			</Card>
+		{:else if agentList.length === 0}
 			{#if piBridge?.status === 'active'}
 				<Card>
 					<CardHeader>
@@ -412,82 +734,359 @@
 					</CardHeader>
 				</Card>
 			{/if}
-		{:else}
-			<div class="grid gap-4">
-				{#each agentList as agent (`${agent.agent_type}:${agent.session_id}`)}
-					<Card>
-						<CardHeader>
-							<div class="flex flex-wrap items-start justify-between gap-3">
-								<div class="min-w-0">
-									<CardTitle class="flex flex-wrap items-center gap-2 text-base">
-										<Bot class="size-4" />
+		{:else if lifecycleSnapshot}
+			<div
+				class="overflow-x-auto rounded-lg border"
+				role="region"
+				aria-label="Agent lifecycle table"
+			>
+				<table class="w-full min-w-[46rem] border-collapse text-left text-xs">
+					<caption class="sr-only">
+						Observed agents with read-only lifecycle states, canonical workspace associations, and
+						cleanup impact
+					</caption>
+					<thead class="bg-muted/40 text-muted-foreground">
+						<tr class="border-b">
+							<th scope="col" class="w-8 px-2 py-2">
+								<span class="sr-only">Details</span>
+							</th>
+							<th scope="col" class="px-2 py-2" aria-sort={ariaSort('agent')}>
+								<button
+									type="button"
+									class="inline-flex items-center gap-1 font-medium hover:text-foreground"
+									onclick={() => toggleSort('agent')}
+									aria-label="Sort agents by agent type"
+								>
+									Agent <ArrowUpDown class="size-3" />
+								</button>
+							</th>
+							<th scope="col" class="px-2 py-2" aria-sort={ariaSort('state')}>
+								<button
+									type="button"
+									class="inline-flex items-center gap-1 font-medium hover:text-foreground"
+									onclick={() => toggleSort('state')}
+									aria-label="Sort agents by state"
+								>
+									State <ArrowUpDown class="size-3" />
+								</button>
+							</th>
+							<th scope="col" class="px-2 py-2" aria-sort={ariaSort('association')}>
+								<button
+									type="button"
+									class="inline-flex items-center gap-1 font-medium hover:text-foreground"
+									onclick={() => toggleSort('association')}
+									aria-label="Sort agents by workspace association"
+								>
+									Association <ArrowUpDown class="size-3" />
+								</button>
+							</th>
+							<th
+								scope="col"
+								class="hidden px-2 py-2 md:table-cell"
+								aria-sort={ariaSort('heartbeat')}
+							>
+								<button
+									type="button"
+									class="inline-flex items-center gap-1 font-medium hover:text-foreground"
+									onclick={() => toggleSort('heartbeat')}
+									aria-label="Sort agents by heartbeat"
+								>
+									Heartbeat <ArrowUpDown class="size-3" />
+								</button>
+							</th>
+							<th scope="col" class="px-2 py-2" aria-sort={ariaSort('cleanup')}>
+								<button
+									type="button"
+									class="inline-flex items-center gap-1 font-medium hover:text-foreground"
+									onclick={() => toggleSort('cleanup')}
+									aria-label="Sort agents by cleanup impact"
+								>
+									Cleanup impact <ArrowUpDown class="size-3" />
+								</button>
+							</th>
+						</tr>
+					</thead>
+					<tbody>
+						{#each filteredLifecycleAgents as agent, index (`${agent.agent_type}:${agent.session_id}`)}
+							{@const key = rowKey(agent)}
+							{@const expandedNow = expanded[key] === true}
+							{@const detailsId = `agent-details-${index}`}
+							<tr class="border-b align-top last:border-b-0 hover:bg-muted/30">
+								<td class="px-2 py-2">
+									<button
+										type="button"
+										class="inline-flex size-7 items-center justify-center rounded-md border text-muted-foreground hover:bg-muted hover:text-foreground"
+										aria-expanded={expandedNow}
+										aria-controls={detailsId}
+										aria-label={`${expandedNow ? 'Collapse' : 'Expand'} details for ${agent.agent_type} ${agent.session_id}`}
+										onclick={() => toggleRow(key)}
+									>
+										{#if expandedNow}
+											<ChevronDown class="size-3.5" />
+										{:else}
+											<ChevronRight class="size-3.5" />
+										{/if}
+									</button>
+								</td>
+								<td class="max-w-[15rem] px-2 py-2">
+									<div class="flex items-center gap-1 font-medium">
+										<Bot class="size-3.5" />
 										<span>{agent.agent_type}</span>
+									</div>
+									<div class="mt-1 font-mono text-[11px] break-all text-muted-foreground">
+										{agent.session_id}
+									</div>
+								</td>
+								<td class="px-2 py-2">
+									<div class="flex flex-wrap gap-1">
 										<Badge variant="outline" class={stateBadgeClass(agent.state)}>
 											{stateLabel(agent.state)}
 										</Badge>
-										{#if agent.state === 'stale'}
+										{#if agent.reported_state !== agent.state}
 											<Badge variant="secondary">
 												Reported: {stateLabel(agent.reported_state)}
 											</Badge>
 										{/if}
-									</CardTitle>
-									<CardDescription class="mt-1 font-mono text-xs break-all">
-										Session: {agent.session_id}
-									</CardDescription>
-								</div>
-								<div class="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-									<span>Status: {formatTimestamp(agent.status_updated_at_unix_ms)}</span>
-									<span>
-										Heartbeat: {formatTimestamp(agent.heartbeat_unix_ms)}
-										({secondsAgo(agent.heartbeat_unix_ms)})
-									</span>
-								</div>
-							</div>
-						</CardHeader>
-						<CardContent class="space-y-3 text-sm">
-							<div class="flex flex-wrap items-center gap-2 text-xs">
-								<Badge variant="outline">{workspaceMatchLabel(agent)}</Badge>
-								{#if agent.workspace.match_kind !== 'unmatched'}
-									<span class="flex items-center gap-1 text-muted-foreground">
-										<GitBranch class="size-3.5" />
-										{workspaceBranch(agent)}
-									</span>
-								{/if}
-							</div>
-
-							<p class="text-xs text-muted-foreground">
-								Workspace:
-								<code class="font-mono break-all">{agent.workspace.workspace_path}</code>
-							</p>
-
-							{#if agent.workspace.match_kind === 'unmatched'}
-								<p class="text-xs text-amber-700 dark:text-amber-400">
-									Unassociated: this workspace path did not exactly match any discovered project or
-									linked worktree.
-								</p>
-							{:else}
-								<div class="rounded-lg border bg-muted/30 p-3 text-xs">
-									<div class="flex flex-wrap items-center gap-2">
-										<FolderKanban class="size-3.5" />
-										<span class="font-medium">
-											{agent.workspace.project_name ?? 'Unknown project'}
-										</span>
-										{#if agent.workspace.project_path}
-											<span class="font-mono break-all text-muted-foreground">
-												{agent.workspace.project_path}
+									</div>
+								</td>
+								<td class="max-w-[20rem] px-2 py-2">
+									<div class="flex flex-wrap items-center gap-1">
+										<Badge variant="outline">{workspaceMatchLabel(agent)}</Badge>
+										{#if agent.workspace.match_kind !== 'unmatched'}
+											<span class="inline-flex items-center gap-1 text-muted-foreground">
+												<GitBranch class="size-3" />
+												{workspaceBranch(agent)}
 											</span>
 										{/if}
 									</div>
-									{#if agent.workspace.worktree_path}
-										<p class="mt-2 font-mono break-all text-muted-foreground">
-											Worktree: {agent.workspace.worktree_path}
-										</p>
+									<div
+										class="mt-1 truncate font-mono text-[11px] text-muted-foreground"
+										title={agent.workspace.workspace_path}
+									>
+										{agent.workspace.workspace_path}
+									</div>
+									{#if agent.workspace.project_name}
+										<div class="mt-1 text-[11px] text-muted-foreground">
+											{agent.workspace.project_name}
+										</div>
 									{/if}
-								</div>
+								</td>
+								<td class="hidden px-2 py-2 md:table-cell">
+									<div>{secondsAgo(agent.heartbeat_unix_ms)}</div>
+									<div class="text-[11px] text-muted-foreground">
+										{formatTimestamp(agent.heartbeat_unix_ms)}
+									</div>
+								</td>
+								<td class="px-2 py-2">
+									<Badge variant={agent.state === 'idle' ? 'destructive' : 'outline'}>
+										{cleanupBadgeLabel(agent)}
+									</Badge>
+								</td>
+							</tr>
+							{#if expandedNow}
+								<tr id={detailsId} class="border-b bg-muted/15 last:border-b-0">
+									<td colspan="6" class="px-3 py-3">
+										<div class="space-y-3 text-sm">
+											<div class="grid gap-2 text-xs text-muted-foreground md:grid-cols-2">
+												<p>
+													Workspace:
+													<code class="font-mono break-all text-foreground">
+														{agent.workspace.workspace_path}
+													</code>
+												</p>
+												<p>
+													Status: {formatTimestamp(agent.status_updated_at_unix_ms)} · Heartbeat:
+													{formatTimestamp(agent.heartbeat_unix_ms)}
+													({secondsAgo(agent.heartbeat_unix_ms)})
+												</p>
+												<p>
+													Effective state: {stateLabel(agent.state)} · Reported state:
+													{stateLabel(agent.reported_state)}
+												</p>
+											</div>
+
+											<div class="rounded-md border bg-background/60 p-3 text-xs">
+												<div class="flex flex-wrap items-center gap-2">
+													<span class="font-medium">Cleanup impact (read-only)</span>
+													<Badge variant="outline">{cleanupBadgeLabel(agent)}</Badge>
+												</div>
+												<p class="mt-1 text-muted-foreground">
+													{cleanupImpact(agent)?.reason ??
+														'Lifecycle evidence is unavailable. Idle, stale, and unknown agents are never assumed safe to terminate or ignore for cleanup.'}
+												</p>
+											</div>
+
+											{#if agent.workspace.match_kind === 'unmatched'}
+												<p class="text-xs text-amber-700 dark:text-amber-400">
+													Unassociated: this workspace path did not exactly match any discovered
+													project or linked worktree.
+												</p>
+											{:else}
+												<div class="rounded-md border bg-background/60 p-3 text-xs">
+													<div class="flex flex-wrap items-center gap-2">
+														<FolderKanban class="size-3.5" />
+														<span class="font-medium">
+															{agent.workspace.project_name ?? 'Unknown project'}
+														</span>
+														{#if agent.workspace.project_path}
+															<span class="font-mono break-all text-muted-foreground">
+																{agent.workspace.project_path}
+															</span>
+														{/if}
+													</div>
+													{#if agent.workspace.worktree_path}
+														<p class="mt-2 font-mono break-all text-muted-foreground">
+															Worktree: {agent.workspace.worktree_path}
+														</p>
+													{/if}
+													{#if agent.workspace.branch}
+														<p class="mt-1 text-muted-foreground">
+															Branch: {agent.workspace.branch}
+														</p>
+													{/if}
+												</div>
+												<div class="flex flex-wrap gap-3 text-xs">
+													<a
+														class="font-medium text-primary hover:underline"
+														href={worktreesHref({
+															worktree: agent.workspace.worktree_path ?? undefined,
+															project: agent.workspace.project_path ?? undefined
+														})}
+													>
+														View associated worktree
+													</a>
+													<a
+														class="font-medium text-primary hover:underline"
+														href={tasksHref({
+															worktree: agent.workspace.worktree_path ?? undefined,
+															project: agent.workspace.project_path ?? undefined
+														})}
+													>
+														View associated tasks
+													</a>
+												</div>
+											{/if}
+										</div>
+									</td>
+								</tr>
 							{/if}
-						</CardContent>
-					</Card>
-				{/each}
+						{/each}
+					</tbody>
+				</table>
+			</div>
+		{:else}
+			<div
+				class="overflow-x-auto rounded-lg border"
+				role="region"
+				aria-label="Published agent metadata table"
+			>
+				<table class="w-full min-w-[40rem] border-collapse text-left text-xs">
+					<caption class="sr-only">Published agent metadata without lifecycle assessment</caption>
+					<thead class="bg-muted/40 text-muted-foreground">
+						<tr class="border-b">
+							<th scope="col" class="w-8 px-2 py-2">
+								<span class="sr-only">Details</span>
+							</th>
+							<th scope="col" class="px-2 py-2">Agent</th>
+							<th scope="col" class="px-2 py-2">State</th>
+							<th scope="col" class="px-2 py-2">Association</th>
+							<th scope="col" class="px-2 py-2">Heartbeat</th>
+							<th scope="col" class="px-2 py-2">Workspace</th>
+						</tr>
+					</thead>
+					<tbody>
+						{#each agentList as agent, index (`${agent.agent_type}:${agent.session_id}`)}
+							{@const key = rowKey(agent)}
+							{@const expandedNow = expanded[key] === true}
+							{@const detailsId = `agent-base-details-${index}`}
+							<tr class="border-b align-top last:border-b-0">
+								<td class="px-2 py-2">
+									<button
+										type="button"
+										class="inline-flex size-7 items-center justify-center rounded-md border text-muted-foreground hover:bg-muted hover:text-foreground"
+										aria-expanded={expandedNow}
+										aria-controls={detailsId}
+										aria-label={`${expandedNow ? 'Collapse' : 'Expand'} details for ${agent.agent_type} ${agent.session_id}`}
+										onclick={() => toggleRow(key)}
+									>
+										{#if expandedNow}
+											<ChevronDown class="size-3.5" />
+										{:else}
+											<ChevronRight class="size-3.5" />
+										{/if}
+									</button>
+								</td>
+								<td class="px-2 py-2">
+									<div class="font-medium">{agent.agent_type}</div>
+									<div class="font-mono text-[11px] break-all text-muted-foreground">
+										{agent.session_id}
+									</div>
+								</td>
+								<td class="px-2 py-2">
+									<Badge variant="outline" class={stateBadgeClass(agent.state)}>
+										{stateLabel(agent.state)}
+									</Badge>
+								</td>
+								<td class="px-2 py-2">
+									<Badge variant="outline">{workspaceMatchLabel(agent)}</Badge>
+									{#if agent.workspace.project_name}
+										<div class="mt-1 text-[11px] text-muted-foreground">
+											{agent.workspace.project_name}
+										</div>
+									{/if}
+								</td>
+								<td class="px-2 py-2">
+									{secondsAgo(agent.heartbeat_unix_ms)}
+									<div class="text-[11px] text-muted-foreground">
+										{formatTimestamp(agent.heartbeat_unix_ms)}
+									</div>
+								</td>
+								<td
+									class="max-w-[18rem] truncate px-2 py-2 font-mono text-[11px] text-muted-foreground"
+								>
+									{agent.workspace.workspace_path}
+								</td>
+							</tr>
+							{#if expandedNow}
+								<tr id={detailsId} class="border-b bg-muted/15 last:border-b-0">
+									<td colspan="6" class="px-3 py-3">
+										<div class="grid gap-2 text-xs text-muted-foreground md:grid-cols-2">
+											<p>
+												Workspace:
+												<code class="font-mono break-all text-foreground">
+													{agent.workspace.workspace_path}
+												</code>
+											</p>
+											<p>
+												Status: {formatTimestamp(agent.status_updated_at_unix_ms)} · Heartbeat:
+												{formatTimestamp(agent.heartbeat_unix_ms)}
+											</p>
+											<p>
+												Effective state: {stateLabel(agent.state)} · Reported state: {stateLabel(
+													agent.reported_state
+												)}
+											</p>
+											{#if agent.workspace.project_path}
+												<p>Project: {agent.workspace.project_path}</p>
+											{/if}
+											{#if agent.workspace.worktree_path}
+												<p>Worktree: {agent.workspace.worktree_path}</p>
+											{/if}
+											{#if agent.workspace.branch}
+												<p>Branch: {agent.workspace.branch}</p>
+											{/if}
+										</div>
+										<p class="mt-2 text-xs text-amber-700 dark:text-amber-400">
+											Lifecycle assessment is unavailable; cleanup impact is not inferred. Idle,
+											stale, and unknown agents are never assumed safe to terminate or ignore for
+											cleanup.
+										</p>
+									</td>
+								</tr>
+							{/if}
+						{/each}
+					</tbody>
+				</table>
 			</div>
 		{/if}
 	{/if}

@@ -8,6 +8,7 @@ pub mod ai_usage;
 pub mod collector;
 pub mod config;
 pub mod containers;
+pub mod lifecycle;
 pub mod logging;
 pub mod openspec;
 pub mod projects;
@@ -222,6 +223,10 @@ pub fn app_with_all_domain_caches_tasks_and_static_assets(
         .route("/api/system", get(system_status))
         .route("/api/containers", get(containers_status))
         .route("/api/ai-usage", get(ai_usage_status))
+        .route(
+            "/api/workspace-lifecycle",
+            get(lifecycle::workspace_lifecycle),
+        )
         .merge(tasks::router(tasks.clone()))
         .route("/api", any(api_not_found))
         .route("/api/{*rest}", any(api_not_found));

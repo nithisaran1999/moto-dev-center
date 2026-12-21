@@ -452,6 +452,7 @@ fn sample_projects() -> ProjectDiscoverySnapshot {
                     conflicted: 0,
                     has_conflicts: false,
                 },
+                lifecycle: None,
             }],
         }],
         truncated: false,

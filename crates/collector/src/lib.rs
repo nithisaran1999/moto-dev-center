@@ -31,8 +31,9 @@ pub use config::{
     SystemConfig, SystemSourcePaths, WorkspaceMetadataConfig,
 };
 pub use discovery::{
-    DiscoveryError, ProjectDiscoveryConfig, classify_remote_url, collect_projects,
-    collect_projects_outcome, collect_projects_outcome_at,
+    DiscoveryError, IntegrationBranchOverride, ProjectDiscoveryConfig, classify_remote_url,
+    collect_projects, collect_projects_outcome, collect_projects_outcome_at,
+    parse_integration_branch_overrides,
 };
 pub use docker::{collect_containers, collect_containers_at};
 pub use host::{
