@@ -1,0 +1,48 @@
+# Tasks
+
+## 1. Pure dashboard model and helpers
+
+- [x] 1.1 Extend `web/src/lib/dashboard.ts` (and small pure helpers as needed) with a Daily Focus view model that takes the existing task response/error/loading state plus an injectable local calendar date, derives In progress, Awaiting review, Overdue, and Due soon groups, excludes done/archived tasks, marks bounded responses partial when `total` exceeds returned items, and maps task feature errors to explicit disabled/configuration/unavailable states; verify `cd web && bun run check` and pure Daily Focus tests pass.
+- [x] 1.2 Add Daily Focus and preview helper tests in `tests/dashboard-overview.test.ts` covering status groups, yesterday/today/7-days/8-days boundaries, done/archived exclusion, overlap, bounded partial, disabled/configuration/storage errors, empty/loading/error states, and preview caps; verify `bun test tests/dashboard-overview.test.ts` passes.
+- [x] 1.3 Extend the pure model for Active Development project/worktree/branch metrics, agent activity/associations/unmatched/disabled monitoring, and OpenSpec progress/ordering with independent per-source states, provenance, stale/partial labels, and full totals; verify pure tests cover counts, branches/detached HEAD, agent states, OpenSpec ordering, and preview caps.
+- [x] 1.4 Add AI Usage view-model builders using the existing `ai-usage.ts` types/formatters for OpenCode Go Plus and ChatGPT/Codex limit windows, remaining allowance, reset countdowns, provider states, and a separately labeled local observed scope that is never summed with account-wide data; verify pure tests cover provider windows, unavailable/disabled/partial/stale states, scope separation, and countdown formatting.
+- [x] 1.5 Extend Infrastructure/warnings builders for compact CPU/RAM/disk/swap/mount/temperature, container counts/Docker states, service health (backend health, collector connectivity/freshness, Docker availability), genuine warning items, no redundant all-clear card, and host/container provenance; verify pure tests cover metric availability, Docker states, service-health unknown/disabled states, warnings, and provenance.
+
+## 2. Read-only dashboard data sources
+
+- [x] 2.1 Add a read-only dashboard task source (for example `web/src/lib/dashboard-tasks.svelte.ts`) that reuses `tasks.ts` query building/parsing/error mapping, requests `/api/tasks` once with active non-done statuses, `archived=exclude`, `sort=due_date`, `order=asc`, and bounded limit, and provides timeout, in-flight guard, page-scoped polling, and feature-error state without mutation methods; verify source/unit tests cover query parameters, one-request guard, timeout/error handling, and disabled/configuration states.
+- [x] 2.2 Add a read-only AI usage refresh/start path on the existing `aiUsage` store (or a small dashboard read-only wrapper) that requests the default unfiltered daily scope without mutating the AI Usage page's saved filter query, reuses the existing parser/helpers, and keeps one request/in-flight guard; verify tests cover the default-scope request, saved-query preservation, and no duplicate fetch.
+- [x] 2.3 Wire Overview lifecycle to start/stop page-owned sources (`system`, `containers`, `projects`, `agents`, `openspec`, dashboard tasks, AI usage) without double-starting layout-owned `health`, and implement Refresh all with independent in-flight guards; verify source tests and manual refresh inspection confirm no duplicate/overlapping requests.
+
+## 3. Overview page composition
+
+- [x] 3.1 Replace the summary-card-centric Overview route with the redesigned section order: compact header, warning callout only when needed, Daily Focus first, Active Development and AI Usage next, and Infrastructure last; verify source-level tests assert section order and absence of redundant summary-card/attention-card structure.
+- [x] 3.2 Implement Daily Focus UI with four compact groups, task title/status/priority/due context, preview overflow counts, links to `/tasks`, and independent loading/error/retry/disabled/partial/empty states; verify source tests and manual checks show no task mutation controls and no fabricated zero state.
+- [x] 3.3 Implement Active Development UI with compact Projects & worktrees, Agents, and OpenSpec subsections showing counts, branches/detached HEAD, dirty/conflicted previews, agent associations, OpenSpec progress bars, independent source states, and links to existing detail pages; verify source tests and manual checks cover stale/partial/disabled/unmatched/provenance states.
+- [x] 3.4 Implement AI Usage UI with OpenCode Go Plus and ChatGPT/Codex limit rows (used/remaining/reset countdown/status/freshness), separate account-wide and local scope labels with local coverage wording, no combined total, read-only link to `/ai-usage`, and independent loading/error/retry/disabled/partial/stale states; verify source tests and manual checks.
+- [x] 3.5 Implement Infrastructure UI with compact CPU/RAM/swap/disk utilization bars, container status/Docker state, service health for backend/collector/Docker, inline unavailable/unsupported reasons, and compact genuine warnings near the top or inline without an all-clear card; verify source tests and manual checks preserve provenance/freshness/truncation and never show fake healthy/zero values.
+
+## 4. Accessibility, responsive layout, charts, and themes
+
+- [x] 4.1 Apply semantic headings/landmarks, discernible link/button names, visible focus styles, text status labels (not color-only), accessible progress-bar labels/values, keyboard-operable controls, and touch-friendly targets across the redesigned Overview; verify with source-level tests and manual keyboard/screen-reader checks.
+- [x] 4.2 Ensure responsive reflow at narrow/medium/wide widths using existing Card/Badge/Button/UsageBar/Lucide components, `items-start` independent heights, dense spacing, and no horizontal overflow; verify source tests assert responsive layout hooks and manual viewport checks at ~375px, ~768px, and ~1280px+.
+- [x] 4.3 Keep visualizations meaningful: utilization bars for CPU/RAM/disk, progress bars for subscription limits and OpenSpec progress, compact numeric/status indicators for counts; remove/avoid decorative charts or fabricated sparklines and preserve light/dark/system theme tokens; verify source tests assert meaningful bar usage, theme-token classes, and no chart dependency/fake chart content.
+- [x] 4.4 Update `tests/dashboard-overview.test.ts` source-level regression checks for section order, accessibility hooks, responsive layout, meaningful charts, theme tokens, read-only controls (only navigation/refresh/retry), absence of demo/fabricated content, and navigation targets mapping to existing route pages; verify `bun test tests/dashboard-overview.test.ts` passes.
+
+## 5. Documentation
+
+- [x] 5.1 Update `README.md` Dashboard notes to describe the redesigned Overview (Daily Focus, Active Development, AI Usage scope separation, Infrastructure/service health/warnings, existing API reuse, read-only boundary, and degraded-state truthfulness); verify documented behavior matches implementation and no backend/dependency/permission claims were added.
+- [x] 5.2 Update `docs/architecture.md` frontend/backend boundary to describe the redesigned Overview model/sources, one-request-per-source polling, read-only controls, accessibility/responsive presentation, and preserved provenance/freshness/scope rules; verify no stale summary-card/Attention-order description remains.
+
+## 6. Integration verification and manual UI acceptance
+
+- [x] 6.1 Run `just check` and verify formatting, linting, Rust tests, bridge tests, frontend checks, and updated Overview/task/AI usage tests pass.
+- [x] 6.2 Run `just build` and verify the release Rust build and static SPA build succeed.
+- [x] 6.3 Run `just smoke-dev` and verify API health and frontend reachability succeed with no lingering child processes or listeners; exercise the Overview against available real/degraded API data without demo content.
+- [x] 6.5 Refine the Overview from manual preview feedback: treat intentionally disabled integrations as informational rather than warnings, prioritize conflicted/dirty/active worktrees, emphasize branch names, clearly distinguish working/idle/stale agents, identify OpenSpec changes by branch/worktree with deduplicated totals and workspace-qualified identities, flatten panels/reduce badges and status repetition, and add regression tests; verify `bun test tests/dashboard-overview.test.ts` and strict OpenSpec validation pass.
+- [x] 6.6 Perform final Overview acceptance checks: group OpenSpec changes by canonical project identity plus change name, distinguish workspace occurrences from unique workspaces, surface divergent worktree progress, verify detail navigation/theme/responsive/keyboard regression coverage, and run `just check`, `just build`, isolated smoke test, and strict OpenSpec validation; keep manual acceptance pending until operator confirmation.
+- [x] 6.4 Perform the manual UI acceptance checklist from `design.md` section 9: hierarchy/density, responsive widths, light/dark/system themes, keyboard/screen-reader behavior, Daily Focus/Active Development/AI Usage/Infrastructure states, genuine warnings, refresh/lifecycle behavior, and read-only/truthful presentation; record performed checks and any unperformed/deferred items without claiming unverified results.
+
+## Manual acceptance evidence
+
+- 2026-12-21: Operator confirmed manual UI acceptance of the isolated Overview preview, including light/dark themes, responsive layout, detail navigation, OpenSpec counts, and refresh behavior. No unperformed or deferred manual checks were reported by the operator.

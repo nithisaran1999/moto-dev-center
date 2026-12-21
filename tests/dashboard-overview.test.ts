@@ -10,6 +10,18 @@ import {
   previewItems,
   type DashboardInput,
 } from "../web/src/lib/dashboard";
+import {
+  DAILY_FOCUS_PREVIEW_LIMIT,
+  DASHBOARD_TASKS_LIMIT,
+  DASHBOARD_TASK_STATUSES,
+  buildDailyFocus,
+  dashboardTaskQuery,
+  dashboardTaskQueryString,
+  formatDueLabel,
+  taskDueDeltaDays,
+} from "../web/src/lib/dashboard-focus";
+import { buildAiUsageView } from "../web/src/lib/dashboard-ai";
+import { buildAiUsageQueryString, defaultAiUsageQuery } from "../web/src/lib/ai-usage";
 
 const available = (value: unknown) => ({
   value,
@@ -260,6 +272,190 @@ function source(statusValue, error = null, loading = false) {
   return { status: statusValue, error, loading };
 }
 
+function taskView(overrides = {}) {
+  return {
+    id: "task-1",
+    title: "Task",
+    description: "",
+    status: "todo",
+    priority: "medium",
+    due_date: null,
+    project_path: "/tmp/demo",
+    worktree_path: null,
+    openspec_change_name: null,
+    openspec_workspace_path: null,
+    revision: 1,
+    created_at_unix_ms: 1000,
+    updated_at_unix_ms: 1000,
+    archived_at_unix_ms: null,
+    associations: {
+      project: { state: "resolved", snapshot_freshness: "fresh" },
+      worktree: null,
+      openspec_change: null,
+    },
+    ...overrides,
+  };
+}
+
+function taskList(items = [], overrides = {}) {
+  return {
+    items,
+    total: items.length,
+    limit: DASHBOARD_TASKS_LIMIT,
+    offset: 0,
+    ...overrides,
+  };
+}
+
+function taskSource(statusValue, overrides = {}) {
+  return {
+    status: statusValue,
+    error: null,
+    featureError: null,
+    loading: false,
+    lastUpdatedAt: null,
+    ...overrides,
+  };
+}
+
+function taskFeatureError(code, message = "fixture error") {
+  return { status: 503, code, message, field: null, current: null };
+}
+
+function aiUsageResponse(overrides = {}) {
+  const base = {
+    collector: {
+      connected: true,
+      last_attempt_unix_ms: 1000,
+      last_success_unix_ms: 1000,
+      last_error: null,
+    },
+    freshness: "fresh",
+    snapshot_age_seconds: 1,
+    metadata: {
+      source: "bridge",
+      availability: "available",
+      freshness: "fresh",
+      published_at_unix_ms: 1000,
+      snapshot_age_seconds: 1,
+      sequence: 1,
+      publisher_version: "0.1.0",
+      partial: false,
+      truncated: false,
+      history_truncated: false,
+      error: null,
+      retention_days: 90,
+      bucket_timezone: "utc",
+      coverage: "opt_in_participating_projects",
+    },
+    query: {
+      period: "daily",
+      from: null,
+      to: null,
+      provider: null,
+      model: null,
+      project: null,
+      worktree: null,
+      session: null,
+    },
+    subscriptions: {
+      providers: [
+        {
+          provider: "opencode_go",
+          enabled: true,
+          availability: "available",
+          freshness: "fresh",
+          last_sync_unix_ms: 1000,
+          plan: "plus",
+          windows: [
+            {
+              key: "rolling",
+              label: "5-hour",
+              status: "ok",
+              used_percent: 30,
+              remaining_percent: 70,
+              resets_at_unix_sec: 1_700_000_600,
+              window_duration_minutes: 300,
+            },
+          ],
+          unsupported_fields: [],
+          error: null,
+        },
+        {
+          provider: "chatgpt_codex",
+          enabled: true,
+          availability: "available",
+          freshness: "fresh",
+          last_sync_unix_ms: 1000,
+          plan: "plus",
+          windows: [
+            {
+              key: "primary",
+              label: "Primary",
+              status: "ok",
+              used_percent: 20,
+              remaining_percent: 80,
+              resets_at_unix_sec: 1_700_003_600,
+              window_duration_minutes: null,
+            },
+          ],
+          unsupported_fields: ["provider_model_breakdown"],
+          error: null,
+        },
+      ],
+    },
+    account_usage: { providers: [] },
+    project_usage: {
+      availability: "available",
+      coverage: "opt_in_participating_projects",
+      summary: {
+        input_tokens: 1000,
+        output_tokens: 200,
+        cache_read_tokens: 500,
+        cache_write_tokens: 100,
+        total_tokens: 1800,
+        request_count: 3,
+        cache_hit_ratio: 0.3125,
+        cost: {
+          status: "available",
+          basis: "catalog_estimate",
+          total_nano_usd: 15_000_000,
+        },
+        status: "available",
+      },
+      buckets: [],
+      models: [],
+      projects: [],
+      worktrees: [],
+      sessions: [],
+      available_filters: {
+        providers: [],
+        models: [],
+        projects: [],
+        worktrees: [],
+        sessions: [],
+      },
+    },
+    integrations: [],
+    subscription_charges: {
+      status: "unavailable",
+      reason: "no billing API access",
+    },
+    warnings: [],
+  };
+  return { ...base, ...overrides };
+}
+
+function aiUsageSource(statusValue, overrides = {}) {
+  return {
+    status: statusValue,
+    error: null,
+    loading: false,
+    lastUpdatedAt: null,
+    ...overrides,
+  };
+}
+
 function baseInput(overrides = {}) {
   return {
     healthState: "connected",
@@ -378,6 +574,9 @@ describe("summary calculations", () => {
     });
     const view = buildDashboardView(input);
     expect(view.summary.openspec.activeChanges).toBe(2);
+    expect(view.summary.openspec.workspaceCount).toBe(1);
+    expect(view.summary.openspec.workspaceOccurrences).toBe(2);
+    expect(view.summary.openspec.divergentProgressCount).toBe(0);
     expect(view.summary.openspec.completedTasks).toBe(3);
     expect(view.summary.openspec.totalTasks).toBe(6);
     expect(view.summary.openspec.progressPercent).toBe(50);
@@ -568,10 +767,19 @@ describe("degraded infrastructure and container states", () => {
       expect(view.summary.containers.dockerStatus).toBe(dockerStatus);
       const card = view.summary.cards.find((candidate) => candidate.key === "containers");
       expect(card?.value).toBe(expectedValue);
-      const notice = view.attention.items.find(
-        (item) => item.kind === "container_health_unavailable",
-      );
-      expect(notice?.detail).toContain("fixture reason");
+      if (dockerStatus === "unavailable") {
+        const notice = view.attention.items.find(
+          (item) => item.kind === "container_health_unavailable",
+        );
+        expect(notice?.detail).toContain("fixture reason");
+        expect(view.attention.informational.some((item) => item.kind === "container_health_unavailable")).toBeFalse();
+      } else {
+        expect(view.attention.items.some((item) => item.kind === "container_health_unavailable")).toBeFalse();
+        const info = view.attention.informational.find(
+          (item) => item.kind === "container_health_unavailable",
+        );
+        expect(info?.detail).toContain("fixture reason");
+      }
       expect(view.attention.complete).toBeFalse();
     }
   });
@@ -849,11 +1057,17 @@ describe("active development, attention, and provenance", () => {
       ),
     });
     const view = buildDashboardView(input);
-    expect(view.activeDevelopment.agents.items).toHaveLength(2);
+    expect(view.activeDevelopment.agents.items).toHaveLength(3);
+    expect(view.activeDevelopment.agents.items.map((item) => item.state)).toEqual([
+      "working",
+      "idle",
+      "stale",
+    ]);
     expect(view.activeDevelopment.agents.items[0].matchKind).toBe("project");
     expect(view.activeDevelopment.agents.items[1].matchKind).toBe("unmatched");
     expect(view.activeDevelopment.agents.items[1].projectName).toBeNull();
     expect(view.activeDevelopment.agents.items[1].worktreePath).toBeNull();
+    expect(view.activeDevelopment.agents.items[2].state).toBe("stale");
     expect(
       view.attention.items.some(
         (item) => item.kind === "stale_agent" && item.title.includes("Stale pi agent"),
@@ -902,6 +1116,127 @@ describe("active development, attention, and provenance", () => {
       "complete-a",
       "complete-b",
     ]);
+  });
+
+  test("deduplicates repeated OpenSpec changes for totals while preserving workspace-qualified identities", () => {
+    const input = baseInput({
+      openspec: source(
+        status(
+          openspecSnapshot([
+            openspecChange("shared-change", "implementation", 1, 4, {
+              workspace: {
+                project_name: "demo",
+                project_path: "/tmp/demo",
+                workspace_path: "/tmp/demo",
+                workspace_kind: "main_worktree",
+                branch: "main",
+                detached_head: false,
+              },
+            }),
+            openspecChange("shared-change", "implementation", 3, 4, {
+              workspace: {
+                project_name: "demo",
+                project_path: "/tmp/demo",
+                workspace_path: "/tmp/demo-wt",
+                workspace_kind: "linked_worktree",
+                branch: "feat/shared",
+                detached_head: false,
+              },
+            }),
+            openspecChange("other-change", "planning", 0, 2, {
+              workspace: {
+                project_name: "demo",
+                project_path: "/tmp/demo",
+                workspace_path: "/tmp/demo-wt",
+                workspace_kind: "linked_worktree",
+                branch: "feat/shared",
+                detached_head: false,
+              },
+            }),
+          ]),
+        ),
+      ),
+    });
+    const view = buildDashboardView(input);
+    expect(view.summary.openspec.activeChanges).toBe(2);
+    expect(view.summary.openspec.workspaceCount).toBe(2);
+    expect(view.summary.openspec.workspaceOccurrences).toBe(3);
+    expect(view.summary.openspec.divergentProgressCount).toBe(1);
+    expect(view.summary.openspec.completedTasks).toBe(3);
+    expect(view.summary.openspec.totalTasks).toBe(6);
+    expect(view.summary.openspec.detail).toContain("3 occurrences across 2 workspaces");
+    expect(view.summary.openspec.detail).toContain("1 with differing worktree progress");
+    expect(view.activeDevelopment.openspec.items).toHaveLength(2);
+    const shared = view.activeDevelopment.openspec.items.find(
+      (item) => item.name === "shared-change",
+    );
+    expect(shared?.workspaces).toHaveLength(2);
+    expect(shared?.workspaces.map((workspace) => workspace.workspaceQualifiedId)).toEqual([
+      "/tmp/demo-wt:shared-change",
+      "/tmp/demo:shared-change",
+    ]);
+    expect(shared?.workspaces.map((workspace) => workspace.branch)).toEqual([
+      "feat/shared",
+      "main",
+    ]);
+    expect(shared?.completedTasks).toBe(3);
+    expect(shared?.divergentProgress).toBeTrue();
+    expect(shared?.minProgressPercent).toBe(25);
+    expect(shared?.maxProgressPercent).toBe(75);
+    expect(shared?.taskSummaryLabel).toBe("1–3 / 4 tasks");
+    expect(shared?.progressSummaryLabel).toBe("25%–75%");
+  });
+
+  test("groups OpenSpec changes by canonical project identity and change name", () => {
+    const input = baseInput({
+      openspec: source(
+        status(
+          openspecSnapshot([
+            openspecChange("same-change", "implementation", 1, 4, {
+              workspace: {
+                project_name: "alpha",
+                project_path: "/tmp/alpha",
+                workspace_path: "/tmp/alpha",
+                workspace_kind: "main_worktree",
+                branch: "main",
+                detached_head: false,
+              },
+            }),
+            openspecChange("same-change", "implementation", 2, 4, {
+              workspace: {
+                project_name: "beta",
+                project_path: "/tmp/beta",
+                workspace_path: "/tmp/beta",
+                workspace_kind: "main_worktree",
+                branch: "main",
+                detached_head: false,
+              },
+            }),
+            openspecChange("other-change", "planning", 0, 2, {
+              workspace: {
+                project_name: "alpha",
+                project_path: "/tmp/alpha",
+                workspace_path: "/tmp/alpha",
+                workspace_kind: "main_worktree",
+                branch: "main",
+                detached_head: false,
+              },
+            }),
+          ]),
+        ),
+      ),
+    });
+    const view = buildDashboardView(input);
+    expect(view.summary.openspec.activeChanges).toBe(3);
+    expect(view.summary.openspec.workspaceCount).toBe(2);
+    expect(view.summary.openspec.workspaceOccurrences).toBe(3);
+    expect(view.summary.openspec.divergentProgressCount).toBe(0);
+    expect(
+      view.activeDevelopment.openspec.items.filter((item) => item.name === "same-change"),
+    ).toHaveLength(2);
+    expect(
+      view.activeDevelopment.openspec.items.map((item) => item.projectPath).sort(),
+    ).toEqual(["/tmp/alpha", "/tmp/alpha", "/tmp/beta"]);
   });
 
   test("active development previews cap at five while preserving total counts", () => {
@@ -1026,26 +1361,145 @@ describe("navigation and Overview presentation", () => {
     }
   });
 
-  test("Overview layout preserves independent card heights, attention order, and preview links", async () => {
+  test("Overview layout prioritizes daily focus and active development, with compact responsive accessible sections", async () => {
     const pagePath = path.resolve(import.meta.dir, "../web/src/routes/+page.svelte");
     const source = await Bun.file(pagePath).text();
     expect(source).toContain("items-start");
     expect(source).toContain("previewItems");
-    const summaryIndex = source.indexOf("model.summary.cards");
-    const attentionIndex = source.indexOf("Attention required");
-    const activeIndex = source.indexOf("Active development");
-    const infrastructureIndex = source.indexOf("Infrastructure overview");
-    expect(summaryIndex).toBeGreaterThan(-1);
-    expect(attentionIndex).toBeGreaterThan(summaryIndex);
-    expect(activeIndex).toBeGreaterThan(attentionIndex);
-    expect(infrastructureIndex).toBeGreaterThan(activeIndex);
-    for (const link of ["View projects", "View worktrees", "View agents", "View OpenSpec"]) {
+    expect(source).not.toContain("model.summary.cards");
+    expect(source).not.toContain("Attention required");
+    const dailyFocusIndex = source.indexOf('id="daily-focus-heading"');
+    const activeIndex = source.indexOf('id="active-development-heading"');
+    const aiIndex = source.indexOf('id="ai-usage-heading"');
+    const infrastructureIndex = source.indexOf('id="infrastructure-heading"');
+    expect(dailyFocusIndex).toBeGreaterThan(-1);
+    expect(activeIndex).toBeGreaterThan(dailyFocusIndex);
+    expect(aiIndex).toBeGreaterThan(activeIndex);
+    expect(infrastructureIndex).toBeGreaterThan(aiIndex);
+    for (const link of [
+      "View tasks",
+      "View projects",
+      "View worktrees",
+      "View agents",
+      "View OpenSpec",
+      "View AI Usage",
+      "View server",
+      "View containers",
+    ]) {
       expect(source).toContain(link);
     }
+    expect(source).toContain("{#if model.attention.items.length > 0}");
+    expect(source).toContain("aria-labelledby");
+    expect(source).toContain('role="progressbar"');
+    expect(source).toContain("aria-valuenow");
+    expect(source).toContain("focus-visible:ring-2");
+    expect(source).toContain("sm:grid-cols-2");
+    expect(source).toContain("lg:grid-cols-2");
+    expect(source).toContain("lg:grid-cols-3");
+    expect(source).toContain("<UsageBar");
+    expect(source).toContain("Local observed");
+    expect(source).toContain("Account-wide and local scopes are separate and never summed.");
+    expect(source).toContain("workspaces.slice(0, 2)");
+    expect(source).toContain("workspaceQualifiedId");
+    expect(source).toContain("activeAgents");
+    expect(source).toContain("agentStateClass");
+    expect(source).toContain("working");
+    expect(source).toContain("idle");
+    expect(source).toContain("stale");
+    expect(source).not.toContain("model.attention.informational");
+    expect(source).toContain("divide-y");
+    expect(source).not.toContain("<Badge");
+    expect(source).not.toContain("bg-muted/20");
+    expect(source).toContain("divergentProgress");
+    expect(source).toContain("taskSummaryLabel");
+    expect(source).toContain("progressSummaryLabel");
+    expect(source).toContain("minProgressPercent");
+    expect(source).toContain("maxProgressPercent");
+    expect(source).toContain("Progress varies across worktrees.");
+    for (const link of [
+      "DASHBOARD_LINKS.tasks",
+      "DASHBOARD_LINKS.projects",
+      "DASHBOARD_LINKS.worktrees",
+      "DASHBOARD_LINKS.agents",
+      "DASHBOARD_LINKS.openspec",
+      "DASHBOARD_LINKS.server",
+      "DASHBOARD_LINKS.containers",
+      "model.aiUsage.href",
+    ]) {
+      expect(source).toContain(link);
+    }
+    expect(source).toContain("xl:grid-cols-4");
+    expect(source).toContain("min-w-0");
+    expect(source).toContain("truncate");
+    expect(source).toContain("aria-valuemin");
+    expect(source).toContain("aria-valuemax");
+    expect(source).toContain("aria-valuetext");
+    expect(source).toContain('role="status"');
+    expect(source).toContain('role="alert"');
+    const layoutCss = await Bun.file(
+      path.resolve(import.meta.dir, "../web/src/routes/layout.css"),
+    ).text();
+    expect(layoutCss).toContain(":root");
+    expect(layoutCss).toContain(".dark");
+    expect(layoutCss).toContain("--background");
+    expect(layoutCss).toContain("--foreground");
+    expect(source).not.toContain("recharts");
+    expect(source).not.toContain("chart.js");
+    expect(source).not.toContain("sparkline");
+    expect(source).not.toContain("bg-white");
+    expect(source).not.toContain("text-black");
+    expect(source).toContain("text-muted-foreground");
+    expect(source).toContain("dark:text-amber");
     const layoutSource = await Bun.file(
       path.resolve(import.meta.dir, "../web/src/routes/+layout.svelte"),
     ).text();
     expect(layoutSource).toContain("max-w-7xl");
+  });
+
+  test("Overview lifecycle and refresh avoid duplicate polling and keep health layout-owned", async () => {
+    const pagePath = path.resolve(import.meta.dir, "../web/src/routes/+page.svelte");
+    const source = await Bun.file(pagePath).text();
+    expect(source).toContain("system.start()");
+    expect(source).toContain("containers.start()");
+    expect(source).toContain("projects.start()");
+    expect(source).toContain("agents.start()");
+    expect(source).toContain("openspec.start()");
+    expect(source).toContain("dashboardTasks.start()");
+    expect(source).toContain("aiUsage.start(defaultAiUsageQuery())");
+    expect(source).not.toContain("health.start()");
+    expect(source).not.toContain("health.stop()");
+    expect(source).toContain("Promise.allSettled");
+    expect(source).toContain("dashboardTasks.refresh()");
+    expect(source).toContain("aiUsage.refresh(defaultAiUsageQuery())");
+    expect(source).toContain("clearInterval(clock)");
+    expect(source).toContain("dashboardTasks.stop()");
+    expect(source).toContain("aiUsage.stop()");
+  });
+
+  test("Dashboard task source and AI usage store reuse contracts with one-request guards", async () => {
+    const tasksStoreSource = await Bun.file(
+      path.resolve(import.meta.dir, "../web/src/lib/dashboard-tasks.svelte.ts"),
+    ).text();
+    expect(tasksStoreSource).toContain("#inFlight");
+    expect(tasksStoreSource).toContain("AbortController");
+    expect(tasksStoreSource).toContain("REQUEST_TIMEOUT_MS");
+    expect(tasksStoreSource).toContain("parseTaskListResponse");
+    expect(tasksStoreSource).toContain("isFeatureStateError");
+    expect(tasksStoreSource).toContain("dashboardTaskQuery()");
+    expect(tasksStoreSource).toContain("setInterval");
+    expect(tasksStoreSource).toContain("clearInterval");
+    for (const forbidden of ["createTask", "editTask", "transitionTask", "archiveTask", "restoreTask"]) {
+      expect(tasksStoreSource).not.toContain(forbidden);
+    }
+    const aiStoreSource = await Bun.file(
+      path.resolve(import.meta.dir, "../web/src/lib/ai-usage.svelte.ts"),
+    ).text();
+    expect(aiStoreSource).toContain("refresh(queryOverride?: AiUsageQueryParams)");
+    expect(aiStoreSource).toContain("start(queryOverride?: AiUsageQueryParams)");
+    expect(aiStoreSource).toContain("queryOverride ?? this.query");
+    expect(aiStoreSource).toContain("#queryOverride");
+    expect(aiStoreSource).toContain("#inFlight");
+    expect(aiStoreSource).toContain("clearInterval");
   });
 });
 
@@ -1092,6 +1546,11 @@ describe("workspace publisher status aggregation", () => {
     expect(disabled.summary.openspec.availability).toBe("disabled");
     expect(
       disabled.attention.items.some((item) =>
+        String(item.title).includes("workspace publisher disabled")
+      )
+    ).toBeFalse();
+    expect(
+      disabled.attention.informational.some((item) =>
         String(item.title).includes("workspace publisher disabled")
       )
     ).toBeTrue();
@@ -1229,4 +1688,496 @@ describe("Docker bridge metadata in dashboard", () => {
     expect(view.summary.containers.availability).toBe("disabled");
   });
 });
+});
+
+
+describe("Daily Focus", () => {
+  const now = new Date(2026, 11, 21, 10, 0, 0);
+
+  test("categorizes in-progress, review, overdue, and approaching due dates with deterministic boundaries", () => {
+    const tasks = [
+      taskView({
+        id: "in-progress",
+        title: "In progress due today",
+        status: "in_progress",
+        due_date: "2026-12-21",
+      }),
+      taskView({
+        id: "review",
+        title: "Awaiting review due in 7 days",
+        status: "review",
+        due_date: "2026-12-28",
+      }),
+      taskView({
+        id: "overdue",
+        title: "Overdue todo",
+        status: "todo",
+        due_date: "2026-12-20",
+      }),
+      taskView({
+        id: "eight-days",
+        title: "Due in 8 days",
+        status: "backlog",
+        due_date: "2026-12-29",
+      }),
+      taskView({
+        id: "done",
+        title: "Done task",
+        status: "done",
+        due_date: "2026-12-20",
+      }),
+      taskView({
+        id: "archived",
+        title: "Archived task",
+        status: "in_progress",
+        due_date: "2026-12-20",
+        archived_at_unix_ms: 2000,
+      }),
+    ];
+    const view = buildDailyFocus(taskSource(taskList(tasks, { total: tasks.length })), now);
+    const groups = Object.fromEntries(view.groups.map((group) => [group.key, group]));
+    expect(groups.in_progress.items.map((item) => item.id)).toEqual(["in-progress"]);
+    expect(groups.review.items.map((item) => item.id)).toEqual(["review"]);
+    expect(groups.overdue.items.map((item) => item.id)).toEqual(["overdue"]);
+    expect(groups.due_soon.items.map((item) => item.id)).toEqual(["in-progress", "review"]);
+    expect(groups.overdue.items[0].dueLabel).toBe("Overdue by 1 day");
+    expect(groups.due_soon.items[0].dueLabel).toBe("Due today");
+    expect(groups.due_soon.items[1].dueLabel).toBe("Due in 7 days");
+    expect(view.availability).toBe("available");
+    expect(view.totalActive).toBe(6);
+  });
+
+  test("uses local calendar date semantics and due label boundaries", () => {
+    expect(taskDueDeltaDays("2026-12-21", now)).toBe(0);
+    expect(taskDueDeltaDays("2026-12-20", now)).toBe(-1);
+    expect(taskDueDeltaDays("2026-12-28", now)).toBe(7);
+    expect(taskDueDeltaDays("2026-12-29", now)).toBe(8);
+    expect(taskDueDeltaDays("invalid", now)).toBeNull();
+    expect(formatDueLabel("2026-12-20", now)).toBe("Overdue by 1 day");
+    expect(formatDueLabel("2026-12-21", now)).toBe("Due today");
+    expect(formatDueLabel("2026-12-22", now)).toBe("Due tomorrow");
+    expect(formatDueLabel("2026-12-28", now)).toBe("Due in 7 days");
+    expect(formatDueLabel(null, now)).toBe("No due date");
+  });
+
+  test("marks bounded task responses partial instead of complete", () => {
+    const view = buildDailyFocus(
+      taskSource(
+        taskList(
+          [taskView({ id: "only-one", status: "in_progress", due_date: "2026-12-21" })],
+          { total: 250 },
+        ),
+      ),
+      now,
+    );
+    expect(view.availability).toBe("partial");
+    expect(view.partial).toBeTrue();
+    expect(view.totalActive).toBe(250);
+    expect(view.detail).toContain("partial");
+    expect(view.groups.find((group) => group.key === "in_progress")?.total).toBe(1);
+  });
+
+  test("distinguishes disabled, configuration, storage, loading, and unavailable task states", () => {
+    const disabled = buildDailyFocus(
+      taskSource(null, { featureError: taskFeatureError("tasks_disabled", "disabled") }),
+      now,
+    );
+    expect(disabled.availability).toBe("disabled");
+    expect(disabled.featureErrorCode).toBe("tasks_disabled");
+    expect(disabled.featureErrorTitle).toContain("disabled");
+    expect(disabled.canRetry).toBeFalse();
+    expect(disabled.groups.every((group) => group.total === 0)).toBeTrue();
+
+    const config = buildDailyFocus(
+      taskSource(null, { featureError: taskFeatureError("task_origin_configuration_invalid") }),
+      now,
+    );
+    expect(config.availability).toBe("unavailable");
+    expect(config.featureErrorTitle).toContain("origin");
+
+    const storage = buildDailyFocus(
+      taskSource(null, { featureError: taskFeatureError("task_storage_unavailable") }),
+      now,
+    );
+    expect(storage.availability).toBe("unavailable");
+    expect(storage.canRetry).toBeTrue();
+
+    const loading = buildDailyFocus(
+      { status: null, error: null, featureError: null, loading: true, lastUpdatedAt: null },
+      now,
+    );
+    expect(loading.loading).toBeTrue();
+    expect(loading.totalActive).toBeNull();
+    expect(loading.availability).toBe("unavailable");
+
+    const failed = buildDailyFocus(taskSource(null, { error: "timeout" }), now);
+    expect(failed.availability).toBe("unavailable");
+    expect(failed.detail).toContain("timeout");
+    expect(failed.canRetry).toBeTrue();
+
+    const empty = buildDailyFocus(taskSource(taskList([], { total: 0 })), now);
+    expect(empty.availability).toBe("empty");
+    expect(empty.groups.every((group) => group.items.length === 0)).toBeTrue();
+  });
+
+  test("caps Daily Focus previews while preserving full totals", () => {
+    const tasks = Array.from({ length: 7 }, (_, index) =>
+      taskView({
+        id: `task-${index}`,
+        title: `Task ${index}`,
+        status: "in_progress",
+        due_date: "2026-12-21",
+      }),
+    );
+    const view = buildDailyFocus(taskSource(taskList(tasks)), now);
+    const group = view.groups.find((entry) => entry.key === "in_progress");
+    expect(group?.total).toBe(7);
+    expect(group?.items).toHaveLength(7);
+    expect(previewItems(group?.items ?? [])).toHaveLength(DAILY_FOCUS_PREVIEW_LIMIT);
+  });
+
+  test("builds one bounded dashboard task query", () => {
+    const query = dashboardTaskQuery();
+    expect(query.status).toBe(DASHBOARD_TASK_STATUSES);
+    expect(query.archived).toBe("exclude");
+    expect(query.sort).toBe("due_date");
+    expect(query.order).toBe("asc");
+    expect(query.limit).toBe(DASHBOARD_TASKS_LIMIT);
+    expect(dashboardTaskQueryString()).toBe(
+      "status=backlog%2Ctodo%2Cin_progress%2Creview&sort=due_date&order=asc&limit=200",
+    );
+  });
+});
+
+describe("AI Usage overview", () => {
+  const fixedNowMs = 1_700_000_000_000;
+
+  test("renders provider limits, remaining allowance, and reset countdowns", () => {
+    const view = buildAiUsageView(aiUsageSource(aiUsageResponse()), fixedNowMs);
+    expect(view.availability).toBe("available");
+    expect(view.accountWideLabel).toBe("Account-wide provider limits");
+    expect(view.providers.map((provider) => provider.label)).toEqual([
+      "OpenCode Go Plus",
+      "ChatGPT Plus / Codex",
+    ]);
+    const opencode = view.providers[0];
+    expect(opencode.windows[0].usedLabel).toBe("30% used");
+    expect(opencode.windows[0].remainingLabel).toBe("70% remaining");
+    expect(opencode.windows[0].resetCountdown).toBe("Resets in 10m");
+    const chatgpt = view.providers[1];
+    expect(chatgpt.windows[0].remainingLabel).toBe("80% remaining");
+    expect(chatgpt.windows[0].resetCountdown).toBe("Resets in 1h 0m");
+    expect(chatgpt.unsupportedFields).toContain("provider_model_breakdown");
+  });
+
+  test("keeps account-wide limits separate from local observed usage and never sums them", () => {
+    const view = buildAiUsageView(aiUsageSource(aiUsageResponse()), fixedNowMs);
+    expect(view.localScope.availability).toBe("available");
+    expect(view.localScope.detail).toContain("opted-in participating projects");
+    expect(view.localScope.summary?.totalTokensLabel).toBe("1.8k");
+    expect(view.localScope.summary?.requestCountLabel).toBe("3");
+    expect(view.localScope.summary?.costLabel).toBe("$0.0150");
+    expect("combinedTotal" in view).toBeFalse();
+    expect("total" in view).toBeFalse();
+  });
+
+  test("shows missing, disabled, partial, stale, and unavailable states truthfully", () => {
+    const response = aiUsageResponse();
+    response.subscriptions.providers = [response.subscriptions.providers[0]];
+    const missing = buildAiUsageView(aiUsageSource(response), fixedNowMs);
+    const chatgpt = missing.providers.find((provider) => provider.provider === "chatgpt_codex");
+    expect(chatgpt?.availability).toBe("unavailable");
+    expect(chatgpt?.windows).toEqual([]);
+    expect(chatgpt?.detail).toContain("No subscription limit data");
+
+    const disabled = aiUsageResponse({
+      metadata: {
+        ...aiUsageResponse().metadata,
+        source: "disabled",
+        availability: "disabled",
+        freshness: "unavailable",
+      },
+      subscriptions: { providers: [] },
+      project_usage: {
+        ...aiUsageResponse().project_usage,
+        availability: "disabled",
+        summary: null,
+      },
+    });
+    const disabledView = buildAiUsageView(aiUsageSource(disabled), fixedNowMs);
+    expect(disabledView.availability).toBe("disabled");
+    expect(disabledView.providers.every((provider) => provider.availability === "disabled")).toBeTrue();
+    expect(disabledView.localScope.availability).toBe("disabled");
+    expect(disabledView.localScope.summary).toBeNull();
+
+    const stale = aiUsageResponse({
+      metadata: {
+        ...aiUsageResponse().metadata,
+        freshness: "stale",
+        snapshot_age_seconds: 90,
+      },
+      freshness: "stale",
+    });
+    const staleView = buildAiUsageView(aiUsageSource(stale), fixedNowMs);
+    expect(staleView.availability).toBe("stale");
+    expect(staleView.freshness).toBe("stale");
+
+    const partial = aiUsageResponse({
+      metadata: {
+        ...aiUsageResponse().metadata,
+        availability: "partial",
+        partial: true,
+      },
+    });
+    const partialView = buildAiUsageView(aiUsageSource(partial), fixedNowMs);
+    expect(partialView.availability).toBe("partial");
+    expect(partialView.state).toBe("partial");
+
+    const unavailable = buildAiUsageView(
+      aiUsageSource(null, { error: "AI usage bridge unavailable" }),
+      fixedNowMs,
+    );
+    expect(unavailable.availability).toBe("unavailable");
+    expect(unavailable.error).toContain("unavailable");
+    expect(unavailable.providers.every((provider) => provider.windows.length === 0)).toBeTrue();
+    expect(unavailable.localScope.summary).toBeNull();
+    expect(unavailable.canRetry).toBeTrue();
+  });
+
+  test("handles unavailable windows and genuine zero local usage distinctly", () => {
+    const response = aiUsageResponse();
+    response.subscriptions.providers[0].windows = [
+      {
+        key: "weekly",
+        label: "Weekly",
+        status: "unknown",
+        used_percent: null,
+        remaining_percent: null,
+        resets_at_unix_sec: null,
+        window_duration_minutes: null,
+      },
+    ];
+    response.project_usage.summary = {
+      input_tokens: 0,
+      output_tokens: 0,
+      cache_read_tokens: 0,
+      cache_write_tokens: 0,
+      total_tokens: 0,
+      request_count: 0,
+      cache_hit_ratio: null,
+      cost: { status: "available", basis: "catalog_estimate", total_nano_usd: 0 },
+      status: "available",
+    };
+    const view = buildAiUsageView(aiUsageSource(response), fixedNowMs);
+    const window = view.providers[0].windows[0];
+    expect(window.usedLabel).toBe("Usage unavailable");
+    expect(window.remainingLabel).toBe("Remaining unavailable");
+    expect(window.resetCountdown).toBe("Reset unavailable");
+    expect(view.localScope.availability).toBe("available");
+    expect(view.localScope.summary?.totalTokensLabel).toBe("0");
+    expect(view.localScope.summary?.requestCountLabel).toBe("0");
+  });
+
+  test("updates reset countdowns from local time and preserves default query behavior", () => {
+    const response = aiUsageResponse();
+    const earlier = buildAiUsageView(aiUsageSource(response), fixedNowMs);
+    const later = buildAiUsageView(aiUsageSource(response), fixedNowMs + 5 * 60_000);
+    expect(earlier.providers[0].windows[0].resetCountdown).toBe("Resets in 10m");
+    expect(later.providers[0].windows[0].resetCountdown).toBe("Resets in 5m");
+    expect(defaultAiUsageQuery()).toEqual({
+      period: "daily",
+      from: "",
+      to: "",
+      provider: "",
+      model: "",
+      project: "",
+      worktree: "",
+      session: "",
+    });
+    expect(buildAiUsageQueryString(defaultAiUsageQuery())).toBe("period=daily");
+  });
+});
+
+describe("Infrastructure service health and branches", () => {
+  test("reports backend, collector, and Docker service health truthfully", () => {
+    const healthy = buildDashboardView(baseInput());
+    const health = Object.fromEntries(
+      healthy.infrastructure.serviceHealth.items.map((item) => [item.key, item]),
+    );
+    expect(health.backend.availability).toBe("available");
+    expect(health.backend.statusLabel).toBe("Backend connected");
+    expect(health.collector.availability).toBe("available");
+    expect(health.collector.statusLabel).toBe("Connected");
+    expect(health.docker.availability).toBe("available");
+    expect(health.docker.statusLabel).toBe("Available");
+
+    const degraded = buildDashboardView(
+      baseInput({
+        healthState: "unavailable",
+        system: source(
+          status(systemSnapshot(), { freshness: "stale", age: 45, connected: true }),
+        ),
+        containers: source(
+          status(containersSnapshot([], { dockerStatus: "disabled", dockerReason: "off" })),
+        ),
+      }),
+    );
+    const degradedHealth = Object.fromEntries(
+      degraded.infrastructure.serviceHealth.items.map((item) => [item.key, item]),
+    );
+    expect(degradedHealth.backend.availability).toBe("unavailable");
+    expect(degradedHealth.collector.availability).toBe("stale");
+    expect(degradedHealth.collector.detail).toContain("System");
+    expect(degradedHealth.docker.availability).toBe("disabled");
+    expect(degradedHealth.docker.statusLabel).toBe("Disabled");
+
+    const unknown = buildDashboardView(
+      baseInput({
+        system: { status: null, error: null, loading: false },
+        containers: { status: null, error: null, loading: false },
+        projects: { status: null, error: null, loading: false },
+        agents: { status: null, error: null, loading: false },
+        openspec: { status: null, error: null, loading: false },
+      }),
+    );
+    const unknownCollector = unknown.infrastructure.serviceHealth.items.find(
+      (item) => item.key === "collector",
+    );
+    expect(unknownCollector?.availability).toBe("unavailable");
+    expect(unknownCollector?.statusLabel).toBe("Unknown");
+  });
+
+  test("prioritizes conflicted, dirty, and active branches with detached and partial states", () => {
+    const input = baseInput({
+      projects: source(
+        status(
+          projectsSnapshot([
+            project("demo", {
+              branch: "main",
+              working_tree: cleanTree(),
+              worktrees: [
+                worktree("/tmp/clean-wt", {
+                  branch: "feat/clean",
+                  working_tree: cleanTree(),
+                }),
+                worktree("/tmp/active-wt", {
+                  branch: "feat/active",
+                  working_tree: cleanTree(),
+                }),
+                worktree("/tmp/dirty-wt", {
+                  branch: "feat/dirty",
+                  working_tree: dirtyTree(),
+                }),
+                worktree("/tmp/conflict-wt", {
+                  branch: null,
+                  detached_head: true,
+                  working_tree: dirtyTree({ conflicted: 2, has_conflicts: true }),
+                }),
+              ],
+            }),
+          ]),
+        ),
+      ),
+      agents: source(
+        status(
+          agentsSnapshot([
+            agentRecord("working", "working", {
+              workspace: {
+                workspace_path: "/tmp/active-wt",
+                match_kind: "worktree",
+                project_name: "demo",
+                project_path: "/tmp/demo",
+                worktree_path: "/tmp/active-wt",
+                branch: "feat/active",
+              },
+            }),
+          ]),
+        ),
+      ),
+    });
+    const view = buildDashboardView(input);
+    expect(view.activeDevelopment.branches.items.map((item) => item.branch)).toEqual([
+      null,
+      "feat/dirty",
+      "feat/active",
+      "feat/clean",
+      "main",
+    ]);
+    expect(view.activeDevelopment.branches.items[0]).toMatchObject({
+      kind: "worktree",
+      branch: null,
+      detachedHead: true,
+      dirty: true,
+      conflicted: 2,
+    });
+    expect(view.activeDevelopment.branches.items[2]).toMatchObject({
+      branch: "feat/active",
+      activeAgents: 1,
+    });
+    expect(view.activeDevelopment.branches.detail).toContain("2 dirty");
+    expect(view.activeDevelopment.branches.detail).toContain("1 active");
+    expect(view.activeDevelopment.branches.detail).toContain("1 conflicted");
+
+    const truncated = buildDashboardView(
+      baseInput({
+        projects: source(
+          status(projectsSnapshot([project("demo")], { truncated: true })),
+        ),
+      }),
+    );
+    expect(truncated.activeDevelopment.branches.availability).toBe("partial");
+  });
+
+  test("treats intentionally disabled integrations as informational instead of warnings", () => {
+    const view = buildDashboardView(
+      baseInput({
+        containers: source(
+          status(containersSnapshot([], { dockerStatus: "disabled", dockerReason: "off" })),
+        ),
+        tasks: taskSource(null, {
+          featureError: taskFeatureError("tasks_disabled", "disabled"),
+        }),
+        aiUsage: aiUsageSource(
+          aiUsageResponse({
+            metadata: {
+              ...aiUsageResponse().metadata,
+              source: "disabled",
+              availability: "disabled",
+              freshness: "unavailable",
+            },
+            subscriptions: { providers: [] },
+          }),
+        ),
+        agents: source(
+          status(
+            agentsSnapshot([], {
+              integrations: [
+                { kind: "pi_project_status_bridge", status: "disabled" },
+                { kind: "workmux_native_status", status: "unsupported" },
+              ],
+            }),
+          ),
+        ),
+      }),
+    );
+    expect(view.attention.items).toEqual([]);
+    expect(view.attention.informational.some((item) => item.kind === "task_error")).toBeTrue();
+    expect(view.attention.informational.some((item) => item.kind === "ai_usage_error")).toBeTrue();
+    expect(
+      view.attention.informational.some((item) => item.kind === "container_health_unavailable"),
+    ).toBeTrue();
+    expect(view.attention.complete).toBeFalse();
+  });
+
+  test("includes task and AI usage failures in warnings without a false all-clear", () => {
+    const view = buildDashboardView(
+      baseInput({
+        tasks: taskSource(null, { error: "tasks timeout" }),
+        aiUsage: aiUsageSource(null, { error: "ai usage timeout" }),
+      }),
+    );
+    expect(view.attention.items.some((item) => item.kind === "task_error")).toBeTrue();
+    expect(view.attention.items.some((item) => item.kind === "ai_usage_error")).toBeTrue();
+    expect(view.attention.complete).toBeFalse();
+  });
 });
