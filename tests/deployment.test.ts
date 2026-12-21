@@ -5978,3 +5978,392 @@ describe("transactional rollback hardening and schema compatibility", () => {
   }, 40000);
 
 });
+
+describe("inactive release staging", () => {
+  function makeStagingArtifact(label: string, version = "3.0.0", commit = "stg333") {
+    const artifact = makeTemp(`stage-${label}-artifact`);
+    makeStaticDir(artifact);
+    expect(packageRelease(artifact, version, commit).code).toBe(0);
+    return {
+      artifact,
+      sourceRoot: path.join(artifact, "opt"),
+      releaseName: `${version}-${commit}`,
+    };
+  }
+
+  function makeProductionState(root: string) {
+    const env = testEnv(root);
+    const deployRoot = env.MOTO_DEPLOY_ROOT;
+    const oldRelease = path.join(deployRoot, "releases", "old-0.9.0");
+    fs.mkdirSync(oldRelease, { recursive: true });
+    fs.writeFileSync(path.join(oldRelease, "sentinel"), "retained-old-release\n");
+    fs.symlinkSync("releases/old-0.9.0", path.join(deployRoot, "current"));
+    fs.mkdirSync(env.MOTO_DEPLOY_ETC_DIR, { recursive: true });
+    fs.writeFileSync(path.join(env.MOTO_DEPLOY_ETC_DIR, "api.env"), "MOTO_TASKS_ENABLED=false\n");
+    fs.writeFileSync(path.join(env.MOTO_DEPLOY_ETC_DIR, "collector.env"), "MOTO_DOCKER_ENABLED=false\n");
+    fs.mkdirSync(env.MOTO_DEPLOY_SYSTEMD_DIR, { recursive: true });
+    fs.writeFileSync(
+      path.join(env.MOTO_DEPLOY_SYSTEMD_DIR, "moto-dev-center-api.service"),
+      "[Service]\nExecStart=/opt/moto-dev-center/current/bin/moto-dev-center-api\n"
+    );
+    const credentialsDir = path.join(root, "credentials");
+    fs.mkdirSync(credentialsDir, { recursive: true });
+    const credentialFile = path.join(credentialsDir, "opencode-api-key");
+    fs.writeFileSync(credentialFile, "synthetic-stage-credential-not-real\n");
+    const taskDb = path.join(root, "tasks-state", "tasks.sqlite3");
+    const aiDb = path.join(root, "ai-state", "usage.sqlite3");
+    fs.mkdirSync(path.dirname(taskDb), { recursive: true });
+    fs.mkdirSync(path.dirname(aiDb), { recursive: true });
+    fs.writeFileSync(taskDb, "synthetic-task-db-bytes\n");
+    fs.writeFileSync(aiDb, "synthetic-ai-db-bytes\n");
+    const trackedFiles = [
+      path.join(env.MOTO_DEPLOY_ETC_DIR, "api.env"),
+      path.join(env.MOTO_DEPLOY_ETC_DIR, "collector.env"),
+      path.join(env.MOTO_DEPLOY_SYSTEMD_DIR, "moto-dev-center-api.service"),
+      credentialFile,
+      taskDb,
+      aiDb,
+      path.join(oldRelease, "sentinel"),
+    ];
+    const snapshot = () => ({
+      current: fs.readlinkSync(path.join(deployRoot, "current")),
+      files: Object.fromEntries(
+        trackedFiles.map((file) => [file, fs.readFileSync(file).toString("base64")])
+      ),
+      etcEntries: fs.readdirSync(env.MOTO_DEPLOY_ETC_DIR).sort(),
+      systemdEntries: fs.readdirSync(env.MOTO_DEPLOY_SYSTEMD_DIR).sort(),
+      credentialEntries: fs.readdirSync(credentialsDir).sort(),
+      oldReleaseEntries: fs.readdirSync(oldRelease).sort(),
+    });
+    return {
+      env,
+      deployRoot,
+      oldRelease,
+      trackedFiles,
+      credentialFile,
+      taskDb,
+      aiDb,
+      snapshot,
+    };
+  }
+
+  function stageArgs(sourceRoot: string, releaseName: string, extra: string[] = []) {
+    return ["stage", "--source-root", sourceRoot, "--release", releaseName, ...extra];
+  }
+
+  function stagingEntries(deployRoot: string) {
+    const releasesDir = path.join(deployRoot, "releases");
+    if (!fs.existsSync(releasesDir)) return [];
+    return fs
+      .readdirSync(releasesDir)
+      .filter((name) => name.startsWith(".staging."));
+  }
+
+  test("successful staging publishes an inactive release and preserves production state", () => {
+    const root = makeTemp("stage-success-root");
+    const admin = makeFakeAdmin(root);
+    const state = makeProductionState(root);
+    const artifact = makeStagingArtifact("success");
+    const env = admin.env(root);
+    const before = state.snapshot();
+    const result = runScript(
+      "deploy-production.sh",
+      stageArgs(artifact.sourceRoot, artifact.releaseName),
+      env
+    );
+    expect(result.code, `${result.stdout}\n${result.stderr}`).toBe(0);
+    expect(result.stdout).toContain("inactive release staged");
+    expect(result.stdout).toContain("not activated");
+    expect(result.stdout).not.toContain("systemctl");
+    const dest = path.join(state.deployRoot, "releases", artifact.releaseName);
+    expect(fs.existsSync(path.join(dest, "release.json"))).toBe(true);
+    expect(fs.existsSync(path.join(dest, "SHA256SUMS"))).toBe(true);
+    expect(fs.existsSync(path.join(dest, "bin", "moto-dev-center-api"))).toBe(true);
+    const checksum = Bun.spawnSync(["sha256sum", "-c", "--status", "SHA256SUMS"], { cwd: dest });
+    expect(checksum.exitCode).toBe(0);
+    expect(fs.statSync(path.join(dest, "release.json")).mode & 0o022).toBe(0);
+    expect(fs.statSync(path.join(dest, "bin", "moto-dev-center-api")).mode & 0o111).not.toBe(0);
+    expect(state.snapshot()).toEqual(before);
+    expect(fs.readlinkSync(path.join(state.deployRoot, "current"))).toBe(
+      "releases/old-0.9.0"
+    );
+    expect(stagingEntries(state.deployRoot)).toEqual([]);
+    const log = fakeLog(root);
+    expect(log).not.toMatch(/systemctl|groupadd|useradd|usermod|groupdel|userdel/);
+  }, 30000);
+
+  test("checksum failure refuses publication and leaves no staging artifacts", () => {
+    const root = makeTemp("stage-checksum-root");
+    const admin = makeFakeAdmin(root);
+    const state = makeProductionState(root);
+    const artifact = makeStagingArtifact("checksum");
+    const releaseDir = path.join(artifact.sourceRoot, "releases", artifact.releaseName);
+    fs.appendFileSync(path.join(releaseDir, "release.json"), "\n");
+    const env = admin.env(root);
+    const before = state.snapshot();
+    const beforeLog = fakeLog(root);
+    const result = runScript(
+      "deploy-production.sh",
+      stageArgs(artifact.sourceRoot, artifact.releaseName),
+      env
+    );
+    expect(result.code).not.toBe(0);
+    expect(result.stderr).toContain("checksum verification failed");
+    expect(fs.existsSync(path.join(state.deployRoot, "releases", artifact.releaseName))).toBe(false);
+    expect(stagingEntries(state.deployRoot)).toEqual([]);
+    expect(state.snapshot()).toEqual(before);
+    expect(fakeLog(root).slice(beforeLog.length)).not.toMatch(/systemctl/);
+  }, 30000);
+
+  test("rejects invalid manifest metadata before publication", () => {
+    const root = makeTemp("stage-manifest-root");
+    const admin = makeFakeAdmin(root);
+    const state = makeProductionState(root);
+    const artifact = makeStagingArtifact("manifest");
+    const releaseDir = path.join(artifact.sourceRoot, "releases", artifact.releaseName);
+    rewriteReleaseManifest(releaseDir, (manifest) => {
+      manifest.name = "not-moto-dev-center";
+    });
+    const env = admin.env(root);
+    const before = state.snapshot();
+    const result = runScript(
+      "deploy-production.sh",
+      stageArgs(artifact.sourceRoot, artifact.releaseName),
+      env
+    );
+    expect(result.code).not.toBe(0);
+    expect(result.stderr).toContain("release manifest name must be moto-dev-center");
+    expect(fs.existsSync(path.join(state.deployRoot, "releases", artifact.releaseName))).toBe(false);
+    expect(stagingEntries(state.deployRoot)).toEqual([]);
+    expect(state.snapshot()).toEqual(before);
+  }, 30000);
+
+  test("refuses an existing destination release without modifying it", () => {
+    const root = makeTemp("stage-existing-root");
+    const admin = makeFakeAdmin(root);
+    const state = makeProductionState(root);
+    const artifact = makeStagingArtifact("existing");
+    const dest = path.join(state.deployRoot, "releases", artifact.releaseName);
+    fs.mkdirSync(dest, { recursive: true });
+    fs.writeFileSync(path.join(dest, "sentinel"), "already-retained\n");
+    const env = admin.env(root);
+    const before = state.snapshot();
+    const result = runScript(
+      "deploy-production.sh",
+      stageArgs(artifact.sourceRoot, artifact.releaseName),
+      env
+    );
+    expect(result.code).not.toBe(0);
+    expect(result.stderr).toContain("refusing to overwrite existing release");
+    expect(fs.readFileSync(path.join(dest, "sentinel"), "utf8")).toBe("already-retained\n");
+    expect(fs.existsSync(path.join(dest, "release.json"))).toBe(false);
+    expect(stagingEntries(state.deployRoot)).toEqual([]);
+    expect(state.snapshot()).toEqual(before);
+  }, 30000);
+
+  test("rejects unsafe release names, source symlinks, and path escapes before mutation", () => {
+    const root = makeTemp("stage-unsafe-root");
+    const admin = makeFakeAdmin(root);
+    const state = makeProductionState(root);
+    const artifact = makeStagingArtifact("unsafe");
+    const env = admin.env(root);
+    const before = state.snapshot();
+    const outside = makeTemp("stage-outside");
+    fs.mkdirSync(outside, { recursive: true });
+    fs.writeFileSync(path.join(outside, "outside.txt"), "must-not-copy");
+
+    const traversal = runScript(
+      "deploy-production.sh",
+      ["stage", "--source-root", artifact.sourceRoot, "--release", "../escape"],
+      env
+    );
+    expect(traversal.code).not.toBe(0);
+    expect(traversal.stderr).toContain("invalid release name");
+
+    const sourceRelease = path.join(artifact.sourceRoot, "releases", artifact.releaseName);
+    fs.symlinkSync(outside, path.join(sourceRelease, "share", "web", "escape-link"));
+    const symlink = runScript(
+      "deploy-production.sh",
+      stageArgs(artifact.sourceRoot, artifact.releaseName),
+      env
+    );
+    expect(symlink.code).not.toBe(0);
+    expect(symlink.stderr).toContain("must not contain symlinks");
+    expect(fs.existsSync(path.join(state.deployRoot, "releases", artifact.releaseName))).toBe(false);
+    expect(stagingEntries(state.deployRoot)).toEqual([]);
+    expect(state.snapshot()).toEqual(before);
+
+    // Source release directory itself as a symlink escaping releases/ is rejected.
+    const artifact2 = makeStagingArtifact("unsafe-release-link");
+    const externalRelease = makeTemp("stage-external-release");
+    fs.cpSync(
+      path.join(artifact2.sourceRoot, "releases", artifact2.releaseName),
+      path.join(externalRelease, "release"),
+      { recursive: true }
+    );
+    fs.rmSync(path.join(artifact2.sourceRoot, "releases", artifact2.releaseName), {
+      recursive: true,
+    });
+    fs.symlinkSync(
+      path.join(externalRelease, "release"),
+      path.join(artifact2.sourceRoot, "releases", artifact2.releaseName)
+    );
+    const symlinkedRelease = runScript(
+      "deploy-production.sh",
+      stageArgs(artifact2.sourceRoot, artifact2.releaseName),
+      env
+    );
+    expect(symlinkedRelease.code).not.toBe(0);
+    expect(symlinkedRelease.stderr).toContain("source release not found or symlinked");
+    expect(stagingEntries(state.deployRoot)).toEqual([]);
+    expect(state.snapshot()).toEqual(before);
+  }, 30000);
+
+  test("concurrent staging attempts publish at most once without overwriting", async () => {
+    const root = makeTemp("stage-concurrent-root");
+    const admin = makeFakeAdmin(root);
+    const state = makeProductionState(root);
+    const artifact = makeStagingArtifact("concurrent");
+    const env = admin.env(root);
+    const before = state.snapshot();
+    const cleanEnv = Object.fromEntries(
+      Object.entries(process.env).filter(([key]) => !key.startsWith("MOTO_"))
+    );
+    const spawnStage = () =>
+      Bun.spawn(
+        [
+          "bash",
+          path.join(SCRIPTS, "deploy-production.sh"),
+          ...stageArgs(artifact.sourceRoot, artifact.releaseName),
+        ],
+        {
+          cwd: REPO_ROOT,
+          env: { ...cleanEnv, ...env },
+          stdout: "pipe",
+          stderr: "pipe",
+        }
+      );
+    const [first, second] = await Promise.all([spawnStage(), spawnStage()]);
+    const codes = await Promise.all([first.exited, second.exited]);
+    await Promise.all([first.stdout.text(), first.stderr.text(), second.stdout.text(), second.stderr.text()]);
+    expect(codes.filter((code) => code === 0).length).toBe(1);
+    expect(codes.filter((code) => code !== 0).length).toBe(1);
+    const dest = path.join(state.deployRoot, "releases", artifact.releaseName);
+    const checksum = Bun.spawnSync(["sha256sum", "-c", "--status", "SHA256SUMS"], { cwd: dest });
+    expect(checksum.exitCode).toBe(0);
+    expect(stagingEntries(state.deployRoot)).toEqual([]);
+    expect(state.snapshot()).toEqual(before);
+  }, 30000);
+
+  test("a skipped no-clobber move is not reported as success and never removes another transaction's release", () => {
+    const root = makeTemp("stage-skipped-move-root");
+    const admin = makeFakeAdmin(root);
+    const state = makeProductionState(root);
+    const artifact = makeStagingArtifact("skipped-move");
+    const env = admin.env(root);
+    const dest = path.join(state.deployRoot, "releases", artifact.releaseName);
+    const before = state.snapshot();
+    const fakeMv = path.join(root, "fake-admin-bin", "mv");
+    fs.writeFileSync(
+      fakeMv,
+      `#!/usr/bin/env bash
+set -euo pipefail
+mkdir -p "${dest}"
+printf 'other-transaction-release\\n' > "${dest}/other-release"
+exit 0
+`
+    );
+    fs.chmodSync(fakeMv, 0o755);
+    const result = runScript(
+      "deploy-production.sh",
+      stageArgs(artifact.sourceRoot, artifact.releaseName),
+      env
+    );
+    expect(result.code).not.toBe(0);
+    expect(result.stderr).toContain("concurrent staging attempt refused");
+    expect(result.stdout).not.toContain("inactive release staged");
+    expect(fs.readFileSync(path.join(dest, "other-release"), "utf8")).toBe(
+      "other-transaction-release\n"
+    );
+    expect(fs.existsSync(path.join(dest, "release.json"))).toBe(false);
+    expect(stagingEntries(state.deployRoot)).toEqual([]);
+    expect(state.snapshot()).toEqual(before);
+  }, 30000);
+
+  test("failed publish cleanup removes only transaction staging artifacts", () => {
+    const root = makeTemp("stage-cleanup-root");
+    const admin = makeFakeAdmin(root);
+    const state = makeProductionState(root);
+    const artifact = makeStagingArtifact("cleanup");
+    const env = admin.env(root);
+    const before = state.snapshot();
+    const fakeMv = path.join(root, "fake-admin-bin", "mv");
+    fs.writeFileSync(fakeMv, "#!/usr/bin/env bash\nexit 1\n");
+    fs.chmodSync(fakeMv, 0o755);
+    let result = runScript(
+      "deploy-production.sh",
+      stageArgs(artifact.sourceRoot, artifact.releaseName),
+      env
+    );
+    expect(result.code).not.toBe(0);
+    expect(result.stderr).toContain("failed to atomically publish");
+    expect(fs.existsSync(path.join(state.deployRoot, "releases", artifact.releaseName))).toBe(false);
+    expect(stagingEntries(state.deployRoot)).toEqual([]);
+    expect(state.snapshot()).toEqual(before);
+    fs.rmSync(fakeMv);
+
+    // Fresh deployment root directories created by a failed stage transaction are cleaned too.
+    const freshRoot = makeTemp("stage-cleanup-fresh");
+    const freshAdmin = makeFakeAdmin(freshRoot);
+    const freshEnv = freshAdmin.env(freshRoot);
+    fs.writeFileSync(path.join(freshRoot, "fake-admin-bin", "mv"), "#!/usr/bin/env bash\nexit 1\n");
+    fs.chmodSync(path.join(freshRoot, "fake-admin-bin", "mv"), 0o755);
+    const freshResult = runScript(
+      "deploy-production.sh",
+      stageArgs(artifact.sourceRoot, artifact.releaseName),
+      freshEnv
+    );
+    expect(freshResult.code).not.toBe(0);
+    expect(fs.existsSync(freshEnv.MOTO_DEPLOY_ROOT)).toBe(false);
+    expect(fs.existsSync(path.join(freshRoot, "opt"))).toBe(false);
+  }, 30000);
+
+  test("dry-run is non-mutating and actual staging requires root outside test mode", () => {
+    const root = makeTemp("stage-dry-root");
+    const state = makeProductionState(root);
+    const artifact = makeStagingArtifact("dry");
+    const dryEnv = {
+      ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("MOTO_"))),
+      ...state.env,
+    };
+    const before = state.snapshot();
+    const releasesBefore = fs.readdirSync(path.join(state.deployRoot, "releases")).sort();
+    const dryRun = runScript(
+      "deploy-production.sh",
+      stageArgs(artifact.sourceRoot, artifact.releaseName, ["--dry-run"]),
+      dryEnv
+    );
+    expect(dryRun.code, `${dryRun.stdout}\n${dryRun.stderr}`).toBe(0);
+    expect(dryRun.stdout).toContain("[dry-run]");
+    expect(dryRun.stdout).toContain("atomically publish inactive release");
+    expect(fs.readdirSync(path.join(state.deployRoot, "releases")).sort()).toEqual(releasesBefore);
+    expect(stagingEntries(state.deployRoot)).toEqual([]);
+    expect(state.snapshot()).toEqual(before);
+    expect(fs.existsSync(path.join(state.deployRoot, "releases", artifact.releaseName))).toBe(false);
+
+    if ((process.getuid?.() ?? 0) !== 0) {
+      const admin = makeFakeAdmin(root);
+      const nonRootEnv = { ...admin.env(root) };
+      delete nonRootEnv.MOTO_DEPLOY_TEST_NONROOT_ROOT;
+      const refused = runScript(
+        "deploy-production.sh",
+        stageArgs(artifact.sourceRoot, artifact.releaseName),
+        nonRootEnv
+      );
+      expect(refused.code).not.toBe(0);
+      expect(refused.stderr).toContain("requires root");
+      expect(fs.existsSync(path.join(state.deployRoot, "releases", artifact.releaseName))).toBe(false);
+      expect(state.snapshot()).toEqual(before);
+    }
+  }, 30000);
+});

@@ -425,6 +425,13 @@ All host-mutating actions require root and explicit operator invocation; `--dry-
 # Validate current/requested release and installed/planned configuration (read-only)
 deploy/scripts/deploy-production.sh validate --release 0.1.0-586e48b
 
+# Validate and atomically stage an inactive release without activation
+sudo deploy/scripts/deploy-production.sh stage --source-root target/production-release --release <name>
+
+# Preview stage validation and planned publish actions without modifying host state
+deploy/scripts/deploy-production.sh stage --dry-run \
+  --source-root target/production-release --release <name>
+
 # Install release, service accounts/groups, runtime directory, env files, units, enable/start
 sudo deploy/scripts/deploy-production.sh install --release <name> [--no-start]
 
@@ -469,6 +476,8 @@ sudo deploy/scripts/deploy-production.sh rollback [--release <old-name>] [--no-s
 # Uninstall: stops/disables and removes deployment units only by default
 sudo deploy/scripts/deploy-production.sh uninstall [--purge-release-root] [--remove-accounts]
 ```
+
+`stage --source-root DIR --release NAME` is the dedicated inactive staging procedure. It requires root for actual publishing and a non-mutating `--dry-run` previews validation/planned staging without creating directories or changing files. It reuses the release resolution and validation helpers, checks release names and canonical paths, rejects symlink traversal/path escapes/non-regular entries, validates checksums, manifest metadata, safe permissions, required artifacts, and binary compatibility on both the source and the root-owned staged copy, and only then atomically publishes with no-clobber semantics so existing releases and concurrent attempts cannot be overwritten. Failed transactions remove only their own staging directory and newly created empty deployment directories; success is reported only after final validation. Staging never activates the release or modifies the current release symlink, services, accounts, configuration, credentials, databases, or unrelated state.
 
 `upgrade --source-root` accepts an unprivileged packaged release root, copies it into a root-owned staging directory under the deployment releases path, verifies checksums, manifest compatibility, and binary compatibility, validates migrated environment files and rendered systemd units against the staged release, and only then switches the `current` release symlink. Any failure before or after activation rolls back the current symlink, staged release, unit files, and environment files to their pre-upgrade state while retaining prior releases; `validate --artifact-only --source-root ...` checks package structure and binary compatibility without reading production environment files.
 
