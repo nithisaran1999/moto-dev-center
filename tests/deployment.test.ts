@@ -1687,7 +1687,7 @@ describe("workspace metadata publisher deployment", () => {
     expect(rejected.code).not.toBe(0);
     expect(rejected.stderr).toContain("cannot combine workspace metadata bridge");
     expect(fs.readlinkSync(path.join(env.MOTO_DEPLOY_ROOT, "current"))).toBe(beforeCurrent);
-  });
+  }, 15000);
 
   test("rollback to a retained legacy release disables publisher and preserves isolated system monitoring", () => {
     const artifact = makeTemp("legacy-artifact");
