@@ -8,6 +8,7 @@ description = "Shared domain contracts and metadata for Moto Dev Center"
 
 [dependencies]
 serde.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true

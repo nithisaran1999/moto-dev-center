@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/ai-usage-publisher", "crates/api", "crates/collector", "crates/core", "crates/docker", "crates/docker-publisher", "crates/publisher", "crates/workspace"]
+members = ["crates/ai-usage-publisher", "crates/api", "crates/collector", "crates/core", "crates/docker", "crates/docker-publisher", "crates/publisher", "crates/workspace", "crates/workspace-ops"]
 resolver = "3"
 
 [workspace.package]

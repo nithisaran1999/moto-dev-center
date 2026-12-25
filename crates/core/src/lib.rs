@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 pub mod ai_usage;
 pub mod collector;
 pub mod lifecycle;
+pub mod operations;
 pub mod tasks;
 pub mod workspace;
 
@@ -56,6 +57,14 @@ pub use lifecycle::{
     WorkspaceLifecycleContext, WorkspaceLifecycleResponse, WorktreeActivityState, WorktreeGitState,
     WorktreeLifecycle, WorktreeLifecycleAssessment, WorktreeMergeState, WorktreeUnpushedState,
     bounded_reason, validate_reason, validate_ref_like,
+};
+pub use operations::{
+    Blocker, BlockerCode, DEFAULT_PROTECTED_BRANCHES, EXECUTION_TIMEOUT_MS, FINGERPRINT_HEX_CHARS,
+    INSPECTION_TIMEOUT_MS, MAX_BRANCH_CHARS, MAX_GIT_OUTPUT_BYTES, MAX_MESSAGE_CHARS,
+    MAX_PATH_CHARS, MAX_PROTECTED_BRANCHES, OPERATOR_SCHEMA_VERSION, OperationAction,
+    OperationOutcome, OperatorOutcome, OperatorPlan, PreviewOutcome, bounded_message,
+    branch_directory_name, operator_plan_fingerprint, sha256_hex, validate_branch_name,
+    validate_canonical_path, validate_commit_id, validate_fingerprint,
 };
 pub use tasks::{
     AssociationResolution, AssociationResolutionState, CreateTaskRequest, EditTaskRequest,

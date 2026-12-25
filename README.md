@@ -109,6 +109,8 @@ The web dev server proxies `/api` to `http://127.0.0.1:3000`, so the browser can
 | `just deploy-check` | Syntax-check deployment scripts and run non-privileged deployment fixture tests |
 | `just dev-web` | Run only the SvelteKit web server (`web/`) |
 | `just smoke-dev` | Start the development stack with isolated temporary task state, verify API health, frontend reachability, and task API read/create/canonical-origin rejection checks, then stop all started processes |
+| `just workspace-preview` | Start an isolated temporary fixture preview of the manual operator CLI and read-only Dashboard guidance/lifecycle |
+| `just workspace-preview-verify` | Non-interactive isolated fixture verification of CLI preview/create, collector discovery, and absence of executable operation endpoints |
 | `just fmt` | Format Rust and frontend code |
 | `just lint` | Run clippy, Prettier check, ESLint, and svelte-check |
 | `just test` | Run backend tests and frontend checks |
@@ -167,6 +169,36 @@ The tracked `.workmux.yaml` uses `main` as the default base branch, creates work
    ```
 
    Open the pull request through the GitHub web UI, or use a host `gh` installation only if it already exists. Do not install host tools automatically. **Commits, pushes, merges, archives, and deployments are manual actions and are never performed automatically.**
+
+## Manual workspace creation CLI (creation-only MVP)
+
+The Dashboard and API are read-only for workspace operations: there is no executable creation endpoint, cleanup execution endpoint, arbitrary shell command, or browser-to-host execution. On Projects and Worktrees, the Dashboard displays manual operator guidance alongside existing read-only lifecycle monitoring and cleanup readiness blockers. Cleanup remains strictly read-only preview/lifecycle evidence.
+
+Workspace creation is a reviewed manual operator CLI run directly as the existing non-root workspace owner (never root/sudo). It requires an explicit read-only preview and fingerprint confirmation and uses fixed non-force Git arguments; no service accounts, ACLs, chown, wildcard `safe.directory`, global Git config changes, shell, fetch, Workmux, tmux, container, dependency, Pi, or agent launch occur.
+
+Release packaging includes the reviewed binary at `/opt/moto-dev-center/current/bin/moto-workspace-operator` (via the active release symlink, covered by `SHA256SUMS` and `has_workspace_operator` in `release.json`) and does **not** put it on `PATH` or install a service/account. Invoke it by absolute path as the non-root workspace owner:
+
+```bash
+OPERATOR="/opt/moto-dev-center/current/bin/moto-workspace-operator"
+
+# Read-only preview (prints exact path, pinned base commit, and fingerprint)
+"$OPERATOR" preview \
+  --project-path /canonical/path/to/project \
+  --worktree-root /canonical/path/to/worktrees \
+  --base-branch main \
+  --new-branch feat/my-branch
+
+# Explicit confirmation binding to the exact preview fingerprint
+"$OPERATOR" create \
+  --project-path /canonical/path/to/project \
+  --worktree-root /canonical/path/to/worktrees \
+  --base-branch main \
+  --new-branch feat/my-branch \
+  --expected-fingerprint PREVIEW_FINGERPRINT \
+  --confirm
+```
+
+Structured outcomes are `succeeded`, `rejected`, `failed`, and `partial_failure` with manual recovery guidance and no automatic retry/deletion. Created worktrees keep normal owner Git/Workmux/DevContainer usability. The Projects/Worktrees guidance is a compact collapsed-by-default disclosure below primary discovery/tables, with full commands only inside the expandable guide. Native-host fixture acceptance uses Python 3 and the release binary explicitly: `python3 scripts/workspace-operator-native-acceptance.py --release-dir /opt/moto-dev-center/current`. See [Manual workspace operations](docs/manual-workspace-operations.md) for validation, safety boundaries, isolated fixture preview (`just workspace-preview`), packaging, and tests. Dedicated executor identity/account/ACL/safe.directory automation is deferred future work and is not implemented, activated, or claimed natively verified in this change.
 
 ## Concurrent workspaces and port limitations
 
