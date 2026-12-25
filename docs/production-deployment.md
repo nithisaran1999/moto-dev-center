@@ -33,6 +33,37 @@ The active production deployment publishes workspace metadata through the isolat
 - Schema-v1 project snapshots may add optional per-worktree lifecycle Git signals (integration branch/source, local merge/unpushed observations, activity timestamp, and bounded reasons). Older schema-v1 snapshots without them remain compatible and produce unknown lifecycle assessment, not assumed-safe states. The bridge strictly validates present lifecycle enums/counts/refs/reasons/timestamps and rejects unknown or malformed lifecycle fields as unavailable. Lifecycle collection remains inside the publisher's existing bounded local read-only Git scope; the collector still reads only the validated bridge and gains no repository, network, shell, task-database, or mutation access. Publisher permissions, atomic writes, snapshot bounds, service accounts/groups, and startup least-privilege checks are unchanged. An optional `MOTO_PROJECT_INTEGRATION_BRANCHES` publisher setting can provide validated per-project integration overrides; no override is required and no remote fetch occurs.
 - Docker monitoring remains disabled by default in deployment assets; no Docker socket/group access is granted to API, collector, or workspace publisher by default. The dedicated Docker metadata publisher/bridge was explicitly activated under separate operator approval and natively verified on Arch Linux; the verification evidence and untested boundaries are recorded below.
 
+## Manual workspace creation CLI (no production executor activation)
+
+Workspace operations in this change are a **manual operator CLI** only. Production deployment assets and procedures are unchanged: no dedicated workspace executor account/group, systemd socket/service unit, runtime/state directory, grant manifest, ACL/default ACL grant, ownership change, wildcard `safe.directory`, or native isolation harness is installed or activated. Existing read-only workspace metadata publisher/bridge, lifecycle monitoring, Docker/AI usage/Task production behavior, and current service isolation remain unchanged.
+
+Release packaging includes `bin/moto-workspace-operator` in each versioned release (checksummed in `SHA256SUMS`, declared as component `workspace_operator`/`has_workspace_operator: true` in `release.json`, compatibility-checked, and validated on install/upgrade/rollback artifact checks). It is **not** added to `PATH` and no systemd service, account, group, socket, or state directory is provisioned. The operator obtains the reviewed binary from `/opt/moto-dev-center/current/bin/moto-workspace-operator` (or a retained `/opt/moto-dev-center/releases/<name>/bin/moto-workspace-operator`) and invokes that absolute path directly as the non-root workspace owner with explicit canonical project/worktree paths, preview, exact fingerprint, and `--confirm`; follow [Manual workspace operations](manual-workspace-operations.md). Do not assume `moto-workspace-operator` is already on `PATH`.
+
+The Dashboard/API serve only static manual guidance (compact collapsed-by-default disclosure after primary discovery/worktree tables, full commands inside the expandable guide) and existing read-only metadata/lifecycle routes; no executable creation, cleanup preview, or cleanup execution API/UI route exists. Cleanup remains strictly read-only lifecycle/preview evidence and cleanup execution remains deferred.
+
+Production deployment scripts do not accept workspace-operations activation flags, create workspace-ops accounts/groups, alter ACLs, grant `safe.directory`, or run the CLI automatically. The dedicated executor/service-account/ACL/safe.directory automation and its native verification are deferred future work; no production native acceptance or deployment of that deferred architecture is claimed by this change. Isolated development/fixture verification uses temporary repositories and `just workspace-preview` / `just workspace-preview-verify` only, never production state or real repositories. Native-host fixture acceptance can be run manually as the non-root workspace owner with Python 3 against the explicit release directory: `python3 scripts/workspace-operator-native-acceptance.py --release-dir /opt/moto-dev-center/current` (no jq, Cargo, sudo, or PATH lookup).
+
+### Operator-confirmed manual CLI and UI acceptance record (2026-12-25)
+
+The operator completed the separate native-host and visual acceptance for `add-safe-workspace-operations` on 2026-12-25 using an acceptance-only release artifact packaged under the reviewed worktree (separate from production `/opt/moto-dev-center`):
+
+- Acceptance-only artifact release: `0.1.0-add-safe-workspace-operations-acceptance-20261225T145847Z` (shared worktree path `target/workspace-operator-native-acceptance-root/releases/...`; no production release was overwritten).
+- Native Arch Linux acceptance was run as the non-root user `moto` with the reviewed release binary and `scripts/workspace-operator-native-acceptance.py`; no sudo, Cargo, jq, real repository mutation, or deployment was used.
+- Release manifest and `SHA256SUMS` were verified, including `has_workspace_operator: true`/component `workspace_operator` and executable `bin/moto-workspace-operator`.
+- Result: `ALL_NATIVE_ACCEPTANCE_CHECKS_PASSED`.
+- All seven manual CLI acceptance checks passed:
+  1. Read-only preview
+  2. Explicit fingerprint confirmation
+  3. Successful workspace creation with existing repository/branch/worktree preservation
+  4. Duplicate branch rejection
+  5. Stale fingerprint rejection
+  6. Protected branch and unsafe path rejection
+  7. Compatibility with the workspace owner's normal Git workflow
+- Projects and Worktrees visual acceptance passed: collapsed-by-default manual guidance, expand/collapse behavior, explicit release binary paths (no `PATH` assumption), light/dark themes, and read-only Dashboard behavior were confirmed.
+- The release includes `bin/moto-workspace-operator` without installing any service, account, socket, privilege, or workspace mutation API endpoint.
+
+This record is acceptance evidence for the manual owner CLI and read-only UI only. The dedicated executor, distinct-UID/ACL/safe.directory automation, cleanup execution, and external-writer coordination remain deferred and unimplemented. The confirmed seven-check run did not separately exercise root/sudo/wrong-owner invocation refusal, timeout/failure/partial-failure native recovery, or host Workmux/persistent DevContainer usability for manually created worktrees; those remain unverified boundaries rather than claimed native passes.
+
 ## Dedicated AI usage monitoring (disabled by default, explicit opt-in)
 
 AI usage monitoring is provided by a dedicated `moto-dev-center-ai-usage-publisher.service` running `moto-ai-usage-publisher` under dedicated non-root account `moto-dev-center-ai-usage` (primary bridge group `moto-dev-center-ai-usage`, supplementary local-input group `moto-dev-center-ai-usage-local`, and credential group `moto-dev-center-ai-usage-creds`; all deployment-owned account/group names are validated against portable Linux 32-character limits before any deployment mutation). It is **disabled by default**; no provider network requests or credential reads occur until explicitly enabled. It writes owner-only SQLite state under `/var/lib/moto-dev-center-ai-usage` (`StateDirectory`, `0700`/`0600`) and atomically publishes strict schema-v1 metadata to `/run/moto-dev-center-ai-usage/snapshot.json` (`0750`/`0640`, group `moto-dev-center-ai-usage`). Collector reads only this validated bridge through `MOTO_AI_USAGE_METADATA_DIR` and read-only group/path access; it never reads credentials, isolated Codex auth, raw provider/Pi inputs, home directories, or transcripts and retains `ProtectHome=yes`, no Docker socket/group, and existing workspace/Pi isolation.
@@ -368,7 +399,7 @@ What activation provisions:
 
 ## Release packaging and compatibility
 
-Releases are root-owned, versioned directories under `/opt/moto-dev-center/releases/<version>-<short-sha>` with `bin/moto-dev-center-api`, `bin/moto-collector`, `bin/moto-workspace-publisher`, `bin/moto-docker-publisher`, `share/web/`, `README.md`, `SHA256SUMS` (including `release.json`), and `release.json`. Packaging rejects symlinks, unsafe roots, and missing compatibility metadata; validation checks checksum paths, root ownership, group/world writability, and binary compatibility. `/opt/moto-dev-center/current` is an atomically switched relative symlink constrained to `releases/`.
+Releases are root-owned, versioned directories under `/opt/moto-dev-center/releases/<version>-<short-sha>` with `bin/moto-dev-center-api`, `bin/moto-collector`, `bin/moto-workspace-publisher`, `bin/moto-docker-publisher`, `bin/moto-ai-usage-publisher`, `bin/moto-workspace-operator` (manual CLI; no service), `share/web/`, `README.md`, `SHA256SUMS` (including `release.json`), and `release.json`. Packaging rejects symlinks, unsafe roots, and missing compatibility metadata; validation checks checksum paths, root ownership, group/world writability, binary compatibility, and requires/checks the operator binary when `has_workspace_operator: true`. `/opt/moto-dev-center/current` is an atomically switched relative symlink constrained to `releases/`. The operator binary is invoked by absolute path through that release symlink; it is not installed into `PATH`.
 
 Non-privileged packaging example (after `just build`):
 
@@ -379,6 +410,8 @@ deploy/scripts/package-release.sh \
   --collector-bin target/release/moto-collector \
   --publisher-bin target/release/moto-workspace-publisher \
   --docker-publisher-bin target/release/moto-docker-publisher \
+  --ai-usage-publisher-bin target/release/moto-ai-usage-publisher \
+  --workspace-operator-bin target/release/moto-workspace-operator \
   --static-dir web/build \
   --version 0.1.0 \
   --git-commit "$(git rev-parse --short HEAD)" \
@@ -492,7 +525,7 @@ If an older retained release lacks schema metadata, prepare a new, separately na
 
 1. In a temporary checkout/worktree of the original source commit (for example `761bcd7` for `0.1.0-761bcd7`), verify the schema constants (`SCHEMA_VERSION` in `crates/api/src/tasks/store.rs` and `crates/ai-usage-publisher/src/store.rs`) and compare them read-only with the live `PRAGMA user_version` values before proceeding. Do not force a fallback when the original source supports an older schema than the live database.
 2. Build the release binaries and static SPA natively for the host from that commit using the locked dependencies; container-built binaries that fail host compatibility checks must not be used.
-3. From the current trusted repository, run `deploy/scripts/package-release.sh` with `--source-repo <temporary-original-checkout>`, explicit `--api-bin`/`--collector-bin`/`--publisher-bin`/`--docker-publisher-bin`/`--ai-usage-publisher-bin` and `--static-dir` pointing at those original-commit builds, and a new `--release-name <unique-fallback-name>` (for example `0.1.0-761bcd7-fallback`). Do not pass `--activate`; the packaging tool reads schema metadata from the original source checkout and records truthful `task_schema_version`/`ai_usage_schema_version` values without overwriting an existing retained release directory.
+3. From the current trusted repository, run `deploy/scripts/package-release.sh` with `--source-repo <temporary-original-checkout>`, explicit `--api-bin`/`--collector-bin`/`--publisher-bin`/`--docker-publisher-bin`/`--ai-usage-publisher-bin`/`--workspace-operator-bin` and `--static-dir` pointing at those original-commit builds, and a new `--release-name <unique-fallback-name>` (for example `0.1.0-761bcd7-fallback`). Do not pass `--activate`; the packaging tool reads schema metadata from the original source checkout and records truthful `task_schema_version`/`ai_usage_schema_version` values without overwriting an existing retained release directory.
 4. Validate the new release read-only with `deploy/scripts/deploy-production.sh validate --release <unique-fallback-name>` and confirm the original retained release manifest/checksums are unchanged. If the original source schema is compatible, rollback can use the fallback release; otherwise use a compatible release or the documented backup/restore procedure. Remove the temporary build checkout/worktree only after review.
 
 ### Automated verification record and remaining native limitations (`harden-deployment-recovery`)

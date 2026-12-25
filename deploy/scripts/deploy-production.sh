@@ -1231,6 +1231,9 @@ validate_release_structure() {
     [[ -x "$release_dir/bin/moto-docker-publisher" ]] || fail "missing executable Docker publisher binary"
     [[ -x "$release_dir/bin/moto-ai-usage-publisher" ]] || fail "missing executable AI usage publisher binary"
   fi
+  if grep -Eq '"has_workspace_operator"[[:space:]]*:[[:space:]]*true' "$release_dir/release.json"; then
+    [[ -x "$release_dir/bin/moto-workspace-operator" ]] || fail "missing executable workspace operator binary"
+  fi
   [[ -f "$release_dir/share/web/index.html" ]] || fail "missing static SPA index.html"
 }
 
@@ -1247,6 +1250,9 @@ validate_release_dir() {
   fi
   if [[ -x "$release_dir/bin/moto-ai-usage-publisher" ]]; then
     "$SCRIPT_DIR/check-binary-compat.sh" "$release_dir/bin/moto-ai-usage-publisher" >/dev/null || fail "AI usage publisher binary compatibility failed"
+  fi
+  if [[ -x "$release_dir/bin/moto-workspace-operator" ]]; then
+    "$SCRIPT_DIR/check-binary-compat.sh" "$release_dir/bin/moto-workspace-operator" >/dev/null || fail "workspace operator binary compatibility failed"
   fi
   if [[ "$(id -u)" -eq 0 || "$DEPLOY_ROOT" == "/opt/moto-dev-center" ]]; then
     if [[ -n "$(find "$release_dir" \( ! -uid 0 -o ! -gid 0 \) -print -quit)" ]]; then
@@ -1340,6 +1346,10 @@ validate_artifact_release() {
   "$SCRIPT_DIR/check-binary-compat.sh" "$release_dir/bin/moto-docker-publisher" >/dev/null || fail "Docker publisher binary compatibility failed"
   [[ -x "$release_dir/bin/moto-ai-usage-publisher" ]] || fail "missing executable AI usage publisher binary"
   "$SCRIPT_DIR/check-binary-compat.sh" "$release_dir/bin/moto-ai-usage-publisher" >/dev/null || fail "AI usage publisher binary compatibility failed"
+  if grep -Eq '"has_workspace_operator"[[:space:]]*:[[:space:]]*true' "$release_dir/release.json"; then
+    [[ -x "$release_dir/bin/moto-workspace-operator" ]] || fail "missing executable workspace operator binary"
+    "$SCRIPT_DIR/check-binary-compat.sh" "$release_dir/bin/moto-workspace-operator" >/dev/null || fail "workspace operator binary compatibility failed"
+  fi
   info "artifact validation passed: $release_dir"
 }
 

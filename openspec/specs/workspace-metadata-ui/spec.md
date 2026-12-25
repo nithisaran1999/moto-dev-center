@@ -90,7 +90,7 @@ The Overview dashboard SHALL aggregate real published project/worktree, agent, a
 - **THEN** affected Overview counts and lists are labeled partial or truncated and stale data is visibly marked stale with age
 
 ### Requirement: Workspace provenance and read-only presentation
-Workspace pages and Overview SHALL display snapshot provenance and collection/publication timestamps, clearly identifying native host data as host data and container test data as container data. All workspace views SHALL remain read-only with navigation, refresh, and retry controls only.
+Workspace pages and Overview SHALL display provenance and collection/publication timestamps, labeling host data as host and container data as container. Presentation SHALL remain read-only by default with navigation/refresh/retry only; manual operator CLI guidance may appear as static informational content, never as executable Dashboard create/cleanup controls or automatic/inline destructive actions.
 
 #### Scenario: Host published data is labeled host
 - **WHEN** workspace snapshots report host provenance from the native publisher
@@ -108,7 +108,7 @@ Automated frontend tests SHALL cover Projects, Worktrees, Agents, OpenSpec, and 
 - **THEN** it verifies all required workspace page states, Worktrees grouping, Overview aggregation, read-only controls, and provenance labels
 
 ### Requirement: Worktrees page lifecycle visibility and filters
-The Worktrees page SHALL extend the existing published project/worktree view with read-only lifecycle classifications, integration branch/merge/unpushed/activity reasons, cleanup readiness and blockers, associated task/agent context, and filters for Git, merge, unpushed, activity, and cleanup-readiness states. It MUST preserve existing publisher/provenance/freshness/degraded states and MUST NOT expose deletion, cleanup execution, branch/worktree/session removal, or Git mutation controls.
+The Worktrees page SHALL render published worktrees with read-only lifecycle classifications, reasons, cleanup readiness/blockers, task/agent context, filters, and truthful provenance/freshness/degraded states. It MAY show static manual operator CLI guidance. It MUST NOT expose create/cleanup execution, force, branch deletion, session removal, automatic cleanup, arbitrary shell, or Git mutation controls.
 
 #### Scenario: Worktree lifecycle details render
 - **WHEN** the lifecycle API returns linked-worktree assessments with clean/dirty/conflicted, merged/unmerged/unknown, unpushed, active/inactive/potentially-abandoned/unknown, and cleanup readiness states
@@ -120,7 +120,7 @@ The Worktrees page SHALL extend the existing published project/worktree view wit
 
 #### Scenario: Cleanup candidates are read-only
 - **WHEN** a worktree is classified `ready` or has blockers
-- **THEN** the page displays it as a read-only candidate with reasons/blockers and provides no cleanup, delete, branch removal, or execution action
+- **THEN** the page displays read-only candidate/blocker information and no cleanup preview or cleanup execution action; static manual CLI guidance does not provide Dashboard execution
 
 ### Requirement: Agents page lifecycle visibility and filters
 The Agents page SHALL extend existing agent metadata with lifecycle grouping and filters that distinguish working, idle, stale, unknown, waiting, completed, and error agents, canonical project/worktree association, and cleanup impact. It MUST label idle and unverifiable agents as not safe to terminate/cleanup blockers, preserve existing integration/provenance/truncation states, and expose no agent control actions.
@@ -149,7 +149,7 @@ Worktrees and Agents pages SHALL provide read-only deep links using allowlisted 
 - **THEN** the page shows a safe empty/ignored filter state with no error mutation, path guessing, or fabricated results
 
 ### Requirement: Lifecycle UI degraded states and design consistency
-Lifecycle UI additions SHALL remain compact and use the existing Svelte 5/Tailwind/shadcn-svelte/Lucide design system and existing themes without adding a new theme system, login/identity controls, or mutation controls. Lifecycle request loading, errors, retries, stale/unavailable/disabled/partial states, host/container provenance, and non-color-only accessible labels SHALL be explicit.
+Lifecycle UI additions SHALL remain compact and use the existing Svelte 5/Tailwind/shadcn-svelte/Lucide design system and existing themes without adding a new theme system, login/identity controls, or destructive mutation controls. Lifecycle request loading, errors, retries, stale/unavailable/disabled/partial states, host/container provenance, and non-color-only accessible labels SHALL be explicit.
 
 #### Scenario: Lifecycle API failure or degraded state is truthful
 - **WHEN** the lifecycle API request fails, times out, returns unavailable/disabled data, or reports stale/truncated context
@@ -165,3 +165,18 @@ Frontend tests SHALL cover strict parsing of lifecycle API responses, lifecycle/
 #### Scenario: Lifecycle frontend fixture matrix passes
 - **WHEN** frontend tests run
 - **THEN** they verify parsing, filters, navigation query encoding/validation, all lifecycle/cleanup/agent label states, degraded/unknown handling, and forbidden-control absence using deterministic fixtures
+
+### Requirement: Read-only Dashboard manual guidance without operation controls
+Projects and Worktrees SHALL display static manual CLI guidance clearly separate from existing read-only metadata/lifecycle. Dashboard code SHALL NOT include old operation stores/dialogs/history, execute creation/cleanup, fetch operation endpoints, invoke arbitrary commands, or imply automatic creation/fallback.
+
+#### Scenario: Guidance does not become an execution surface
+- **WHEN** Dashboard source/rendering is inspected
+- **THEN** guidance contains no forms, buttons, click handlers, fetch/API calls, or browser-to-host invocation and clearly says creation requires manual non-root operator CLI
+
+#### Scenario: Existing read-only features remain
+- **WHEN** manual guidance is present on Projects and Worktrees
+- **THEN** existing refresh/navigation/lifecycle filters/table/provenance/freshness behavior and corresponding tests remain intact
+
+#### Scenario: Static guidance preserves design and accessibility
+- **WHEN** manual operator guidance renders in light/dark themes and desktop/mobile layouts
+- **THEN** it reuses existing components/tokens, remains readable without overflow, uses text labels, and adds no execution/identity controls

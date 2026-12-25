@@ -138,7 +138,8 @@ clean:
 
 # Validate deployment scripts and fixtures without modifying host state
 deploy-check:
-    bash -n deploy/scripts/check-binary-compat.sh deploy/scripts/package-release.sh deploy/scripts/access-manage.sh deploy/scripts/deploy-production.sh deploy/scripts/verify-publisher-isolation.sh deploy/scripts/verify-collector-isolation.sh deploy/scripts/verify-docker-publisher-isolation.sh deploy/scripts/unit-grants-docker-group.sh deploy/scripts/access-probe.sh scripts/ai-usage-local-host-check.sh scripts/ai-usage-local-verify.sh scripts/container-pi scripts/pi-workspace.sh scripts/workspace-verify.sh
+    bash -n deploy/scripts/check-binary-compat.sh deploy/scripts/package-release.sh deploy/scripts/access-manage.sh deploy/scripts/deploy-production.sh deploy/scripts/verify-publisher-isolation.sh deploy/scripts/verify-collector-isolation.sh deploy/scripts/verify-docker-publisher-isolation.sh deploy/scripts/unit-grants-docker-group.sh deploy/scripts/access-probe.sh scripts/ai-usage-local-host-check.sh scripts/ai-usage-local-verify.sh scripts/container-pi scripts/pi-workspace.sh scripts/workspace-verify.sh scripts/workspace-preview.sh
+    python3 -c 'import ast, pathlib; ast.parse(pathlib.Path("scripts/workspace-operator-native-acceptance.py").read_text())'
     bun test tests/deployment.test.ts
 
 # Verify workspace paths, mounts, permissions, Git metadata, and SSH forwarding
@@ -172,3 +173,11 @@ setup-frozen:
 # Start the development stack, verify API health and frontend reachability, then stop it
 smoke-dev:
     @./scripts/smoke-dev.sh
+
+# Isolated temporary fixture preview of manual operator CLI + read-only UI
+workspace-preview:
+    @./scripts/workspace-preview.sh
+
+# Verify the isolated preview end to end (starts and stops only fixture services)
+workspace-preview-verify:
+    @./scripts/workspace-preview.sh --verify-startup

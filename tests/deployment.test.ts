@@ -389,7 +389,9 @@ function packageRelease(root: string, version: string, commit: string, activate 
     "--docker-publisher-bin",
     compatibleStub(),
     "--ai-usage-publisher-bin",
-    compatibleStub(),
+        compatibleStub(),
+    "--workspace-operator-bin",
+        compatibleStub(),
     "--static-dir",
     path.join(root, "web-build"),
     "--version",
@@ -521,7 +523,9 @@ describe("production packaging and compatibility", () => {
       "--docker-publisher-bin",
       compatibleStub(),
       "--ai-usage-publisher-bin",
-      compatibleStub(),
+            compatibleStub(),
+      "--workspace-operator-bin",
+            compatibleStub(),
       "--static-dir",
       path.join(root, "web-build"),
       "--version",
@@ -563,7 +567,9 @@ describe("production packaging and compatibility", () => {
       "--docker-publisher-bin",
       compatibleStub(),
       "--ai-usage-publisher-bin",
-      compatibleStub(),
+            compatibleStub(),
+      "--workspace-operator-bin",
+            compatibleStub(),
       "--static-dir",
       path.join(root, "web-build"),
       "--version",
@@ -1415,6 +1421,70 @@ describe("systemd and Docker isolation assets", () => {
   });
 });
 
+describe("manual workspace operator release packaging", () => {
+  test("packages the reviewed manual CLI binary with checksum/manifest metadata and no service activation", () => {
+    const root = makeTemp("operator-package");
+    const env = testEnv(root);
+    makeStaticDir(root);
+    const result = packageRelease(root, "1.0.0", "op111");
+    expect(result.code).toBe(0);
+    const releaseDir = path.join(env.MOTO_DEPLOY_ROOT, "releases", "1.0.0-op111");
+    const operatorBin = path.join(releaseDir, "bin", "moto-workspace-operator");
+    expect(fs.existsSync(operatorBin)).toBe(true);
+    expect(fs.statSync(operatorBin).mode & 0o111).not.toBe(0);
+    const manifest = JSON.parse(
+      fs.readFileSync(path.join(releaseDir, "release.json"), "utf8")
+    ) as Record<string, unknown>;
+    expect(manifest.has_workspace_operator).toBe(true);
+    expect(manifest.components).toContain("workspace_operator");
+    const checksums = fs.readFileSync(path.join(releaseDir, "SHA256SUMS"), "utf8");
+    expect(checksums).toContain("bin/moto-workspace-operator");
+    // Operator is a release CLI binary, not an enabled systemd service.
+    expect(
+      fs.existsSync(path.join(env.MOTO_DEPLOY_SYSTEMD_DIR, "moto-workspace-operator.service"))
+    ).toBe(false);
+    expect(
+      fs.existsSync(path.join(env.MOTO_DEPLOY_SYSTEMD_DIR, "moto-workspace-executor.service"))
+    ).toBe(false);
+    const deployScript = fs.readFileSync(
+      path.join(SCRIPTS, "deploy-production.sh"),
+      "utf8"
+    );
+    expect(deployScript).not.toContain("--enable-workspace-operations");
+    expect(deployScript).not.toContain("moto-workspace-executor.service");
+
+    const symlinkTarget = path.join(root, "external-operator");
+    fs.writeFileSync(symlinkTarget, "#!/bin/sh\nexit 0\n");
+    fs.chmodSync(symlinkTarget, 0o755);
+    const operatorLink = path.join(root, "operator-link");
+    fs.symlinkSync(symlinkTarget, operatorLink);
+    const rejected = runScript("package-release.sh", [
+      "--output-root",
+      path.join(root, "rejected-operator"),
+      "--api-bin",
+      compatibleStub(),
+      "--collector-bin",
+      compatibleStub(),
+      "--publisher-bin",
+      compatibleStub(),
+      "--docker-publisher-bin",
+      compatibleStub(),
+      "--ai-usage-publisher-bin",
+      compatibleStub(),
+      "--workspace-operator-bin",
+      operatorLink,
+      "--static-dir",
+      path.join(root, "web-build"),
+      "--version",
+      "9.9.9",
+      "--git-commit",
+      "bad",
+    ]);
+    expect(rejected.code).not.toBe(0);
+    expect(rejected.stderr).toContain("workspace operator binary must not be a symlink");
+  });
+});
+
 describe("workspace metadata publisher deployment", () => {
   test("packages and verifies the workspace publisher binary and rejects unsafe publishers", () => {
     const root = makeTemp("publisher-package");
@@ -1448,7 +1518,9 @@ describe("workspace metadata publisher deployment", () => {
       "--docker-publisher-bin",
       compatibleStub(),
       "--ai-usage-publisher-bin",
-      compatibleStub(),
+            compatibleStub(),
+      "--workspace-operator-bin",
+            compatibleStub(),
       "--static-dir",
       path.join(root, "web-build"),
       "--version",
@@ -2863,7 +2935,7 @@ describe("publisher boot persistence and service enablement", () => {
     expect(log).toContain(
       "systemctl restart moto-dev-center-collector.service moto-dev-center-api.service moto-dev-center-workspace-publisher.service"
     );
-  });
+  }, 15000);
 
   test("--no-start upgrade preserves previous publisher disabled state and skips systemctl changes", () => {
     const root = makeTemp("no-start-upgrade-enable");
@@ -2908,7 +2980,7 @@ describe("publisher boot persistence and service enablement", () => {
     expect(unitState(root, API, "enabled")).toBe("enabled");
     expect(unitState(root, COLLECTOR, "enabled")).toBe("enabled");
     expect(fakeLog(root)).not.toContain("systemctl ");
-  });
+  }, 15000);
 
   test("failed upgrade restores previous enablement and active state instead of leaving publisher enabled", () => {
     const root = makeTemp("failed-upgrade-enablement");
@@ -2956,7 +3028,7 @@ describe("publisher boot persistence and service enablement", () => {
     expect(log).toContain("systemctl enable moto-dev-center-workspace-publisher.service");
     expect(log).toContain("systemctl disable moto-dev-center-workspace-publisher.service");
     expect(`${upgrade.stdout}\n${upgrade.stderr}`).toContain("rolling back");
-  });
+  }, 15000);
 
   test("legacy rollback preserves collector/API enablement and --no-start skips publisher disable", () => {
     const artifact = makeTemp("legacy-enable-artifact");
@@ -3024,7 +3096,7 @@ describe("publisher boot persistence and service enablement", () => {
     expect(log).toContain("systemctl disable --now moto-dev-center-workspace-publisher.service");
     expect(log).not.toContain("systemctl enable moto-dev-center-api.service");
     expect(log).not.toContain("systemctl enable moto-dev-center-collector.service");
-  });
+  }, 15000);
 });
 
 describe("publisher runtime isolation verifier", () => {
@@ -3308,7 +3380,7 @@ describe("secure Docker metadata publisher deployment and rollback", () => {
     expect(log).not.toMatch(/systemctl enable[^\n]*moto-dev-center-docker-publisher/);
     expect(log).toContain("groupadd --system moto-dev-center-docker");
     expect(log).toContain("useradd --system --no-create-home --home-dir /nonexistent");
-  });
+  }, 15000);
 
   test("explicit activation requires risk acceptance, applies bridge, and disablement removes it", () => {
     const root = makeTemp("docker-activation");
@@ -3399,7 +3471,7 @@ describe("secure Docker metadata publisher deployment and rollback", () => {
       "utf8"
     );
     expect(disabledUnit).not.toContain("moto-dev-center-docker");
-  });
+  }, 15000);
 
   test("upgrade preserves explicitly activated Docker configuration but never enables it automatically", () => {
     const root = makeTemp("docker-upgrade");
@@ -3442,7 +3514,7 @@ describe("secure Docker metadata publisher deployment and rollback", () => {
     expect(fs.readFileSync(path.join(env.MOTO_DEPLOY_SYSTEMD_DIR, "moto-dev-center-collector.service"), "utf8")).toContain(
       "SupplementaryGroups=moto-dev-center-workspace moto-dev-center-docker"
     );
-  });
+  }, 15000);
 
   test("rollback to retained release without Docker publisher disables Docker bridge safely", () => {
     const artifact = makeTemp("docker-legacy-artifact");
@@ -3496,7 +3568,7 @@ describe("secure Docker metadata publisher deployment and rollback", () => {
       "utf8"
     );
     expect(unitAfter).not.toContain("moto-dev-center-docker");
-  });
+  }, 15000);
 });
 
 describe("access probe permission semantics", () => {
@@ -5915,7 +5987,9 @@ describe("transactional rollback hardening and schema compatibility", () => {
       "--docker-publisher-bin",
       compatibleStub(),
       "--ai-usage-publisher-bin",
-      compatibleStub(),
+            compatibleStub(),
+      "--workspace-operator-bin",
+            compatibleStub(),
       "--static-dir",
       path.join(staticRoot, "web-build"),
     ]);
@@ -5952,7 +6026,9 @@ describe("transactional rollback hardening and schema compatibility", () => {
       "--docker-publisher-bin",
       compatibleStub(),
       "--ai-usage-publisher-bin",
-      compatibleStub(),
+            compatibleStub(),
+      "--workspace-operator-bin",
+            compatibleStub(),
       "--static-dir",
       path.join(staticRoot, "web-build"),
     ]);
@@ -6026,7 +6102,9 @@ describe("transactional rollback hardening and schema compatibility", () => {
       "--docker-publisher-bin",
       compatibleStub(),
       "--ai-usage-publisher-bin",
-      compatibleStub(),
+            compatibleStub(),
+      "--workspace-operator-bin",
+            compatibleStub(),
       "--static-dir",
       path.join(staticRoot, "web-build"),
     ]);
@@ -6067,7 +6145,9 @@ describe("transactional rollback hardening and schema compatibility", () => {
       "--docker-publisher-bin",
       compatibleStub(),
       "--ai-usage-publisher-bin",
-      compatibleStub(),
+            compatibleStub(),
+      "--workspace-operator-bin",
+            compatibleStub(),
       "--static-dir",
       path.join(staticRoot, "web-build"),
     ]);

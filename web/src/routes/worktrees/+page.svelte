@@ -10,6 +10,7 @@
 	import LoaderCircle from '@lucide/svelte/icons/loader-circle';
 	import RefreshCw from '@lucide/svelte/icons/refresh-cw';
 	import Search from '@lucide/svelte/icons/search';
+	import ManualWorkspaceGuidance from '#lib/components/manual-workspace-guidance.svelte';
 	import { Badge } from '#lib/components/ui/badge';
 	import { Button } from '#lib/components/ui/button';
 	import {
@@ -969,4 +970,6 @@
 			</div>
 		{/if}
 	{/if}
+
+	<ManualWorkspaceGuidance />
 </div>
