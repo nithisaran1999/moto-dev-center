@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod ai_usage;
 pub mod collector;
+pub mod jobs;
 pub mod lifecycle;
 pub mod operations;
 pub mod tasks;
@@ -46,6 +47,30 @@ pub use collector::{
     ProjectsStatusResponse, ProtocolErrorCode, ProtocolMethod, ProtocolRequest, ProtocolResponse,
     ProtocolResult, RemoteInfo, RemoteProvider, SharedServiceKind, SnapshotFreshness, SwapUsage,
     SystemSnapshot, SystemStatusResponse, WorkingTreeStatus, sanitize_docker_reason,
+};
+pub use jobs::{
+    CreateJobRequest, DEFAULT_JOB_ABS_TTL_SECS, DEFAULT_JOB_APPROVAL_TTL_SECS,
+    DEFAULT_JOB_ARGON2_MAX_CONCURRENCY, DEFAULT_JOB_ARGON2_MAX_MEMORY_KIB,
+    DEFAULT_JOB_ARGON2_TIMEOUT_MS, DEFAULT_JOB_IDLE_TTL_SECS, DEFAULT_JOB_INTAKE_TTL_SECS,
+    DEFAULT_JOB_LOCKOUT_SECS, DEFAULT_JOB_MAX_FAILED_LOGINS, FixBugInstructions, HandoffBundle,
+    HandoffOutcomeCode, HandoffOutcomeRequest, JOB_AUTH_COOKIE_NAME, JOB_CHECK_MAX_CHARS,
+    JOB_CREDENTIAL_MAX_CHARS, JOB_CSRF_HEADER, JOB_DEFAULT_LIMIT, JOB_DETAIL_MAX_CHARS,
+    JOB_DIGEST_HEX_CHARS, JOB_IDEMPOTENCY_HEADER, JOB_IDEMPOTENCY_KEY_MAX_CHARS,
+    JOB_IDEMPOTENCY_KEY_MIN_CHARS, JOB_INTAKE_MAX_BODY_BYTES, JOB_LOGIN_MAX_BODY_BYTES,
+    JOB_MAX_LIMIT, JOB_OPTIONAL_MAX_CHARS, JOB_STEP_UP_NONCE_TTL_SECS, JOB_SUMMARY_MAX_CHARS,
+    JOB_TOKEN_BYTES, JOBS_ABS_TTL_SECS_ENV, JOBS_APPROVAL_TTL_SECS_ENV,
+    JOBS_ARGON2_MAX_CONCURRENCY_ENV, JOBS_ARGON2_MAX_MEMORY_KIB_ENV, JOBS_ARGON2_TIMEOUT_MS_ENV,
+    JOBS_ENABLED_ENV, JOBS_IDLE_TTL_SECS_ENV, JOBS_INTAKE_TTL_SECS_ENV, JOBS_LOCKOUT_SECS_ENV,
+    JOBS_MAX_FAILED_LOGINS_ENV, JOBS_PASSPHRASE_HASH_ENV, JOBS_STATE_DIR_ENV,
+    JOBS_TRUSTED_ORIGIN_ENV, JOBS_WORKTREE_ROOT_ENV, JobApproveRequest, JobApproveResponse,
+    JobCapability, JobInstructions, JobListResponse, JobLoginRequest, JobRevisionRequest,
+    JobSessionStatusResponse, JobStatus, JobStepUpRequest, JobStepUpResponse, JobType, JobView,
+    MAX_JOB_ABS_TTL_SECS, MAX_JOB_APPROVAL_TTL_SECS, MAX_JOB_ARGON2_MAX_CONCURRENCY,
+    MAX_JOB_ARGON2_MEMORY_KIB, MAX_JOB_ARGON2_TIMEOUT_MS, MAX_JOB_IDLE_TTL_SECS,
+    MAX_JOB_INTAKE_TTL_SECS, MAX_JOB_LOCKOUT_SECS, MAX_JOB_MAX_FAILED_LOGINS,
+    MAX_JOB_STEP_UP_NONCE_TTL_SECS, MIN_JOB_ARGON2_MEMORY_KIB, RefactorInstructions,
+    WebJobDigestInput, validate_digest_hex, validate_idempotency_key, validate_instruction_safety,
+    validate_instruction_text, web_job_digest,
 };
 pub use lifecycle::{
     AgentCleanupImpact, AgentLifecycleAssessment, CleanupReadiness, CleanupReadinessState,

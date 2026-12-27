@@ -5,6 +5,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use crate::collector::CollectorConfig;
+use crate::jobs::JobsConfig;
 use crate::tasks::TasksConfig;
 
 /// Environment variable controlling the bind host.
@@ -35,6 +36,8 @@ pub struct Config {
     pub require_loopback: bool,
     /// Raw task-management feature configuration (disabled by default).
     pub tasks: TasksConfig,
+    /// Raw authenticated job feature configuration (disabled by default).
+    pub jobs: JobsConfig,
 }
 
 /// Error returned when server configuration is invalid.
@@ -72,6 +75,7 @@ impl Config {
         )?;
         config.collector = CollectorConfig::from_env()?;
         config.tasks = TasksConfig::from_env();
+        config.jobs = JobsConfig::from_env();
         Ok(config)
     }
 
@@ -128,6 +132,7 @@ impl Config {
             static_dir,
             require_loopback: false,
             tasks: TasksConfig::default(),
+            jobs: JobsConfig::default(),
         })
     }
 
