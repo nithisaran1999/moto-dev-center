@@ -138,8 +138,14 @@ clean:
 
 # Validate deployment scripts and fixtures without modifying host state
 deploy-check:
-    bash -n deploy/scripts/check-binary-compat.sh deploy/scripts/package-release.sh deploy/scripts/access-manage.sh deploy/scripts/deploy-production.sh deploy/scripts/verify-publisher-isolation.sh deploy/scripts/verify-collector-isolation.sh deploy/scripts/verify-docker-publisher-isolation.sh deploy/scripts/unit-grants-docker-group.sh deploy/scripts/access-probe.sh scripts/ai-usage-local-host-check.sh scripts/ai-usage-local-verify.sh scripts/container-pi scripts/pi-workspace.sh scripts/workspace-verify.sh scripts/workspace-preview.sh
+    bash -n deploy/scripts/check-binary-compat.sh deploy/scripts/package-release.sh deploy/scripts/access-manage.sh deploy/scripts/deploy-production.sh deploy/scripts/verify-publisher-isolation.sh deploy/scripts/verify-collector-isolation.sh deploy/scripts/verify-docker-publisher-isolation.sh deploy/scripts/unit-grants-docker-group.sh deploy/scripts/access-probe.sh scripts/ai-usage-local-host-check.sh scripts/ai-usage-local-verify.sh scripts/container-pi scripts/pi-workspace.sh scripts/workspace-verify.sh scripts/workspace-preview.sh scripts/dr-live-task-restore-docker-test.sh scripts/dr-live-task-restore-docker-it.sh
     python3 -c 'import ast, pathlib; ast.parse(pathlib.Path("scripts/workspace-operator-native-acceptance.py").read_text())'
+    python3 -c 'import ast, pathlib; [ast.parse(pathlib.Path(p).read_text()) for p in ("scripts/dr-backup-verify.py", "scripts/dr-backup-native-acceptance.py", "scripts/dr-live-task-restore.py", "scripts/dr-live-task-restore-acceptance.py", "scripts/dr-live-task-restore-fixtures.py")]'
+    python3 -m unittest discover -s tests -p 'dr_backup_verify_fixtures.py' -v
+    python3 -m unittest discover -s tests -p 'dr_live_task_restore_fixtures.py' -v
+    python3 -m unittest discover -s tests -p 'dr_live_task_restore_helper_test.py' -v
+    python3 -m unittest discover -s tests -p 'dr_live_task_restore_acceptance_test.py' -v
+    python3 -m unittest discover -s tests -p 'dr_uninstall_runbook_test.py' -v
     bun test tests/deployment.test.ts
 
 # Verify workspace paths, mounts, permissions, Git metadata, and SSH forwarding
