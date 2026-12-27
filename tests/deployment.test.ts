@@ -6660,3 +6660,173 @@ exec "$@"
   }, 30000);
 
 });
+
+describe("default uninstall and retained release reinstall with all five services active", () => {
+  test("uninstall -> failed reinstall rollback -> clean reinstall -> explicit Docker re-activation", () => {
+    const root = makeTemp("uninstall-reinstall");
+    const sourceRoot = makeTemp("uninstall-reinstall-source");
+    const admin = makeFakeAdmin(root);
+    makeStaticDir(sourceRoot);
+    expect(packageRelease(sourceRoot, "1.0.0", "cb0be56", false).code).toBe(0);
+    const release = "1.0.0-cb0be56";
+    const humanUser = run("id", ["-un"]).stdout.trim();
+    const primaryGroup = run("id", ["-gn"]).stdout.trim();
+    const taskDir = path.join(root, "var-lib-tasks");
+    const aiStateDir = path.join(root, "var-lib-ai-state");
+    const aiLocalDir = path.join(root, "var-lib-ai-local");
+    const credentialDir = path.join(root, "credentials");
+    const credentialFile = path.join(credentialDir, "opencode-api-key");
+    const backupDir = path.join(root, "var-backups");
+    const codexBin = path.join(root, "codex-mock");
+    fs.mkdirSync(credentialDir, { recursive: true });
+    fs.chmodSync(credentialDir, 0o700);
+    fs.writeFileSync(credentialFile, "test-only-synthetic-credential\n");
+    fs.chmodSync(credentialFile, 0o640);
+    fs.writeFileSync(codexBin, "#!/bin/sh\nexit 0\n");
+    fs.chmodSync(codexBin, 0o755);
+    fs.mkdirSync(aiLocalDir, { recursive: true });
+    fs.chmodSync(aiLocalDir, 0o750);
+    fs.writeFileSync(path.join(aiLocalDir, "local-input.marker"), "preserved");
+    const taskDb = createSqliteFixture(path.join(taskDir, "tasks.sqlite3"), 1);
+    const taskMarker = "TASK-FIXTURE-NON-SENSITIVE";
+    expect(run("sqlite3", [taskDb, `CREATE TABLE tasks (id TEXT PRIMARY KEY, title TEXT); INSERT INTO tasks VALUES ('t1', '${taskMarker}');`]).code).toBe(0);
+    const aiDb = createSqliteFixture(path.join(aiStateDir, "usage.sqlite3"), 1);
+    fs.mkdirSync(backupDir, { recursive: true });
+    fs.writeFileSync(path.join(backupDir, "tasks-backup.marker"), "preserved-backup");
+
+    const env = admin.env(root, {
+      MOTO_HUMAN_USER: humanUser,
+      MOTO_AI_USAGE_GROUP: primaryGroup,
+      MOTO_AI_USAGE_LOCAL_GROUP: primaryGroup,
+      MOTO_AI_USAGE_CREDENTIAL_GROUP: primaryGroup,
+      MOTO_SERVICE_USER_AI_USAGE_PUBLISHER: humanUser,
+      MOTO_DEPLOY_TASKS_STATE_DIR: taskDir,
+      MOTO_DEPLOY_AI_USAGE_METADATA_DIR: path.join(root, "ai-runtime"),
+      MOTO_DEPLOY_AI_USAGE_STATE_DIR: aiStateDir,
+      MOTO_DEPLOY_AI_USAGE_LOCAL_DIR: aiLocalDir,
+      MOTO_DEPLOY_AI_USAGE_CREDENTIAL_FILE: credentialFile,
+      MOTO_AI_USAGE_CODEX_BIN: codexBin,
+      MOTO_DEPLOY_BACKUP_DIR: backupDir,
+    });
+    const unitDir = env.MOTO_DEPLOY_SYSTEMD_DIR;
+    const etcDir = env.MOTO_DEPLOY_ETC_DIR;
+    const fiveUnits = [
+      "moto-dev-center-api.service",
+      "moto-dev-center-collector.service",
+      "moto-dev-center-workspace-publisher.service",
+      "moto-dev-center-docker-publisher.service",
+      "moto-dev-center-ai-usage-publisher.service",
+    ];
+    const unrelatedUnit = path.join(unitDir, "unrelated.service");
+    fs.mkdirSync(unitDir, { recursive: true });
+    fs.writeFileSync(unrelatedUnit, "[Unit]\nDescription=unrelated\n");
+    const envFiles = ["api.env", "collector.env", "publisher.env", "docker-publisher.env", "ai-usage-publisher.env"];
+    const taskBytes = fs.readFileSync(taskDb);
+    const aiBytes = fs.readFileSync(aiDb);
+    const credentialBytes = fs.readFileSync(credentialFile);
+
+    const install = runScript(
+      "deploy-production.sh",
+      ["install", "--source-root", path.join(sourceRoot, "opt"), "--release", release, "--no-start"],
+      env
+    );
+    expect(install.code, `${install.stdout}\n${install.stderr}`).toBe(0);
+    // Explicit separately approved AI usage provider activation (preserved across uninstall/reinstall).
+    const enableAi = runScript(
+      "deploy-production.sh",
+      ["configure", "--enable-ai-usage-opencode", "--ai-usage-credential-file", credentialFile],
+      env
+    );
+    expect(enableAi.code, `${enableAi.stdout}\n${enableAi.stderr}`).toBe(0);
+    expect(run("systemctl", ["enable", "--now", ...fiveUnits], env).code).toBe(0);
+    for (const unit of fiveUnits) {
+      expect(fs.existsSync(path.join(unitDir, unit))).toBe(true);
+      expect(run("systemctl", ["is-enabled", unit], env).stdout.trim()).toBe("enabled");
+      expect(run("systemctl", ["is-active", unit], env).stdout.trim()).toBe("active");
+    }
+
+    // Non-mutating uninstall preview.
+    const beforePreview = fs.readdirSync(unitDir).sort();
+    const preview = runScript("deploy-production.sh", ["uninstall", "--dry-run"], env);
+    expect(preview.code, `${preview.stdout}\n${preview.stderr}`).toBe(0);
+    expect(preview.stdout).toContain("[dry-run]");
+    expect(fs.readdirSync(unitDir).sort()).toEqual(beforePreview);
+
+    // Exact default uninstall (no destructive optional flags).
+    const uninstall = runScript("deploy-production.sh", ["uninstall"], env);
+    expect(uninstall.code, `${uninstall.stdout}\n${uninstall.stderr}`).toBe(0);
+    for (const unit of fiveUnits) {
+      expect(fs.existsSync(path.join(unitDir, unit))).toBe(false);
+      expect(run("systemctl", ["is-enabled", unit], env).stdout.trim()).toBe("disabled");
+      expect(run("systemctl", ["is-active", unit], env).stdout.trim()).toBe("inactive");
+    }
+    expect(fs.existsSync(unrelatedUnit)).toBe(true);
+    expect(fs.readFileSync(unrelatedUnit, "utf8")).toContain("unrelated");
+    for (const name of envFiles) expect(fs.existsSync(path.join(etcDir, name))).toBe(true);
+    expect(fs.existsSync(credentialFile)).toBe(true);
+    expect(fs.readFileSync(credentialFile)).toEqual(credentialBytes);
+    expect(fs.readFileSync(path.join(aiLocalDir, "local-input.marker"), "utf8")).toBe("preserved");
+    expect(fs.readFileSync(taskDb)).toEqual(taskBytes);
+    expect(fs.readFileSync(aiDb)).toEqual(aiBytes);
+    expect(fs.readFileSync(path.join(backupDir, "tasks-backup.marker"), "utf8")).toBe("preserved-backup");
+    expect(fs.readlinkSync(path.join(env.MOTO_DEPLOY_ROOT, "current"))).toBe(`releases/${release}`);
+    expect(fs.readdirSync(path.join(env.MOTO_DEPLOY_ROOT, "releases"))).toEqual([release]);
+    const uninstallLog = fakeLog(root);
+    expect(uninstallLog).not.toMatch(/userdel|groupdel/);
+    const disableLine = uninstallLog.split("\n").find((line) => line.startsWith("systemctl disable --now ")) ?? "";
+    for (const unit of fiveUnits) expect(disableLine).toContain(unit);
+
+    // Failing reinstall must roll back to POST-UNINSTALL state, not original running state.
+    const failed = runScript("deploy-production.sh", ["install", "--release", release], {
+      ...env,
+      FAKE_SYSTEMD_ANALYZE_FAIL: "1",
+    });
+    expect(failed.code).not.toBe(0);
+    expect(failed.stderr).toContain("installation failed; rolling back deployment changes");
+    for (const unit of fiveUnits) {
+      expect(fs.existsSync(path.join(unitDir, unit))).toBe(false);
+      expect(run("systemctl", ["is-enabled", unit], env).stdout.trim()).toBe("disabled");
+      expect(run("systemctl", ["is-active", unit], env).stdout.trim()).toBe("inactive");
+    }
+    expect(fs.existsSync(unrelatedUnit)).toBe(true);
+    expect(fs.readFileSync(taskDb)).toEqual(taskBytes);
+    expect(fs.readFileSync(aiDb)).toEqual(aiBytes);
+    expect(fs.readFileSync(credentialFile)).toEqual(credentialBytes);
+    expect(fs.readlinkSync(path.join(env.MOTO_DEPLOY_ROOT, "current"))).toBe(`releases/${release}`);
+
+    // Tested recovery: clean retained-release reinstall restores units and preserves state.
+    const recovery = runScript("deploy-production.sh", ["install", "--release", release], env);
+    expect(recovery.code, `${recovery.stdout}\n${recovery.stderr}`).toBe(0);
+    expect(fs.readlinkSync(path.join(env.MOTO_DEPLOY_ROOT, "current"))).toBe(`releases/${release}`);
+    for (const unit of fiveUnits) expect(fs.existsSync(path.join(unitDir, unit))).toBe(true);
+    expect(run("systemctl", ["is-enabled", "moto-dev-center-docker-publisher.service"], env).stdout.trim()).toBe("disabled");
+    expect(run("systemctl", ["is-active", "moto-dev-center-docker-publisher.service"], env).stdout.trim()).toBe("inactive");
+    expect(run("systemctl", ["is-active", "moto-dev-center-ai-usage-publisher.service"], env).stdout.trim()).toBe("active");
+    expect(fs.existsSync(unrelatedUnit)).toBe(true);
+    expect(fs.readFileSync(taskDb)).toEqual(taskBytes);
+    expect(fs.readFileSync(aiDb)).toEqual(aiBytes);
+    expect(fs.readFileSync(credentialFile)).toEqual(credentialBytes);
+
+    const postRecoveryValidate = runScript("deploy-production.sh", ["validate", "--release", release], env);
+    expect(postRecoveryValidate.code, `${postRecoveryValidate.stdout}\n${postRecoveryValidate.stderr}`).toBe(0);
+
+    // Separately approved Docker re-activation restores the fifth active service.
+    const dockerEnable = runScript(
+      "deploy-production.sh",
+      ["configure", "--enable-docker-monitoring", "--accept-docker-socket-risk"],
+      env
+    );
+    expect(dockerEnable.code, `${dockerEnable.stdout}\n${dockerEnable.stderr}`).toBe(0);
+    for (const unit of fiveUnits) {
+      expect(run("systemctl", ["is-enabled", unit], env).stdout.trim()).toBe("enabled");
+      expect(run("systemctl", ["is-active", unit], env).stdout.trim()).toBe("active");
+    }
+    expect(fs.readFileSync(path.join(etcDir, "collector.env"), "utf8")).toContain("MOTO_DOCKER_ENABLED=false");
+    expect(fs.readFileSync(path.join(unitDir, "moto-dev-center-collector.service"), "utf8")).toContain("moto-dev-center-docker");
+    expect(fs.readFileSync(taskDb)).toEqual(taskBytes);
+    expect(fs.readFileSync(aiDb)).toEqual(aiBytes);
+    expect(fs.readFileSync(credentialFile)).toEqual(credentialBytes);
+    expect(fs.readFileSync(path.join(backupDir, "tasks-backup.marker"), "utf8")).toBe("preserved-backup");
+    expect(fs.readFileSync(aiLocalDir + "/local-input.marker", "utf8")).toBe("preserved");
+  }, 30000);
+});
