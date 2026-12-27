@@ -8,6 +8,7 @@ pub mod ai_usage;
 pub mod collector;
 pub mod config;
 pub mod containers;
+pub mod jobs;
 pub mod lifecycle;
 pub mod logging;
 pub mod openspec;
@@ -37,6 +38,7 @@ pub use ai_usage::AiUsageCache;
 pub use collector::{CollectorCache, CollectorClient, CollectorConfig};
 pub use config::{Config, ConfigError};
 pub use containers::ContainerCache;
+pub use jobs::{JobsConfig, JobsService};
 pub use logging::init_tracing;
 pub use openspec::OpenSpecCache;
 pub use projects::ProjectCache;
@@ -53,6 +55,7 @@ pub(crate) struct AppState {
     containers: ContainerCache,
     ai_usage: AiUsageCache,
     tasks: TaskService,
+    jobs: JobsService,
 }
 
 /// Build the API router with offline collector, project, agent, and OpenSpec caches.
@@ -209,6 +212,34 @@ pub fn app_with_all_domain_caches_tasks_and_static_assets(
     tasks: TaskService,
     static_dir: Option<PathBuf>,
 ) -> Router {
+    app_with_all_domain_caches_tasks_jobs_and_static_assets(
+        collector,
+        projects,
+        agents,
+        openspec,
+        system,
+        containers,
+        ai_usage,
+        tasks,
+        JobsService::disabled(),
+        static_dir,
+    )
+}
+
+/// Build the API router with all domain caches, task service, job service, and optional static SPA.
+#[allow(clippy::too_many_arguments)]
+pub fn app_with_all_domain_caches_tasks_jobs_and_static_assets(
+    collector: CollectorCache,
+    projects: ProjectCache,
+    agents: AgentCache,
+    openspec: OpenSpecCache,
+    system: SystemCache,
+    containers: ContainerCache,
+    ai_usage: AiUsageCache,
+    tasks: TaskService,
+    jobs: JobsService,
+    static_dir: Option<PathBuf>,
+) -> Router {
     let trace_layer = TraceLayer::new_for_http()
         .make_span_with(DefaultMakeSpan::new().level(Level::INFO))
         .on_response(DefaultOnResponse::new().level(Level::INFO));
@@ -228,6 +259,7 @@ pub fn app_with_all_domain_caches_tasks_and_static_assets(
             get(lifecycle::workspace_lifecycle),
         )
         .merge(tasks::router(tasks.clone()))
+        .merge(jobs::router(jobs.clone()))
         .route("/api", any(api_not_found))
         .route("/api/{*rest}", any(api_not_found));
 
@@ -247,6 +279,7 @@ pub fn app_with_all_domain_caches_tasks_and_static_assets(
         containers,
         ai_usage,
         tasks,
+        jobs,
     })
 }
 
@@ -340,6 +373,7 @@ pub async fn run(config: Config) -> Result<(), String> {
         .validated_static_dir()
         .map_err(|error| error.to_string())?;
     let task_service = TaskService::from_config(&config.tasks);
+    let jobs_service = JobsService::from_config(&config.jobs);
     let bind_addr = config.bind_addr();
     let listener = TcpListener::bind(&bind_addr)
         .await
@@ -376,6 +410,7 @@ pub async fn run(config: Config) -> Result<(), String> {
         collector_request_timeout_ms = collector_config.request_timeout.as_millis() as u64,
         collector_stale_after_secs = collector_config.stale_after.as_secs(),
         task_state = task_service.state_code(),
+        jobs_state = jobs_service.state_code(),
         "starting Moto Dev Center API"
     );
 
@@ -417,7 +452,7 @@ pub async fn run(config: Config) -> Result<(), String> {
 
     let serve_result = axum::serve(
         listener,
-        app_with_all_domain_caches_tasks_and_static_assets(
+        app_with_all_domain_caches_tasks_jobs_and_static_assets(
             cache,
             project_cache,
             agent_cache,
@@ -426,6 +461,7 @@ pub async fn run(config: Config) -> Result<(), String> {
             container_cache,
             ai_usage_cache,
             task_service,
+            jobs_service,
             static_dir,
         ),
     )

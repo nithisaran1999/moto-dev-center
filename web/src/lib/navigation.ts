@@ -9,6 +9,7 @@ import LayoutDashboard from '@lucide/svelte/icons/layout-dashboard';
 import ListTodo from '@lucide/svelte/icons/list-todo';
 import Server from '@lucide/svelte/icons/server';
 import Settings from '@lucide/svelte/icons/settings';
+import ShieldCheck from '@lucide/svelte/icons/shield-check';
 
 export interface NavItem {
 	label: string;
@@ -20,6 +21,7 @@ export const navItems: NavItem[] = [
 	{ label: 'Overview', href: '/', icon: LayoutDashboard },
 	{ label: 'Projects', href: '/projects', icon: FolderKanban },
 	{ label: 'Tasks', href: '/tasks', icon: ListTodo },
+	{ label: 'Jobs', href: '/jobs', icon: ShieldCheck },
 	{ label: 'Agents', href: '/agents', icon: Bot },
 	{ label: 'Worktrees', href: '/worktrees', icon: GitBranch },
 	{ label: 'OpenSpec', href: '/openspec', icon: FileText },

@@ -15,6 +15,7 @@ name = "moto-dev-center-api"
 path = "src/main.rs"
 
 [dependencies]
+argon2.workspace = true
 axum.workspace = true
 libc.workspace = true
 moto-dev-center-core.workspace = true
