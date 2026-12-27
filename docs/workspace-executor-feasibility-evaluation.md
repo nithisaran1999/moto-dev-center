@@ -1,0 +1,55 @@
+# Workspace executor feasibility evaluation (planning-only)
+
+**Change:** `add-dedicated-workspace-executor-feasibility`. **Status:** planning and architecture evaluation only; **Model 3 accepted as the recommended near-term approach** (`Existing manual operator CLI + controlled job handoff`).
+
+**Operator-approved acceptance (2026-12-27):** the operator explicitly approved closure at **13/17 completed tasks**, accepting the four incomplete native verification tasks (`5.1-5.4`) as explicitly unverified with their future verification gates preserved. Archival uses the standard OpenSpec workflow with validation enabled; no runtime implementation, native mutation, sudo, new accounts, ACL grants, `safe.directory` registration, web mutation API, automatic agent launch, deployment, commit, or archive was performed by repository automation.
+
+Sources: archived `2026-12-25-add-safe-workspace-operations` design (`### Feasibility spike outcome`, `## 9. Deferred dedicated executor future work`), `docs/manual-workspace-operations.md`, `openspec/specs/workspace-operations-executor/spec.md`, `openspec/specs/workspace-operations-api/spec.md`, `docs/dr-acceptance-report.md`, and this change's `design.md` and delta specs.
+
+## Capability status classification (explicit separation)
+
+| Status | Capabilities | Evidence / boundary |
+| --- | --- | --- |
+| **Existing implemented capabilities** | Creation-only manual `moto-workspace-operator` CLI run as the existing non-root workspace owner; read-only `preview` with deterministic SHA-256 fingerprint; `create` requiring `--confirm` + exact fingerprint + immediate revalidation; fixed non-force `git worktree add --no-track -b <branch> <path> <pinned-commit>`; canonical path/branch/commit/protected-branch/unsafe-config validation; structured `succeeded`/`rejected`/`failed`/`partial_failure` outcomes with manual recovery guidance; read-only Dashboard/API with no `/api/workspace-operations/*` routes or executor privileges; persistent single `dev-moto-dev-center` DevContainer, identical host/container worktree paths, owner-only SSH agent forwarding (`/tmp/ssh-auth.sock`), read-only `/srv/pi`, no Docker or host tmux socket mounts; read-only lifecycle/task/OpenSpec/AI usage context | `docs/manual-workspace-operations.md`, `openspec/specs/workspace-operations{,-executor,-api}/spec.md`, `README.md`, `docs/architecture.md`; native fixture acceptance of manual CLI and DR 19/22 archived in `docs/dr-acceptance-report.md` (with `2.3`, `4.3`, `5.3` deferred) |
+| **Proposed job handoff capabilities (Model 3; not implemented)** | Controlled handoff artifact containing only allowlisted immutable reviewed preview parameters and exact SHA-256 fingerprint; explicit operator review and `--confirm` execution via existing CLI with immediate revalidation; stale request rejection (pinned base commit, bounded freshness/expiry, revalidation); credential isolation (no SSH agent, private keys, `/srv/pi`, credentials, Pi transcripts, or task contents in handoff); optional read-only status feedback; no API/Dashboard mutation endpoints or new runtime privileges | Proposed design in `design.md` D3 and `specs/workspace-executor-feasibility/spec.md`; **no implementation authorized or performed** |
+| **Unverified native isolation requirements (no native evidence)** | Git 2.56.1 exact per-worktree `safe.directory` trust for dynamically created linked worktrees under real distinct identities; distinct-UID allow/deny matrix; sticky-bit/default-ACL and `.git` ref protection; owner Workmux 0.1.286 and persistent DevContainer usability of executor-created worktrees; distinct-executor denial of SSH agent, `.ssh`, `/srv/pi`, credentials, Pi sessions, Docker/tmux sockets; archived unverified boundaries 8.4 (root/sudo/wrong-owner refusal native exercise) and 8.5 (timeout/failure/partial_failure recovery and host Workmux/DevContainer usability native exercise) | Preserved as **unchecked** native verification tasks in this change's `tasks.md` group 5; fixture-only and historical evidence never promoted to native acceptance |
+| **Future owner-mediated execution (Model 2; staged, not implemented)** | Owner-side bounded runner executing only after explicit operator approval and auditable job record; avoids `safe.directory` grants because Git ownership matches owner; requires authentication/authorization design and a controlled approval boundary before any web-triggered creation; **no distinct-UID isolation claim** | `design.md` D2/D3; deferred pending authentication design and separate approval |
+| **Blocked dedicated executor architecture (Model 1)** | Dedicated non-root executor identity, exact-path `safe.directory` registration for unknown future worktree paths, per-project ACL/default grants, systemd sandbox unit, restricted socket/protocol and state, native distinct-UID/ACL/sticky proof, grant lifecycle | **Blocked** by archived spike findings and unchanged `workspace-operations-executor` restrictions; no account, ACL, `safe.directory`, service, socket, state, or native activation is implemented or approved |
+
+## Preview fingerprint security caveat
+
+The `moto-workspace-operator` preview SHA-256 fingerprint is an **integrity binding** between a reviewed read-only plan and an explicitly confirmed create; it is **not authentication, authorization, or a digital signature**. It proves that the parameters presented at confirmation match the reviewed preview, but it does not prove *who* confirmed, does not grant permission to invoke the CLI, and is not a cryptographic signature over an identity or policy decision. Existing single-operator Tailnet trust and canonical-Origin/JSON CSRF checks are likewise **not authentication**; any web-based job intake or multi-user exposure requires a separate authentication/authorization design.
+
+## Proposed controlled job handoff safety boundaries (Model 3)
+
+These are design boundaries for a future separately approved change, **not implemented here**:
+
+1. **Immutable request parameters:** handoff contains only allowlisted, canonically validated fields (project path, worktree root, base branch, pinned base commit, new branch, protected branches, deterministic fingerprint, request ID, UTC creation/expiry); no free-form argv, environment, shell, fetch, force, branch deletion, or runtime parameter edits after preview; any mismatch yields `rejected` with no mutation.
+2. **Explicit operator confirmation:** creation occurs only when the owner explicitly runs `create --confirm --expected-fingerprint <exact>` (or an equivalent future explicitly approved owner-mediated confirmation), with immediate pre-mutation revalidation of base commit, branches, paths, and fingerprint; no implicit confirm-on-submit.
+3. **Stale request rejection:** base commit pinned at preview, bounded freshness/expiry, and immediate revalidation reject stale or divergent requests; changed HEAD, protected-branch state, or fingerprint mismatch returns a structured `rejected`/`failed` outcome with manual recovery guidance and no automatic retry.
+4. **Credential isolation:** handoff stores no SSH agent socket path/connection, private keys, `~/.ssh`, `/srv/pi` contents, provider credentials, Pi transcripts, task contents, or repository source; API, Dashboard, and any job-intake surface never touch SSH forwarding or credentials; the operator runs the CLI inside the existing owner boundary.
+5. **Least-privilege failure behavior:** fixed non-force Git argv, no automatic retry/delete/cleanup, no Workmux/tmux/container/Pi/agent launch, structured `succeeded`/`rejected`/`failed`/`partial_failure` outcomes, and bounded sanitized manual recovery guidance.
+
+## Execution model comparison and recommendation
+
+Full six-dimension matrix is in `design.md` D2. Summary:
+
+- **Model 1 (dedicated executor identity):** blocked by exact-path `safe.directory` for dynamic paths without wildcard/chown/global config and by unproven native distinct-UID/ACL/sticky and owner usability.
+- **Model 2 (owner-mediated execution with explicit approval):** avoids `safe.directory` grants and preserves owner usability, but concentrates owner privilege and needs authentication/approval/audit design plus a bounded owner runner; no distinct-UID isolation claim.
+- **Model 3 (existing manual operator CLI + controlled job handoff): RECOMMENDED near-term.** Resolves prior blockers by architecture (no new identity, ACL, `safe.directory`, service, or web mutation route), preserves all current specs and single-container topology, and establishes an auditable job handoff suitable for later authenticated web-based fix-bug/refactor job intake. Does not provide one-click web creation today.
+
+## Remaining blockers and measurable native exit criteria
+
+No native verification has been performed in this change. Before any Model 1 implementation or activation (Model 2/3 staged web execution still requires auth design):
+
+- **Exact-path trust (pass/fail):** dynamic linked worktree `git status` read/write succeeds with exact-path trust only; fails without exact-path trust; no `*`, `chown`, or global/system Git config.
+- **Distinct-UID allow/deny (pass/fail):** authorized worktree writable; unrelated repos, `.ssh`, `/srv/pi`, credentials, Pi sessions, Docker/tmux sockets denied; sticky/default-ACL prevents deletion or `.git` ref rewriting across workspaces.
+- **Workmux/DevContainer compatibility (pass/fail):** owner `git status`, Workmux 0.1.286 recognition, and `dev-moto-dev-center` launch at identical absolute path succeed without ownership repair, per-worktree containers, or added socket mounts.
+- **Credential/SSH isolation (pass/fail):** no executor/API/UI process accesses SSH agent socket, private keys, `/srv/pi`, or credentials.
+- **Failure recovery (pass/fail):** structured outcomes with no automatic retry/force/delete and bounded manual recovery guidance.
+
+Native verification tasks `5.1-5.4` remain **unchecked and explicitly unverified**; they are future verification gates, not completed evidence. Deferred `verify-disaster-recovery` tasks `2.3` (native rollback failure injection), `4.3` (destructive uninstall flags), and `5.3` (production failure recovery during reboot) remain **explicitly deferred/unchecked** and are not verified or implied by this planning evaluation. Any future production execution privilege change still requires separate operator approval and fresh deployment verification. Synchronized main specs describe evaluation requirements and privilege restrictions only; they do **not** imply that controlled job handoff, dedicated executor services, authenticated web jobs, or automated agent execution are implemented.
+
+## Recommended next change
+
+`add-web-job-authentication-boundary` — a separate planning/design change for authentication, authorization, explicit operator approval, and auditable intake of future web-based coding-agent jobs (fix-bug/refactor) feeding the Model 3 controlled handoff, before considering Model 2 owner-mediated execution or revisiting blocked Model 1 native proof.
