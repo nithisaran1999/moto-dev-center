@@ -516,6 +516,10 @@ describe("production packaging and compatibility", () => {
     const releaseDir = path.join(env.MOTO_DEPLOY_ROOT, "releases", "1.2.0-job111");
     const manifest = JSON.parse(fs.readFileSync(path.join(releaseDir, "release.json"), "utf8")) as Record<string, unknown>;
     expect(manifest.job_schema_version).toBe(jobSchemaConstant());
+    expect(manifest.job_schema_existing_min_version).toBe(1);
+    expect(manifest.job_schema_startup_migration_target).toBeNull();
+    expect(manifest.has_job_runner).toBeUndefined();
+    expect(fs.existsSync(path.join(releaseDir, "bin", "moto-job-runner"))).toBe(false);
     expect(fs.readFileSync(path.join(releaseDir, "SHA256SUMS"), "utf8")).toContain("  release.json\n");
 
     const malformed = makeSourceRepo("jobs-malformed", 1, 1, "0.1.0", "0");
@@ -6283,8 +6287,9 @@ describe("Jobs deployment schema compatibility guards", () => {
     const artifact = makeTemp(`jobs-guard-${label}-artifact`);
     const admin = makeFakeAdmin(root);
     makeStaticDir(artifact);
-    expect(packageRelease(artifact, "1.0.0", "jg111", false).code).toBe(0);
-    expect(packageRelease(artifact, "2.0.0", "jg222", false).code).toBe(0);
+    const legacySource = makeSourceRepo(`jobs-schema1-${label}`, 1, 1);
+    expect(packageRelease(artifact, "1.0.0", "jg111", false, legacySource).code).toBe(0);
+    expect(packageRelease(artifact, "2.0.0", "jg222", false, legacySource).code).toBe(0);
     const humanUser = run("id", ["-un"]).stdout.trim();
     const jobsStateDir = path.join(root, "var-lib-jobs");
     const env = admin.env(root, {
@@ -6571,6 +6576,108 @@ esac
     expect(forward.stderr).toContain("supports only job schema version 1");
     expect(fs.readlinkSync(path.join(fx.deployRoot, "current"))).toBe("releases/1.0.0-jg111");
     expect(fakeLog(fx.root).slice(beforeFutureLog.length)).toBe("");
+  }, 40000);
+
+  function prepareJobsBaseline(fx: ReturnType<typeof makeJobsGuardFixture>) {
+    const packaged = packageRelease(fx.artifact, "2.1.0", "jg-baseline");
+    expect(packaged.code, packaged.stderr).toBe(0);
+    return path.join(fx.artifact, "opt", "releases", "2.1.0-jg-baseline");
+  }
+
+  test("a non-migrating baseline accepts schema 1 then schema 2, but legacy recovery cannot open 2", () => {
+    const fx = makeJobsGuardFixture("deferred");
+    prepareJobsBaseline(fx);
+    const args = ["upgrade", "--source-root", path.join(fx.artifact, "opt"), "--release", "2.1.0-jg-baseline", "--no-start"];
+    fs.appendFileSync(fx.apiEnvPath, "MOTO_JOBS_EXECUTION_ENABLED=true\n");
+    const original = fs.readFileSync(fx.jobsDb);
+    const dryRun = fx.run([...args, "--dry-run"]);
+    expect(dryRun.code, dryRun.stderr).toBe(0);
+    expect(fs.readlinkSync(path.join(fx.deployRoot, "current"))).toBe("releases/2.0.0-jg222");
+    const upgraded = fx.run(args);
+    expect(upgraded.code, upgraded.stderr).toBe(0);
+    expect(fs.readFileSync(fx.jobsDb)).toEqual(original);
+    expect(fs.readlinkSync(path.join(fx.deployRoot, "current"))).toBe("releases/2.1.0-jg-baseline");
+
+    expect(run("sqlite3", [fx.jobsDb, "PRAGMA user_version = 2; CREATE TABLE evidence (id); INSERT INTO evidence VALUES (7);"]).code).toBe(0);
+    const versionTwo = fs.readFileSync(fx.jobsDb);
+    const baseline = fx.run(["rollback", "--release", "2.1.0-jg-baseline", "--no-start", "--dry-run"]);
+    expect(baseline.code, baseline.stderr).toBe(0);
+    const incompatible = fx.rollback();
+    expect(incompatible.code).not.toBe(0);
+    expect(incompatible.stderr).toContain("live job database is schema version 2");
+    expect(fs.readFileSync(fx.jobsDb)).toEqual(versionTwo);
+  }, 40000);
+
+  test("a compatible baseline does not authorize a legacy startup migration", () => {
+    const fx = makeJobsGuardFixture("no-startup-migration");
+    const baseline = prepareJobsBaseline(fx);
+    const install = fx.run(["upgrade", "--source-root", path.join(fx.artifact, "opt"), "--release", path.basename(baseline), "--no-start"]);
+    expect(install.code, install.stderr).toBe(0);
+    const legacy = path.join(fx.deployRoot, "releases", "1.0.0-jg111");
+    rewriteReleaseManifest(legacy, (manifest) => { manifest.job_schema_version = 2; });
+    const refused = fx.rollback();
+    expect(refused.code).not.toBe(0);
+    expect(refused.stderr).toContain("startup migration is not authorized by an ordinary release transition");
+    expect(fs.readlinkSync(path.join(fx.deployRoot, "current"))).toBe("releases/2.1.0-jg-baseline");
+    expect(run("sqlite3", [fx.jobsDb, "PRAGMA user_version;"]).stdout.trim()).toBe("1");
+  }, 40000);
+
+  test("a deferred transition fails closed if activation unexpectedly advances Jobs schema", () => {
+    const fx = makeJobsGuardFixture("unexpected-migration");
+    fx.env.TMPDIR = fx.root;
+    prepareJobsBaseline(fx);
+    // Advance the fixture only as the new API becomes ready, not at systemctl
+    // restart. An immediate-only schema read would miss this fault.
+    const curl = path.join(fx.root, "fake-admin-bin", "curl");
+    fs.renameSync(curl, `${curl}.original`);
+    fs.writeFileSync(curl, `#!/usr/bin/env bash
+set -euo pipefail
+sqlite3 "$MOTO_DEPLOY_JOBS_STATE_DIR/jobs.sqlite3" 'PRAGMA user_version = 2; CREATE TABLE evidence (id); INSERT INTO evidence VALUES (7);'
+exec "\${0}.original" "$@"
+`, { mode: 0o755 });
+    const result = fx.run(["upgrade", "--source-root", path.join(fx.artifact, "opt"), "--release", "2.1.0-jg-baseline"]);
+    expect(result.code).not.toBe(0);
+    expect(result.stderr).toContain("unexpected Jobs schema 2 after non-migrating transition");
+    expect(result.stderr).toContain("recovery incomplete; previous release was not selected");
+    expect(result.stdout).not.toContain("upgrade complete");
+    expect(fs.readlinkSync(path.join(fx.deployRoot, "current"))).toBe("releases/2.1.0-jg-baseline");
+    expect(fakeLog(fx.root)).toContain("systemctl disable --now moto-dev-center-api.service");
+    expect(run("sqlite3", [fx.jobsDb, "PRAGMA user_version; SELECT id FROM evidence;"]).stdout.trim()).toBe("2\n7");
+    expect(fx.rollback().code).not.toBe(0);
+  }, 40000);
+
+  test("failed baseline restart recovers to the previous release only while schema 1 is unchanged", () => {
+    const fx = makeJobsGuardFixture("recover-unchanged");
+    prepareJobsBaseline(fx);
+    const before = fs.readFileSync(fx.jobsDb);
+    const failed = runScript("deploy-production.sh", [
+      "upgrade", "--source-root", path.join(fx.artifact, "opt"), "--release", "2.1.0-jg-baseline",
+    ], { ...fx.env, FAKE_SYSTEMCTL_RESTART_FAIL_COUNT: "1" });
+    expect(failed.code).not.toBe(0);
+    expect(failed.stderr).not.toContain("recovery incomplete");
+    expect(fs.readlinkSync(path.join(fx.deployRoot, "current"))).toBe("releases/2.0.0-jg222");
+    expect(fs.readFileSync(fx.jobsDb)).toEqual(before);
+    expect(fakeLog(fx.root)).toContain("systemctl stop moto-dev-center-api.service");
+    expect(fakeLog(fx.root)).not.toContain("systemctl disable --now moto-dev-center-api.service");
+  }, 40000);
+
+  test("malformed Jobs startup policy and unchecksummed policy cannot defer legacy guards", () => {
+    const fx = makeJobsGuardFixture("invalid-defer");
+    const baseline = prepareJobsBaseline(fx);
+    const args = ["upgrade", "--source-root", path.join(fx.artifact, "opt"), "--release", "2.1.0-jg-baseline", "--dry-run"];
+    for (const target of [undefined, 2, false, "null"]) {
+      rewriteReleaseManifest(baseline, (manifest) => { manifest.job_schema_startup_migration_target = target; });
+      const result = fx.run(args);
+      expect(result.code).not.toBe(0);
+      expect(result.stderr).toContain("invalid Jobs startup/schema policy");
+    }
+    rewriteReleaseManifest(baseline, (manifest) => { manifest.job_schema_startup_migration_target = null; });
+    const sums = path.join(baseline, "SHA256SUMS");
+    fs.writeFileSync(sums, fs.readFileSync(sums, "utf8").replace(/^.*  release\.json\n/m, ""));
+    const result = fx.run(args);
+    expect(result.code).not.toBe(0);
+    expect(result.stderr).toContain("Jobs schema policy and API binary must be checksummed");
+    expect(fs.readlinkSync(path.join(fx.deployRoot, "current"))).toBe("releases/2.0.0-jg222");
   }, 40000);
 
   test("refuses rollback to legacy release without job metadata when a Jobs database exists, but allows it when none exists", () => {
@@ -7154,6 +7261,8 @@ describe("inactive release staging", () => {
       const artifact = makeStagingArtifact(`jobs-${variant.label}`);
       const releaseDir = path.join(artifact.sourceRoot, "releases", artifact.releaseName);
       rewriteReleaseManifest(releaseDir, (manifest) => {
+        delete manifest.job_schema_existing_min_version;
+        delete manifest.job_schema_startup_migration_target;
         if (variant.value === undefined) {
           delete manifest.job_schema_version;
         } else {
@@ -7184,6 +7293,10 @@ describe("inactive release staging", () => {
     const state = makeProductionState(root);
     const artifact = makeStagingArtifact("jobs-duplicate");
     const releaseDir = path.join(artifact.sourceRoot, "releases", artifact.releaseName);
+    rewriteReleaseManifest(releaseDir, (manifest) => {
+      delete manifest.job_schema_existing_min_version;
+      delete manifest.job_schema_startup_migration_target;
+    });
     const manifestPath = path.join(releaseDir, "release.json");
     const manifestText = fs.readFileSync(manifestPath, "utf8").trimEnd();
     fs.writeFileSync(

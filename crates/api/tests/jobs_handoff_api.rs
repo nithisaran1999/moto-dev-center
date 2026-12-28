@@ -4,8 +4,10 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+use std::time::Instant;
 
 use argon2::password_hash::{PasswordHasher, SaltString};
 use argon2::{Algorithm, Argon2, Params, Version};
@@ -13,6 +15,7 @@ use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::header::{CONTENT_TYPE, COOKIE, ORIGIN, SET_COOKIE};
 use axum::http::{HeaderMap, Method, Request, StatusCode};
+use moto_dev_center_api::jobs::store::{JobStore, NewAuditEvent};
 use moto_dev_center_api::{
     AgentCache, AiUsageCache, CollectorCache, CollectorConfig, ContainerCache, JobsConfig,
     JobsService, OpenSpecCache, ProjectCache, SystemCache, TaskService,
@@ -312,6 +315,179 @@ async fn approved_fixture(
         .to_owned();
     let nonce = stepped["step_up_nonce"].as_str().expect("nonce").to_owned();
     (router, cookie, csrf, id, token, nonce)
+}
+
+// Representative schema-2 recovery fixture, not a production migrator. It
+// preserves the v1 columns, extends the audit allowlist, and seeds v2-only data.
+fn seed_schema_two(dir: &Path) {
+    let connection = Connection::open(dir.join("jobs.sqlite3")).expect("sqlite");
+    let audit_schema: String = connection
+        .query_row(
+            "SELECT sql FROM sqlite_schema WHERE name = 'job_audit_events'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("audit schema");
+    connection
+        .execute_batch(&format!(
+            "BEGIN IMMEDIATE;
+             ALTER TABLE job_audit_events RENAME TO audit_v1;
+             {};
+             INSERT INTO job_audit_events SELECT * FROM audit_v1 ORDER BY seq;
+             DROP TABLE audit_v1;
+             CREATE TABLE job_execution_grants (grant_id TEXT PRIMARY KEY, grant_hash TEXT NOT NULL);
+             CREATE TABLE job_execution_attempts (attempt_id TEXT PRIMARY KEY, status TEXT NOT NULL);
+             INSERT INTO job_execution_grants VALUES ('g1', 'fixture-hash');
+             INSERT INTO job_execution_attempts VALUES ('a1', 'outcome_unknown');
+             PRAGMA user_version = 2;
+             COMMIT;",
+            audit_schema.replace("'access_denied'", "'access_denied','job_execution_claimed'")
+        ))
+        .expect("create v2 recovery fixture");
+    let store = JobStore::open(dir).expect("open v2");
+    store
+        .append_audit_event(
+            &NewAuditEvent {
+                event_type: "job_execution_claimed",
+                job_id: None,
+                session_id: None,
+                approval_id: None,
+                request_digest: None,
+                outcome_code: "claimed",
+                reason_code: None,
+            },
+            7,
+        )
+        .expect("seed execution audit");
+}
+
+fn boot_with_accidental_execution_config(dir: &Path) {
+    let log_path = dir.join("startup.log");
+    let mut api = Command::new(env!("CARGO_BIN_EXE_moto-dev-center-api"))
+        .env_clear()
+        .env("RUST_LOG", "info")
+        .env("NO_COLOR", "1")
+        .env("MOTO_DEV_CENTER_HOST", "127.0.0.1")
+        .env("MOTO_DEV_CENTER_PORT", "0")
+        .env("MOTO_COLLECTOR_SOCKET", dir.join("fixture.sock"))
+        .env("MOTO_JOBS_ENABLED", "true")
+        .env("MOTO_JOBS_EXECUTION_ENABLED", "true")
+        .env("MOTO_JOBS_STATE_DIR", dir)
+        .env("MOTO_JOBS_TRUSTED_ORIGIN", ORIGIN_VALUE)
+        .env("MOTO_JOBS_WORKTREE_ROOT", WORKTREE_ROOT)
+        .env("MOTO_JOBS_PASSPHRASE_HASH", phc_for(PASSPHRASE))
+        .stdout(fs::File::create(&log_path).expect("fixture log"))
+        .spawn()
+        .expect("isolated loopback API");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut log = String::new();
+    while Instant::now() < deadline {
+        log = fs::read_to_string(&log_path).unwrap_or_default();
+        if log.contains("starting Moto Dev Center API") || api.try_wait().ok().flatten().is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = api.kill();
+    api.wait().expect("reap fixture API");
+    assert!(log.contains("starting Moto Dev Center API"), "{log}");
+    assert!(
+        log.contains("jobs_state=\"enabled\""),
+        "Jobs must stay available: {log}"
+    );
+}
+
+#[tokio::test]
+async fn release_a_restarts_with_v1_and_v2_and_preserves_existing_handoff_and_audit() {
+    for schema in [1, 2] {
+        let dir = temp_state_dir("schema-baseline");
+        let projects = ProjectCache::new(Duration::from_secs(30));
+        projects.record_success(snapshot("main", BASE_COMMIT)).await;
+        let (router, cookie, csrf, id, token, _) = approved_fixture(&dir, &projects).await;
+        drop(router);
+        if schema == 2 {
+            seed_schema_two(&dir);
+        }
+        let connection = Connection::open(dir.join("jobs.sqlite3")).expect("sqlite");
+        let audit_prefix = || -> String {
+            connection
+                .query_row(
+                    "SELECT group_concat(event_hash, ',') FROM
+                     (SELECT event_hash FROM job_audit_events ORDER BY seq)",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("audit hashes")
+        };
+        let previous_audit = audit_prefix();
+        for _ in 0..2 {
+            boot_with_accidental_execution_config(&dir);
+            assert_eq!(
+                connection
+                    .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                    .unwrap(),
+                schema
+            );
+            assert_eq!(audit_prefix(), previous_audit);
+        }
+
+        let router = router_with(
+            JobsService::from_config(&config(&dir, &phc_for(PASSPHRASE))),
+            projects,
+        );
+        let (status, _, _) =
+            get_json(&router, &format!("/api/jobs/{id}/handoff"), None, &cookie).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "existing session and approval survive"
+        );
+        let (status, _) = post_json(
+            &router,
+            &format!("/api/jobs/{id}/execution-claim"),
+            &cookie,
+            &csrf,
+            "key-no-claim-0001",
+            "{}",
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, body) = post_json(
+            &router,
+            &format!("/api/jobs/{id}/handoff-outcome"),
+            &cookie,
+            &csrf,
+            "key-baseline-outcome",
+            &serde_json::json!({
+                "expected_revision": 3, "approval_token": token, "outcome_code": "succeeded"
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["execution_verified_by_api"], false);
+        assert!(audit_prefix().starts_with(&format!("{previous_audit},")));
+        if schema == 2 {
+            let execution_evidence: (String, String) = connection.query_row(
+                "SELECT grant_hash, status FROM job_execution_grants, job_execution_attempts WHERE grant_id = 'g1' AND attempt_id = 'a1'",
+                [], |row| Ok((row.get(0)?, row.get(1)?)),
+            ).expect("retained execution evidence");
+            assert_eq!(
+                execution_evidence,
+                ("fixture-hash".to_owned(), "outcome_unknown".to_owned())
+            );
+        }
+        assert_eq!(
+            connection
+                .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                .unwrap(),
+            schema
+        );
+        assert!(JobStore::open(&dir).unwrap().verify_audit_chain().unwrap());
+        drop(router);
+        drop(connection);
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
 }
 
 #[tokio::test]

@@ -86,28 +86,34 @@ SOURCE_REPO="$(cd -- "$SOURCE_REPO" && pwd -P)"
 [[ -n "$STATIC_DIR" ]] || STATIC_DIR="$SOURCE_REPO/web/build"
 
 extract_schema_version() {
-  local source_file="$1" label="$2" value
+  local source_file="$1" label="$2" constant="${3:-SCHEMA_VERSION}" value
   [[ -f "$source_file" && ! -L "$source_file" ]] || fail "missing $label schema source file: $source_file"
-  if ! value="$(awk '
-    /^[[:space:]]*(pub[[:space:]]+)?const[[:space:]]+SCHEMA_VERSION[[:space:]]*:[[:space:]]*i64[[:space:]]*=/ {
+  if ! value="$(awk -v name="$constant" '
+    $0 ~ ("^[[:space:]]*(pub[[:space:]]+)?const[[:space:]]+" name "[[:space:]]*:[[:space:]]*i64[[:space:]]*=") {
       line=$0
       sub(/^[^=]*=[[:space:]]*/, "", line)
       sub(/[[:space:]]*;.*$/, "", line)
       print line
-      found=1
-      exit
+      found++
     }
-    END { if (!found) exit 1 }
+    END { if (found != 1) exit 1 }
   ' "$source_file")"; then
     fail "could not determine $label schema version from $source_file"
   fi
-  [[ "$value" =~ ^[1-9][0-9]*$ ]] || fail "invalid $label schema version constant in $source_file: ${value:-empty}"
+  [[ "$value" =~ ^[1-9][0-9]{0,6}$ ]] && (( value <= 1000000 )) || fail "invalid $label schema version constant in $source_file: ${value:-empty}"
   printf '%s' "$value"
 }
 
 TASK_SCHEMA_VERSION="$(extract_schema_version "$SOURCE_REPO/crates/api/src/tasks/store.rs" "task")"
 AI_USAGE_SCHEMA_VERSION="$(extract_schema_version "$SOURCE_REPO/crates/ai-usage-publisher/src/store.rs" "AI usage")"
-JOBS_SCHEMA_VERSION="$(extract_schema_version "$SOURCE_REPO/crates/api/src/jobs/store.rs" "job")"
+JOBS_SCHEMA_SOURCE="$SOURCE_REPO/crates/api/src/jobs/store.rs"
+JOBS_SCHEMA_VERSION="$(extract_schema_version "$JOBS_SCHEMA_SOURCE" "job")"
+JOBS_SCHEMA_POLICY=""
+if grep -q 'const[[:space:]]\+INITIAL_SCHEMA_VERSION\b' "$JOBS_SCHEMA_SOURCE"; then
+  JOBS_INITIAL_SCHEMA="$(extract_schema_version "$JOBS_SCHEMA_SOURCE" "job initial" INITIAL_SCHEMA_VERSION)"
+  (( JOBS_INITIAL_SCHEMA <= JOBS_SCHEMA_VERSION )) || fail "invalid job existing schema range"
+  JOBS_SCHEMA_POLICY="$(printf '  "job_schema_existing_min_version": %s,\n  "job_schema_startup_migration_target": null,\n' "$JOBS_INITIAL_SCHEMA")"$'\n'
+fi
 
 [[ "$DEPLOY_ROOT" == /* ]] || fail "output root must be absolute: $DEPLOY_ROOT"
 case "$DEPLOY_ROOT" in
@@ -244,7 +250,7 @@ cat > "$STAGING/release.json" <<JSON
   "task_schema_version": ${TASK_SCHEMA_VERSION},
   "ai_usage_schema_version": ${AI_USAGE_SCHEMA_VERSION},
   "job_schema_version": ${JOBS_SCHEMA_VERSION},
-  "root_owned": $([[ "$(id -u)" -eq 0 ]] && echo true || echo false)
+${JOBS_SCHEMA_POLICY}  "root_owned": $([[ "$(id -u)" -eq 0 ]] && echo true || echo false)
 }
 JSON
 chmod 0644 "$STAGING/release.json" "$STAGING/README.md" 2>/dev/null || true

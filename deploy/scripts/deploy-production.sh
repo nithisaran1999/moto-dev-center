@@ -325,6 +325,7 @@ supplementary_groups_for_user() {
 begin_install_tx() {
   INSTALL_TX_ACTIVE=1
   TX_CURRENT_EXISTED=0
+  TX_RELEASE_ACTIVATED=0
   TX_PREVIOUS_CURRENT=""
   TX_NEW_RELEASE_DIR=""
   TX_CREATED_ENV_API=0
@@ -653,6 +654,72 @@ restore_tx_env_file() {
   fi
 }
 
+check_jobs_transition_schema() {
+  local expected="${JOBS_SCHEMA_PREFLIGHT:-${JOBS_SCHEMA_INITIAL:-}}"
+  [[ -n "$expected" ]] || return 0
+  local db="$JOBS_STATE_DIR/jobs.sqlite3" live
+  if [[ ! -e "$db" && ! -L "$db" ]]; then
+    [[ -z "$JOBS_SCHEMA_PREFLIGHT" ]] || fail "existing Jobs database disappeared during a non-migrating transition"
+    return 0
+  fi
+  validate_jobs_state_directory_existing "$JOBS_STATE_DIR"
+  live="$(read_jobs_schema_version "$db" "job")" || fail "cannot verify Jobs schema after non-migrating transition"
+  if [[ "$live" != "$expected" ]]; then
+    fail "unexpected Jobs schema $live after non-migrating transition (expected $expected); no database downgrade or restore performed"
+  fi
+}
+
+verify_jobs_transition_after_start() {
+  check_jobs_transition_schema
+  if ! service_was_modified api || { [[ -z "${JOBS_SCHEMA_PREFLIGHT:-}" ]] && ! api_jobs_enabled_from_content "$1"; }; then
+    return 0
+  fi
+  # Type=simple may return from restart before the API opens its Jobs store.
+  # Recheck once the new process serves its loopback health endpoint.
+  local host port url health attempt
+  host="$(env_value "$1" MOTO_DEV_CENTER_HOST)"
+  port="$(env_value "$1" MOTO_DEV_CENTER_PORT)"
+  url="http://127.0.0.1:${port}/api/health"
+  if [[ "$host" == "::1" ]]; then url="http://[::1]:${port}/api/health"; fi
+  for ((attempt=0; attempt<10; attempt++)); do
+    health="$(curl --noproxy '*' -fsS --max-time 1 "$url" 2>/dev/null || true)"
+    if service_is_active moto-dev-center-api.service && grep -q '"status":"ok"' <<<"$health"; then
+      check_jobs_transition_schema
+      return 0
+    fi
+    sleep 1
+  done
+  fail "cannot verify the restarted API before confirming the Jobs schema"
+}
+
+verify_jobs_release_recovery() {
+  local db="$JOBS_STATE_DIR/jobs.sqlite3" previous live policy low=0 high
+  [[ "${TX_RELEASE_ACTIVATED:-0}" -eq 1 ]] || return 0
+  if [[ ! -e "$db" && ! -L "$db" && -z "${JOBS_SCHEMA_PREFLIGHT:-}" ]] && ! jobs_render_enabled; then
+    return 0
+  fi
+  # Quiesce the selected API before authorizing recovery. In particular, an
+  # unsuccessful restart may otherwise still be retrying in the background.
+  if service_was_modified api; then
+    systemctl stop moto-dev-center-api.service || fail "cannot stop API before checking Jobs recovery"
+  fi
+  check_jobs_transition_schema
+  [[ -e "$db" || -L "$db" ]] || return 0
+  [[ "$TX_CURRENT_EXISTED" -eq 1 ]] || return 0
+  [[ "$TX_PREVIOUS_CURRENT" == releases/* && "$TX_PREVIOUS_CURRENT" != *..* ]] || fail "invalid previous release path for Jobs recovery"
+  previous="$DEPLOY_ROOT/$TX_PREVIOUS_CURRENT"
+  validate_release_dir "$previous" 1 >&2
+  live="$(read_jobs_schema_version "$db" "job")" || fail "cannot verify live Jobs schema before recovery"
+  policy="$(read_jobs_schema_policy "$previous/release.json")" || fail "cannot verify previous Jobs schema policy"
+  if [[ -n "$policy" ]]; then
+    read -r low high <<< "$policy"
+  else
+    high="$(release_manifest_schema_version "$previous" job_schema_version)" || fail "previous release lacks Jobs recovery schema metadata"
+    (( live >= high )) || fail "previous release may migrate live Jobs schema $live during recovery; startup migration is not authorized"
+  fi
+  (( live >= low && live <= high )) || fail "previous release cannot open live Jobs schema $live; incompatible API will not be activated"
+}
+
 rollback_failed_install() {
   local tmp_link user group err scope phase
   scope="${TX_ROLLBACK_SCOPE:-all}"
@@ -661,6 +728,16 @@ rollback_failed_install() {
     echo "ERROR: rollback failed during ${phase}; recovering previous release, configuration, and service states" >&2
   else
     echo "ERROR: installation failed; rolling back deployment changes" >&2
+  fi
+  if ! (verify_jobs_release_recovery); then
+    if ! systemctl disable --now moto-dev-center-api.service; then
+      echo "ERROR: could not confirm the API was stopped and disabled; stop it manually" >&2
+    fi
+    echo "ERROR: recovery incomplete; previous release was not selected. Jobs state and release artifacts were retained. Inspect the live schema and select a verified compatible release manually; do not downgrade or restore automatically." >&2
+    [[ -z "${TX_UNIT_BACKUP_DIR:-}" ]] || echo "Retained unit backups: $TX_UNIT_BACKUP_DIR" >&2
+    [[ -z "${TX_ENV_BACKUP_DIR:-}" ]] || echo "Retained environment backups: $TX_ENV_BACKUP_DIR" >&2
+    INSTALL_TX_ACTIVE=0
+    return 1
   fi
   restore_service_state_after_failed_upgrade
   restore_tx_unit_file "$UNIT_API" "moto-dev-center-api.service" "$TX_API_UNIT_EXISTED" "$TX_MODIFIED_UNIT_API"
@@ -1277,7 +1354,41 @@ validate_job_schema_manifest_field() {
     fail "could not read job_schema_version from $manifest"
   fi
   [[ "$value" =~ ^[1-9][0-9]*$ ]] || fail "release manifest job_schema_version must be a single positive integer: $manifest"
-  (( 10#"$value" <= 1000000 )) || fail "release manifest job_schema_version is out of range: $manifest"
+  [[ ${#value} -le 7 ]] && (( 10#"$value" <= 1000000 )) || fail "release manifest job_schema_version is out of range: $manifest"
+}
+
+# Empty output means legacy metadata. The complete modern policy is validated
+# together; a partial or ambiguous declaration must not relax the old guard.
+read_jobs_schema_policy() {
+  local manifest="$1"
+  grep -Eq '"job_schema_(existing_min_version|startup_migration_target)"' "$manifest" || return 0
+  python3 -I - "$manifest" <<'PY'
+import json
+import sys
+
+
+def unique(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate field")
+        result[key] = value
+    return result
+
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as manifest:
+        data = json.load(manifest, object_pairs_hook=unique)
+    low = data["job_schema_existing_min_version"]
+    high = data["job_schema_version"]
+    if (type(low) is not int or type(high) is not int
+            or not 1 <= low <= high <= 1_000_000
+            or data["job_schema_startup_migration_target"] is not None):
+        raise ValueError("invalid Jobs policy")
+    print(low, high)
+except (OSError, ValueError, KeyError, TypeError, RecursionError):
+    sys.exit(1)
+PY
 }
 
 validate_release_manifest() {
@@ -1288,7 +1399,11 @@ validate_release_manifest() {
     grep -Eq "\"${key}\"[[:space:]]*:[[:space:]]*\"[^\"]+\"" "$manifest" || fail "release manifest missing non-empty $key"
   done
   grep -Eq '"compatibility_verified"[[:space:]]*:[[:space:]]*true' "$manifest" || fail "release manifest lacks compatibility verification"
-  validate_job_schema_manifest_field "$manifest"
+  local policy
+  policy="$(read_jobs_schema_policy "$manifest")" || fail "release manifest has invalid Jobs startup/schema policy: $manifest"
+  if [[ -z "$policy" ]]; then
+    validate_job_schema_manifest_field "$manifest"
+  fi
 }
 
 validate_release_structure() {
@@ -1303,6 +1418,9 @@ validate_release_structure() {
   [[ -f "$release_dir/SHA256SUMS" ]] || fail "SHA256SUMS missing: $release_dir"
   awk 'NF != 2 { exit 1 } { p=$2; if (p ~ /^\// || p ~ /(^|\/)\.\.($|\/)/) exit 1; if (!(p == "release.json" || p == "README.md" || p ~ /^(bin|share)\//)) exit 1 }' "$release_dir/SHA256SUMS" || fail "SHA256SUMS contains an unsafe path"
   (cd "$release_dir" && sha256sum -c --status SHA256SUMS) || fail "release checksum verification failed: $release_dir"
+  if [[ -n "$(read_jobs_schema_policy "$release_dir/release.json")" ]]; then
+    awk '$2 == "release.json" { m++ } $2 == "bin/moto-dev-center-api" { a++ } END { exit !(m == 1 && a == 1) }' "$release_dir/SHA256SUMS" || fail "Jobs schema policy and API binary must be checksummed"
+  fi
   [[ -x "$release_dir/bin/moto-dev-center-api" ]] || fail "missing executable API binary"
   [[ -x "$release_dir/bin/moto-collector" ]] || fail "missing executable collector binary"
   if [[ "$allow_legacy" -ne 1 ]]; then
@@ -1461,10 +1579,24 @@ validate_release_schema_compatibility() {
   if [[ -e "$JOBS_STATE_DIR" || -L "$JOBS_STATE_DIR" ]]; then
     validate_jobs_state_directory_existing "$JOBS_STATE_DIR"
   fi
-  local jobs_db="$JOBS_STATE_DIR/jobs.sqlite3"
+  local jobs_db="$JOBS_STATE_DIR/jobs.sqlite3" policy min_schema target_jobs_version
+  JOBS_SCHEMA_PREFLIGHT=""
+  policy="$(read_jobs_schema_policy "$release_dir/release.json")" || fail "invalid target Jobs schema policy"
+  JOBS_SCHEMA_INITIAL=""
+  if [[ -n "$policy" ]]; then
+    read -r JOBS_SCHEMA_INITIAL target_jobs_version <<< "$policy"
+  fi
   if [[ -e "$jobs_db" || -L "$jobs_db" ]]; then
-    local jobs_version target_jobs_version previous_jobs_version
+    local jobs_version previous_jobs_version
     jobs_version="$(read_jobs_schema_version "$jobs_db" "job")"
+    JOBS_SCHEMA_PREFLIGHT="$jobs_version"
+    if [[ -n "$policy" ]]; then
+      read -r min_schema target_jobs_version <<< "$policy"
+      if (( jobs_version < min_schema || jobs_version > target_jobs_version )); then
+        fail "release $(basename -- "$release_dir") supports existing job schemas $min_schema through $target_jobs_version, but live job database is schema version $jobs_version; refusing unsafe transition"
+      fi
+      return 0
+    fi
     if ! target_jobs_version="$(release_manifest_schema_version "$release_dir" job_schema_version)" || (( target_jobs_version < 1 )); then
       fail "release $(basename -- "$release_dir") lacks valid job_schema_version metadata; refusing unsafe transition across live job database schema version $jobs_version. Do not modify retained release manifests; prepare a compatible fallback release from the original source commit using deploy/scripts/package-release.sh with verified source schema constants."
     fi
@@ -1478,6 +1610,7 @@ validate_release_schema_compatibility() {
       if (( previous_jobs_version < target_jobs_version )); then
         fail "release $(basename -- "$release_dir") may migrate job database from schema version $jobs_version to $target_jobs_version, but previous release $(basename -- "$previous_release_dir") supports only job schema version $previous_jobs_version; refusing unsafe transition because automatic recovery to the previous release could not open the migrated database"
       fi
+      fail "release $(basename -- "$release_dir") may migrate job database from schema version $jobs_version to $target_jobs_version; startup migration is not authorized by an ordinary release transition"
     fi
   fi
 }
@@ -2626,6 +2759,7 @@ activate_release() {
   ln -s "releases/$release_name" "$tmp_link"
   [[ "$(id -u)" -eq 0 ]] && chown -h 0:0 "$tmp_link"
   mv -Tf "$tmp_link" "$DEPLOY_ROOT/current"
+  TX_RELEASE_ACTIVATED=1
 }
 
 ensure_group() {
@@ -3333,6 +3467,8 @@ do_install() {
     if [[ "$SOURCE_ROOT_SET" -eq 1 ]]; then
       stage_source_release "$source_release"
       release_dir="$STAGED_RELEASE_DIR"
+      check_jobs_transition_schema
+      validate_release_schema_compatibility "$release_dir" "$target_has_ai_usage_publisher"
     fi
     if [[ ! -e "$RUNTIME_DIR" ]]; then TX_CREATED_RUNTIME_DIR=1; fi
   fi
@@ -3381,9 +3517,15 @@ do_install() {
   install_units
   if [[ "$NO_START" -ne 1 && "$DRY_RUN" -ne 1 ]]; then
     command -v systemctl >/dev/null 2>&1 || fail "systemctl is required to enable services"
+    capture_service_state_for_upgrade
+    TX_SERVICE_STATE_MODIFIED=1
     systemctl daemon-reload
+    mark_service_modified collector
+    mark_service_modified api
+    mark_service_modified publisher
     systemctl enable --now moto-dev-center-collector.service moto-dev-center-api.service moto-dev-center-workspace-publisher.service
     if ai_usage_env_enabled "$ai_usage_content"; then
+      mark_service_modified ai_usage
       systemctl enable --now moto-dev-center-ai-usage-publisher.service
     fi
   elif [[ "$DRY_RUN" -eq 1 ]]; then
@@ -3396,6 +3538,7 @@ do_install() {
   if [[ "$DRY_RUN" -eq 1 ]]; then
     info "dry-run complete for $(basename -- "$release_dir")"
   else
+    verify_jobs_transition_after_start "$api_content"
     mark_install_tx_success
     info "install complete for $(basename -- "$release_dir")"
   fi
@@ -3471,6 +3614,9 @@ do_upgrade() {
   if [[ "$SOURCE_ROOT_SET" -eq 1 ]]; then
     stage_source_release "$source_release"
     release_dir="$STAGED_RELEASE_DIR"
+    # Gate the protected copy, not only the preflight's source artifact.
+    check_jobs_transition_schema
+    validate_release_schema_compatibility "$release_dir" "$target_has_ai_usage_publisher"
   fi
   validate_release_dir "$release_dir"
   ensure_group "$WORKSPACE_METADATA_GROUP"
@@ -3539,6 +3685,7 @@ do_upgrade() {
     mark_service_modified publisher
     systemctl restart moto-dev-center-collector.service moto-dev-center-api.service moto-dev-center-workspace-publisher.service
   fi
+  verify_jobs_transition_after_start "$api_content"
   mark_install_tx_success
   info "upgrade complete to $(basename -- "$release_dir"); previous releases retained"
 }
@@ -3911,6 +4058,7 @@ do_rollback() {
     ROLLBACK_FAILURE_PHASE="rollback post-activation verification"
     verify_rollback_health "$api_content" "$target_has_publisher" "$target_has_docker_publisher" "$target_has_ai_usage_publisher" "$current_docker_active" "$ai_usage_content"
   fi
+  check_jobs_transition_schema
   mark_install_tx_success
   if [[ "$target_has_ai_usage_publisher" -eq 0 ]]; then
     info "AI usage publisher disabled for rollback target; AI usage state/credentials preserved and unavailable/disabled"

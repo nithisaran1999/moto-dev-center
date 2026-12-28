@@ -13,11 +13,14 @@ use serde::Serialize;
 
 const DATABASE_FILE: &str = "jobs.sqlite3";
 const SIDECAR_SUFFIXES: [&str; 2] = ["-wal", "-shm"];
-pub const SCHEMA_VERSION: i64 = 1;
+/// Highest existing schema this binary can open; not a migration target.
+pub const SCHEMA_VERSION: i64 = 2;
+pub const INITIAL_SCHEMA_VERSION: i64 = 1;
+// Read by release packaging. Release A has no forward-migration entry point.
+const _: () = assert!(INITIAL_SCHEMA_VERSION <= SCHEMA_VERSION);
 const DEFAULT_BUSY_TIMEOUT_MS: u64 = 5000;
 
-const MIGRATIONS: &[(&str, &str)] = &[(
-    "jobs_v1",
+const INITIAL_SCHEMA_SQL: &str =
     "
     CREATE TABLE sessions (
         token_hash TEXT PRIMARY KEY,
@@ -104,8 +107,7 @@ const MIGRATIONS: &[(&str, &str)] = &[(
         prev_event_hash TEXT NOT NULL,
         event_hash TEXT NOT NULL
     );
-    ",
-)];
+    ";
 
 /// Store error categories. Messages are internal/sanitized and never echo row data.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -275,7 +277,8 @@ impl std::fmt::Debug for JobStore {
 }
 
 impl JobStore {
-    /// Validate storage permissions, open the database, and run migrations.
+    /// Open a supported schema or initialize a new database at schema 1.
+    /// This service path never migrates an existing Jobs database forward.
     pub fn open(state_dir: &Path) -> Result<Self, StoreError> {
         Self::open_with_busy_timeout(
             state_dir,
@@ -309,7 +312,9 @@ impl JobStore {
             )
             .map_err(StoreError::map_db_error)?;
         ensure_sidecar_permissions(state_dir, &existing_sidecars)?;
-        run_migrations(&mut connection)?;
+        if version == 0 {
+            initialize_schema(&mut connection)?;
+        }
         Ok(Self {
             connection: Arc::new(Mutex::new(connection)),
         })
@@ -962,34 +967,37 @@ fn ensure_sidecar_permissions(
     Ok(())
 }
 
-fn run_migrations(connection: &mut Connection) -> Result<(), StoreError> {
-    let current: i64 = connection
-        .query_row("PRAGMA user_version", [], |row| row.get(0))
-        .map_err(StoreError::map_db_error)?;
-    if !(0..=SCHEMA_VERSION).contains(&current) {
-        return Err(StoreError::SchemaIncompatible);
-    }
-    if current == SCHEMA_VERSION {
-        return Ok(());
-    }
+fn initialize_schema(connection: &mut Connection) -> Result<(), StoreError> {
     let transaction = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(StoreError::map_db_error)?;
-    for (index, (name, sql)) in MIGRATIONS.iter().enumerate() {
-        let version = (index + 1) as i64;
-        if version <= current {
-            continue;
+    // Another initializer may have won the write lock.
+    let current: i64 = transaction
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(StoreError::map_db_error)?;
+    match current {
+        0 => {
+            let empty: bool = transaction
+                .query_row(
+                    "SELECT NOT EXISTS (SELECT 1 FROM sqlite_schema)",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(StoreError::map_db_error)?;
+            if !empty {
+                return Err(StoreError::Database);
+            }
+            transaction
+                .execute_batch(INITIAL_SCHEMA_SQL)
+                .map_err(StoreError::map_db_error)?;
+            transaction
+                .pragma_update(None, "user_version", INITIAL_SCHEMA_VERSION)
+                .map_err(StoreError::map_db_error)?;
+            transaction.commit().map_err(StoreError::map_db_error)
         }
-        transaction
-            .execute_batch(sql)
-            .map_err(|_| StoreError::Database)?;
-        transaction
-            .pragma_update(None, "user_version", version)
-            .map_err(StoreError::map_db_error)?;
-        let _ = name;
+        INITIAL_SCHEMA_VERSION..=SCHEMA_VERSION => Ok(()),
+        _ => Err(StoreError::SchemaIncompatible),
     }
-    transaction.commit().map_err(StoreError::map_db_error)?;
-    Ok(())
 }
 
 #[cfg(test)]
