@@ -190,7 +190,7 @@ def guarded_remove(path: Path, tmp_root: Path) -> None:
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--reviewed-verifier", default="/usr/local/lib/moto-dev-center/dr-review/dr-backup-verify.py")
+    parser.add_argument("--reviewed-verifier", default="/usr/local/lib/moto-dev-center/dr-review-jobs-v1/dr-backup-verify.py")
     parser.add_argument("--pin", required=True, help="pinned SHA-256 of reviewed verifier")
     parser.add_argument("--python-bin", default="/usr/bin/python3")
     parser.add_argument("--owner-user", default=os.environ.get("SUDO_USER") or "nobody")

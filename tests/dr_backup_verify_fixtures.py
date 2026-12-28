@@ -482,5 +482,163 @@ class DrBackupVerifyFixtures(unittest.TestCase):
             shutil.rmtree(stage_dir)
 
 
+JOBS_SECRET_MARKER = "SENSITIVE-JOB-INSTRUCTION-DO-NOT-PRINT-7b4e9c"
+
+
+class DrBackupVerifyJobsFixtures(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="moto-dr-verify-jobs-test.")
+        self.root = Path(self.tmp.name)
+        self.backups = self.tmp_root("backups", mode=0o700)
+        self.stage = self.tmp_root("stage", mode=0o700)
+        self.task_db = self.root / "tasks.sqlite3"
+        self.ai_db = self.root / "usage.sqlite3"
+        self.jobs_db = self.root / "jobs.sqlite3"
+        self.task_conn = fixture_db_with_wal(self.task_db, task=True)
+        self.ai_conn = fixture_db_with_wal(self.ai_db, task=False)
+        fd = os.open(str(self.jobs_db), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        os.close(fd)
+        self.jobs_conn = sqlite3.connect(self.jobs_db)
+        self.jobs_conn.execute("PRAGMA journal_mode = WAL")
+        self.jobs_conn.execute("PRAGMA wal_autocheckpoint = 0")
+        self.jobs_conn.execute("PRAGMA user_version = 1")
+        self.jobs_conn.execute("CREATE TABLE jobs (id TEXT PRIMARY KEY, instructions_json TEXT NOT NULL)")
+        self.jobs_conn.execute("INSERT INTO jobs VALUES ('j1', ?)", (JOBS_SECRET_MARKER,))
+        self.jobs_conn.commit()
+
+    def tearDown(self) -> None:
+        self.task_conn.close()
+        self.ai_conn.close()
+        self.jobs_conn.close()
+        self.tmp.cleanup()
+
+    def tmp_root(self, name: str, *, mode: int = 0o700) -> Path:
+        path = self.root / name
+        path.mkdir(mode=mode)
+        os.chmod(path, mode)
+        return path
+
+    def base_args(self, label: str) -> list[str]:
+        return [
+            "--task-db", str(self.task_db),
+            "--ai-db", str(self.ai_db),
+            "--jobs-db", str(self.jobs_db),
+            "--expected-task-schema", "1",
+            "--expected-ai-schema", "1",
+            "--expected-jobs-schema", "1",
+            "--backup-dir", str(self.backups),
+            "--stage-tmp-root", str(self.stage),
+            "--label", label,
+        ]
+
+    def snapshot_live_files(self) -> dict[str, object]:
+        result: dict[str, object] = {}
+        for db in (self.task_db, self.ai_db, self.jobs_db):
+            for path in [db, Path(str(db) + "-wal"), Path(str(db) + "-shm")]:
+                if path.exists():
+                    st = path.lstat()
+                    result[path.name] = (st.st_mode, st.st_uid, st.st_gid, st.st_ino)
+        return result
+
+    def test_jobs_online_backup_integrity_isolated_restore_and_no_secret_output(self) -> None:
+        self.assertTrue(Path(str(self.jobs_db) + "-wal").stat().st_size > 0)
+        before = self.snapshot_live_files()
+        result = run_verifier("verify", *self.base_args("jobs20260101T000000Z"))
+        self.assertEqual(result.returncode, 0, f"{result.stdout}\n{result.stderr}")
+        self.assertEqual(self.snapshot_live_files(), before)
+        report = json.loads(result.stdout)
+        self.assertEqual(len(report["databases"]), 3)
+        jobs = report["databases"][2]
+        self.assertEqual(jobs["database"], "jobs")
+        self.assertEqual(jobs["backup_mode"], "0600")
+        self.assertEqual(jobs["private_staged_snapshot"], "verified_then_cleaned")
+        self.assertEqual(jobs["isolated_restore"], "verified_then_removed")
+        self.assertTrue(jobs["backup_worker_ran_as_db_owner"])
+        self.assertEqual(jobs["source_readonly_connection"], "mode=ro&query_only=ON")
+        self.assertTrue(jobs["source_identity_preserved"])
+        self.assertEqual(jobs["metadata"]["integrity_check"], "ok")
+        self.assertEqual(jobs["metadata"]["foreign_key_check"], "empty")
+        self.assertEqual(jobs["metadata"]["user_version"], 1)
+        self.assertEqual(jobs["metadata"]["row_counts"]["jobs"], 1)
+        self.assertEqual(len(jobs["sha256"]), 64)
+        self.assertEqual(list(self.stage.iterdir()), [])
+        backup_files = sorted(p.name for p in self.backups.iterdir())
+        self.assertEqual(
+            backup_files,
+            [
+                "ai-usage-jobs20260101T000000Z.sqlite3",
+                "jobs-jobs20260101T000000Z.sqlite3",
+                "tasks-jobs20260101T000000Z.sqlite3",
+            ],
+        )
+        for p in self.backups.iterdir():
+            self.assertEqual(p.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(p.stat().st_uid, 0 if os.geteuid() == 0 else os.geteuid())
+        combined = result.stdout + result.stderr
+        for marker in (SECRET_MARKER, AI_SECRET_MARKER, JOBS_SECRET_MARKER):
+            self.assertNotIn(marker, combined)
+
+    def test_jobs_wrong_schema_and_existing_backup_abort_without_overwriting_prior(self) -> None:
+        first = run_verifier("verify", *self.base_args("jobs20260101T000000Z"))
+        self.assertEqual(first.returncode, 0, f"{first.stdout}\n{first.stderr}")
+        prior = {p.name: p.read_bytes() for p in self.backups.iterdir()}
+        before = self.snapshot_live_files()
+
+        wrong_dir = self.tmp_root("wrong-schema-backups", mode=0o700)
+        wrong_schema = run_verifier(
+            "verify", *self.base_args("jobs20260101T000001Z"),
+            "--expected-jobs-schema", "2", "--backup-dir", str(wrong_dir)
+        )
+        self.assertEqual(wrong_schema.returncode, 3)
+        self.assertIn("schema version 1 != expected 2", wrong_schema.stderr)
+        self.assertFalse(any(p.name.startswith("jobs-") for p in wrong_dir.iterdir()))
+        self.assertEqual({p.name: p.read_bytes() for p in self.backups.iterdir()}, prior)
+        self.assertEqual(self.snapshot_live_files(), before)
+
+        existing = run_verifier("verify", *self.base_args("jobs20260101T000000Z"))
+        self.assertEqual(existing.returncode, 2)
+        self.assertIn("backup already exists", existing.stderr)
+        self.assertEqual({p.name: p.read_bytes() for p in self.backups.iterdir()}, prior)
+        self.assertEqual(self.snapshot_live_files(), before)
+        for marker in (SECRET_MARKER, AI_SECRET_MARKER, JOBS_SECRET_MARKER):
+            self.assertNotIn(marker, existing.stdout + existing.stderr)
+
+    def test_jobs_only_verifies_jobs_without_requiring_task_or_ai_databases(self) -> None:
+        result = run_verifier(
+            "verify", "--jobs-only",
+            "--jobs-db", str(self.jobs_db),
+            "--expected-jobs-schema", "1",
+            "--backup-dir", str(self.backups),
+            "--stage-tmp-root", str(self.stage),
+            "--label", "jobsonly20260101T000000Z",
+        )
+        self.assertEqual(result.returncode, 0, f"{result.stdout}\n{result.stderr}")
+        report = json.loads(result.stdout)
+        self.assertEqual([entry["database"] for entry in report["databases"]], ["jobs"])
+        self.assertEqual(
+            [p.name for p in self.backups.iterdir()], ["jobs-jobsonly20260101T000000Z.sqlite3"]
+        )
+        self.assertNotIn(JOBS_SECRET_MARKER, result.stdout + result.stderr)
+        missing_jobs = run_verifier("verify", "--jobs-only")
+        self.assertEqual(missing_jobs.returncode, 2)
+        self.assertIn("--jobs-only requires --jobs-db", missing_jobs.stderr)
+
+    def test_jobs_bounded_timeout_and_unsafe_backup_storage_abort_cleanly(self) -> None:
+        unsafe = self.tmp_root("unsafe-backups", mode=0o755)
+        result = run_verifier(
+            "verify", *self.base_args("jobs20260101T000002Z"), "--backup-dir", str(unsafe)
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("mode", result.stderr)
+        self.assertEqual(list(unsafe.iterdir()), [])
+
+        timed = run_verifier(
+            "verify", *self.base_args("jobs20260101T000003Z"), "--timeout-secs", "0.000001"
+        )
+        self.assertEqual(timed.returncode, 4)
+        self.assertEqual(list(self.stage.iterdir()), [])
+        self.assertNotIn(JOBS_SECRET_MARKER, timed.stdout + timed.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

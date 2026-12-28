@@ -11,12 +11,12 @@ PY=/usr/bin/python3
 VERIFIER_NAME=dr-backup-verify.py
 HELPER_NAME=dr-live-task-restore.py
 ACCEPTANCE_NAME=dr-live-task-restore-acceptance.py
-VERIFIER_PIN="0446dabbe8a3c19203347a0d6c545e337effd25e495fc1b3921241d8b6ec2525"
+VERIFIER_PIN="2fcead1083bf0a87373e9cba69bf0008cfefc33b985d94f52221b4c220f96045"
 HELPER_PIN="e49a10be4f0fc85046a18d06a17aab4ca85baa3601b1468aec1e41b35e4914a9"
 ACCEPTANCE_PIN="206e526590d027336c389dac77da3183d6e1d0bf8ea0dfccbada91f26b6e64ab"
 C="moto-dr-live-restore-docker-test-$$"
 REVIEW_DIR=/usr/local/lib/moto-dev-center/dr-review-v7
-VERIFIER_DIR=/usr/local/lib/moto-dev-center/dr-review-v2
+VERIFIER_DIR=/usr/local/lib/moto-dev-center/dr-review-jobs-v1
 OUTPUT_FILE="$(mktemp /tmp/moto-dr-docker-test.XXXXXX)"
 
 fail() { printf 'DOCKER_TEST_FAILED: %s\n' "$*" >&2; exit 2; }

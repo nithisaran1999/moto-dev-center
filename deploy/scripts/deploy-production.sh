@@ -32,6 +32,10 @@ TASKS_STATE_DIR="${MOTO_DEPLOY_TASKS_STATE_DIR:-/var/lib/moto-dev-center-tasks}"
 if [[ -z "${MOTO_DEPLOY_TASKS_STATE_DIR:-}" && -n "${MOTO_DEPLOY_TEST_NONROOT_ROOT:-}" ]]; then
   TASKS_STATE_DIR="${MOTO_DEPLOY_TEST_NONROOT_ROOT}/var/lib/moto-dev-center-tasks"
 fi
+JOBS_STATE_DIR="${MOTO_DEPLOY_JOBS_STATE_DIR:-/var/lib/moto-dev-center-jobs}"
+if [[ -z "${MOTO_DEPLOY_JOBS_STATE_DIR:-}" && -n "${MOTO_DEPLOY_TEST_NONROOT_ROOT:-}" ]]; then
+  JOBS_STATE_DIR="${MOTO_DEPLOY_TEST_NONROOT_ROOT}/var/lib/moto-dev-center-jobs"
+fi
 TASKS_DEFAULT_TRUSTED_ORIGIN=""
 SOCKET_PATH="$RUNTIME_DIR/collector.sock"
 API_ENV="$ETC_DIR/api.env"
@@ -79,6 +83,24 @@ CONFIG_TASKS_TRUSTED_ORIGIN=""
 CONFIG_TASKS_TRUSTED_ORIGIN_SET=0
 ACCEPT_TASKS_SINGLE_OPERATOR_TAILNET_TRUST=0
 API_TASKS_ENABLED_RENDER_OVERRIDE=""
+ENABLE_JOBS=0
+DISABLE_JOBS=0
+ROTATE_JOBS_CREDENTIAL=0
+CONFIG_JOBS_TRUSTED_ORIGIN=""
+CONFIG_JOBS_TRUSTED_ORIGIN_SET=0
+CONFIG_JOBS_WORKTREE_ROOT=""
+CONFIG_JOBS_WORKTREE_ROOT_SET=0
+CONFIG_JOBS_CREDENTIAL_FILE=""
+CONFIG_JOBS_CREDENTIAL_FILE_SET=0
+API_JOBS_ENABLED_RENDER_OVERRIDE=""
+JOBS_CONFIGURE_TX_ACTIVE=0
+JOBS_CONFIGURE_TX_BACKUP_DIR=""
+JOBS_CONFIGURE_TX_CREATED_DIR=0
+JOBS_CONFIGURE_TX_PREV_API_ENABLED=0
+JOBS_CONFIGURE_TX_PREV_API_ACTIVE=0
+JOBS_TX_ENV_MODIFIED=0
+JOBS_TX_UNIT_MODIFIED=0
+JOBS_TX_SERVICE_MODIFIED=0
 TASKS_CONFIGURE_TX_ACTIVE=0
 TASKS_CONFIGURE_TX_BACKUP_DIR=""
 TASKS_CONFIGURE_TX_CREATED_DIR=0
@@ -208,7 +230,17 @@ Options:
   --tasks-trusted-origin ORIGIN
                        Single canonical HTTPS browser origin trusted for task mutations (configure --enable-tasks)
   --accept-single-operator-tailnet-trust
-                       Explicit confirmation of a restrictive Tailnet policy and localized single-operator trust assumptions for task activation
+                       Explicit confirmation of a restrictive Tailnet policy and localized single-operator trust assumptions for task or job activation
+  --enable-jobs        Explicitly enable authenticated job intake (disabled by default; requires origin, worktree root, credential file and trust acceptance)
+  --disable-jobs       Disable authenticated job intake and remove API job state-directory write access (preserves job data)
+  --rotate-jobs-credential
+                       Replace the managed Argon2id PHC hash from a root-owned 0600 file and restart only the API
+  --jobs-trusted-origin ORIGIN
+                       Single canonical HTTPS browser origin trusted for job sessions (configure --enable-jobs)
+  --jobs-worktree-root DIR
+                       Canonical absolute advisory preview worktree root (configure --enable-jobs)
+  --jobs-credential-file FILE
+                       Root-owned 0600 file containing a single Argon2id PHC hash (never passed as an argument)
   --accept-effective-read-risk
                        Explicitly accept detected non-metadata read risk (verify)
 USAGE
@@ -242,6 +274,12 @@ while [[ $# -gt 0 ]]; do
     --disable-tasks) DISABLE_TASKS=1; shift ;;
     --tasks-trusted-origin) CONFIG_TASKS_TRUSTED_ORIGIN="$2"; CONFIG_TASKS_TRUSTED_ORIGIN_SET=1; shift 2 ;;
     --accept-single-operator-tailnet-trust) ACCEPT_TASKS_SINGLE_OPERATOR_TAILNET_TRUST=1; shift ;;
+    --enable-jobs) ENABLE_JOBS=1; shift ;;
+    --disable-jobs) DISABLE_JOBS=1; shift ;;
+    --rotate-jobs-credential) ROTATE_JOBS_CREDENTIAL=1; shift ;;
+    --jobs-trusted-origin) CONFIG_JOBS_TRUSTED_ORIGIN="$2"; CONFIG_JOBS_TRUSTED_ORIGIN_SET=1; shift 2 ;;
+    --jobs-worktree-root) CONFIG_JOBS_WORKTREE_ROOT="$2"; CONFIG_JOBS_WORKTREE_ROOT_SET=1; shift 2 ;;
+    --jobs-credential-file) CONFIG_JOBS_CREDENTIAL_FILE="$2"; CONFIG_JOBS_CREDENTIAL_FILE_SET=1; shift 2 ;;
     --accept-docker-socket-risk) ACCEPT_DOCKER_SOCKET_RISK=1; shift ;;
     --accept-effective-read-risk) ACCEPT_EFFECTIVE_READ_RISK=1; shift ;;
     -h|--help) usage; exit 0 ;;
@@ -780,7 +818,7 @@ validate_deploy_paths() {
     current_target="$(readlink -- "$DEPLOY_ROOT/current")"
     [[ "$current_target" == releases/* && "$current_target" != *..* ]] || fail "current release symlink must point inside releases/: $current_target"
   fi
-  for label_path in "DEPLOY_ROOT:$DEPLOY_ROOT" "ETC_DIR:$ETC_DIR" "SYSTEMD_DIR:$SYSTEMD_DIR" "RUNTIME_DIR:$RUNTIME_DIR" "WORKSPACE_METADATA_DIR:$WORKSPACE_METADATA_DIR" "DOCKER_BRIDGE_DIR:$DOCKER_BRIDGE_DIR" "TASKS_STATE_DIR:$TASKS_STATE_DIR"; do
+  for label_path in "DEPLOY_ROOT:$DEPLOY_ROOT" "ETC_DIR:$ETC_DIR" "SYSTEMD_DIR:$SYSTEMD_DIR" "RUNTIME_DIR:$RUNTIME_DIR" "WORKSPACE_METADATA_DIR:$WORKSPACE_METADATA_DIR" "DOCKER_BRIDGE_DIR:$DOCKER_BRIDGE_DIR" "TASKS_STATE_DIR:$TASKS_STATE_DIR" "JOBS_STATE_DIR:$JOBS_STATE_DIR"; do
     label="${label_path%%:*}"
     path="${label_path#*:}"
     [[ -n "$path" && "$path" == /* ]] || fail "$label must be an absolute path"
@@ -814,6 +852,10 @@ validate_deploy_paths() {
     "/"|"/home"*|"/root"*|"/usr"*|"/etc"*|"/var"|"/var/lib"|"/opt"*|"/run"|"/tmp") fail "refusing unsafe task state directory: $TASKS_STATE_DIR" ;;
   esac
   [[ "$TASKS_STATE_DIR" != "$WORKSPACE_METADATA_DIR" && "$TASKS_STATE_DIR" != "$RUNTIME_DIR" && "$TASKS_STATE_DIR" != "$DOCKER_BRIDGE_DIR" && "$TASKS_STATE_DIR" != "$AI_USAGE_STATE_DIR" && "$TASKS_STATE_DIR" != "$AI_USAGE_METADATA_DIR" && "$TASKS_STATE_DIR" != "$AI_USAGE_LOCAL_DIR" ]] || fail "task state directory must be separate from other deployment state/bridge directories"
+  case "$JOBS_STATE_DIR" in
+    "/"|"/home"*|"/root"*|"/usr"*|"/etc"*|"/var"|"/var/lib"|"/opt"*|"/run"|"/tmp") fail "refusing unsafe job state directory: $JOBS_STATE_DIR" ;;
+  esac
+  [[ "$JOBS_STATE_DIR" != "$TASKS_STATE_DIR" && "$JOBS_STATE_DIR" != "$WORKSPACE_METADATA_DIR" && "$JOBS_STATE_DIR" != "$RUNTIME_DIR" && "$JOBS_STATE_DIR" != "$DOCKER_BRIDGE_DIR" && "$JOBS_STATE_DIR" != "$AI_USAGE_STATE_DIR" && "$JOBS_STATE_DIR" != "$AI_USAGE_METADATA_DIR" && "$JOBS_STATE_DIR" != "$AI_USAGE_LOCAL_DIR" ]] || fail "job state directory must be separate from other deployment state/bridge directories"
 }
 
 validate_linux_identity_name() {
@@ -890,6 +932,11 @@ MOTO_COLLECTOR_REQUEST_TIMEOUT_MS=1000
 MOTO_TASKS_ENABLED=false
 MOTO_TASKS_STATE_DIR=
 MOTO_TASKS_TRUSTED_ORIGIN=
+MOTO_JOBS_ENABLED=false
+MOTO_JOBS_STATE_DIR=
+MOTO_JOBS_TRUSTED_ORIGIN=
+MOTO_JOBS_WORKTREE_ROOT=
+MOTO_JOBS_PASSPHRASE_HASH=
 RUST_LOG=moto_dev_center_api=info,tower_http=info
 ENV
 }
@@ -1160,6 +1207,14 @@ migrate_api_env_content() {
   if ! grep -q '^MOTO_TASKS_TRUSTED_ORIGIN=' <<<"$content"; then
     content="$(replace_env_key "$content" MOTO_TASKS_TRUSTED_ORIGIN "")"
   fi
+  if ! grep -q '^MOTO_JOBS_ENABLED=' <<<"$content"; then
+    content="$(replace_env_key "$content" MOTO_JOBS_ENABLED false)"
+  fi
+  for key in MOTO_JOBS_STATE_DIR MOTO_JOBS_TRUSTED_ORIGIN MOTO_JOBS_WORKTREE_ROOT MOTO_JOBS_PASSPHRASE_HASH; do
+    if ! grep -q "^${key}=" <<<"$content"; then
+      content="$(replace_env_key "$content" "$key" "")"
+    fi
+  done
   printf '%s\n' "$content"
 }
 
@@ -1202,6 +1257,29 @@ validate_release_tree_permissions() {
   fi
 }
 
+validate_job_schema_manifest_field() {
+  local manifest="$1" matches value
+  matches="$(grep -c '"job_schema_version"[[:space:]]*:' "$manifest" || true)"
+  if [[ "$matches" -eq 0 ]]; then
+    return 0
+  fi
+  [[ "$matches" -eq 1 ]] || fail "release manifest contains duplicate job_schema_version: $manifest"
+  if ! value="$(awk '
+    /"job_schema_version"[[:space:]]*:/ {
+      line=$0
+      sub(/^[^:]*:[[:space:]]*/, "", line)
+      sub(/[[:space:]]*[,}][[:space:]]*$/, "", line)
+      print line
+      found=1
+    }
+    END { if (!found) exit 1 }
+  ' "$manifest")"; then
+    fail "could not read job_schema_version from $manifest"
+  fi
+  [[ "$value" =~ ^[1-9][0-9]*$ ]] || fail "release manifest job_schema_version must be a single positive integer: $manifest"
+  (( 10#"$value" <= 1000000 )) || fail "release manifest job_schema_version is out of range: $manifest"
+}
+
 validate_release_manifest() {
   local release_dir="$1" manifest="$release_dir/release.json" key
   [[ -f "$manifest" && ! -L "$manifest" ]] || fail "release manifest missing, not regular, or symlinked: $manifest"
@@ -1210,6 +1288,7 @@ validate_release_manifest() {
     grep -Eq "\"${key}\"[[:space:]]*:[[:space:]]*\"[^\"]+\"" "$manifest" || fail "release manifest missing non-empty $key"
   done
   grep -Eq '"compatibility_verified"[[:space:]]*:[[:space:]]*true' "$manifest" || fail "release manifest lacks compatibility verification"
+  validate_job_schema_manifest_field "$manifest"
 }
 
 validate_release_structure() {
@@ -1285,8 +1364,31 @@ read_sqlite_schema_version() {
   printf '%s' "$version"
 }
 
-validate_rollback_schema_compatibility() {
-  local release_dir="$1" target_has_ai_usage_publisher="$2"
+read_jobs_schema_version() {
+  local db_path="$1" label="$2" owner_uid version helper="$SCRIPT_DIR/read-jobs-schema-version.py"
+  local python_bin
+  [[ -f "$db_path" && ! -L "$db_path" ]] || fail "$label database must be a regular non-symlink file: $db_path"
+  [[ -f "$helper" && ! -L "$helper" ]] || fail "missing reviewed $label schema helper: $helper"
+  command -v python3 >/dev/null 2>&1 || fail "$label schema compatibility check requires python3 host prerequisite"
+  python_bin="$(command -v python3)"
+  owner_uid="$(stat -c '%u' "$db_path")"
+  [[ "$owner_uid" =~ ^[0-9]+$ && "$owner_uid" != "0" ]] || fail "$label database must be owned by a non-root API user"
+  if [[ "$(id -u)" -eq "$owner_uid" ]]; then
+    version="$(env -i PATH=/usr/bin:/bin HOME=/tmp LANG=C "$python_bin" -I "$helper" --db "$db_path" --expected-uid "$owner_uid")" || fail "$label database schema version could not be read as its owner"
+  elif command -v setpriv >/dev/null 2>&1; then
+    version="$(env -i PATH=/usr/bin:/bin HOME=/tmp LANG=C setpriv --reuid "$owner_uid" --regid "$owner_uid" --clear-groups "$python_bin" -I "$helper" --db "$db_path" --expected-uid "$owner_uid")" || fail "$label database schema version could not be read as its owner"
+  elif command -v runuser >/dev/null 2>&1; then
+    version="$(env -i PATH=/usr/bin:/bin HOME=/tmp LANG=C runuser --user "#${owner_uid}" -- "$python_bin" -I "$helper" --db "$db_path" --expected-uid "$owner_uid")" || fail "$label database schema version could not be read as its owner"
+  else
+    fail "$label schema compatibility check requires owner UID $owner_uid execution (setpriv or runuser)"
+  fi
+  version="$(printf '%s' "$version" | tr -d '[:space:]')"
+  [[ "$version" =~ ^[0-9]+$ ]] || fail "$label database returned an invalid schema version"
+  printf '%s' "$version"
+}
+
+validate_release_schema_compatibility() {
+  local release_dir="$1" target_has_ai_usage_publisher="$2" check_task_ai="${3:-0}"
   local previous_release_dir="" current_target
   if [[ -L "$DEPLOY_ROOT/current" ]]; then
     current_target="$(readlink -- "$DEPLOY_ROOT/current")"
@@ -1294,6 +1396,7 @@ validate_rollback_schema_compatibility() {
       previous_release_dir="$DEPLOY_ROOT/$current_target"
     fi
   fi
+  if [[ "$check_task_ai" -eq 1 ]]; then
   local task_db="$TASKS_STATE_DIR/tasks.sqlite3"
   if [[ -e "$task_db" || -L "$task_db" ]]; then
     local task_version target_task_version previous_task_version
@@ -1331,6 +1434,29 @@ validate_rollback_schema_compatibility() {
         if (( previous_ai_version < target_ai_version )); then
           fail "rollback target $(basename -- "$release_dir") may migrate AI usage database from schema version $ai_version to $target_ai_version, but previous release $(basename -- "$previous_release_dir") supports only AI usage schema version $previous_ai_version; refusing unsafe rollback because automatic recovery to the previous release could not open the migrated database"
         fi
+      fi
+    fi
+  fi
+  fi
+  if [[ -e "$JOBS_STATE_DIR" || -L "$JOBS_STATE_DIR" ]]; then
+    validate_jobs_state_directory_existing "$JOBS_STATE_DIR"
+  fi
+  local jobs_db="$JOBS_STATE_DIR/jobs.sqlite3"
+  if [[ -e "$jobs_db" || -L "$jobs_db" ]]; then
+    local jobs_version target_jobs_version previous_jobs_version
+    jobs_version="$(read_jobs_schema_version "$jobs_db" "job")"
+    if ! target_jobs_version="$(release_manifest_schema_version "$release_dir" job_schema_version)" || (( target_jobs_version < 1 )); then
+      fail "release $(basename -- "$release_dir") lacks valid job_schema_version metadata; refusing unsafe transition across live job database schema version $jobs_version. Do not modify retained release manifests; prepare a compatible fallback release from the original source commit using deploy/scripts/package-release.sh with verified source schema constants."
+    fi
+    if (( jobs_version > target_jobs_version )); then
+      fail "release $(basename -- "$release_dir") supports job schema version $target_jobs_version, but live job database is schema version $jobs_version; refusing unsafe transition (use a compatible release or documented backup/restore procedure)"
+    fi
+    if (( target_jobs_version > jobs_version )); then
+      if [[ -z "$previous_release_dir" ]] || ! previous_jobs_version="$(release_manifest_schema_version "$previous_release_dir" job_schema_version)" || (( previous_jobs_version < 1 )); then
+        fail "release $(basename -- "$release_dir") may migrate job database from schema version $jobs_version to $target_jobs_version, but the previous release lacks valid job_schema_version metadata; refusing unsafe transition because automatic recovery to the previous release could not be confirmed"
+      fi
+      if (( previous_jobs_version < target_jobs_version )); then
+        fail "release $(basename -- "$release_dir") may migrate job database from schema version $jobs_version to $target_jobs_version, but previous release $(basename -- "$previous_release_dir") supports only job schema version $previous_jobs_version; refusing unsafe transition because automatic recovery to the previous release could not open the migrated database"
       fi
     fi
   fi
@@ -1463,6 +1589,104 @@ validate_task_state_directory_existing() {
   done
 }
 
+validate_jobs_state_directory_existing() {
+  local path="$1"
+  [[ -d "$path" && ! -L "$path" ]] || fail "job state directory missing, not a directory, or symlinked: $path"
+  [[ "$(stat -c '%a' "$path")" == "700" ]] || fail "job state directory must have owner-only mode 0700: $path"
+  [[ "$(stat -c '%U' "$path")" == "$API_USER" ]] || fail "job state directory owner must be $API_USER: $path"
+  local item
+  for item in "$path/jobs.sqlite3" "$path/jobs.sqlite3-wal" "$path/jobs.sqlite3-shm"; do
+    if [[ -e "$item" || -L "$item" ]]; then
+      [[ -f "$item" && ! -L "$item" ]] || fail "job database file must be a regular non-symlink file: $item"
+      [[ "$(stat -c '%U' "$item")" == "$API_USER" ]] || fail "job database file owner must be $API_USER: $item"
+      [[ "$(stat -c '%a' "$item")" == "600" ]] || fail "job database file must have owner-only mode 0600: $item"
+    fi
+  done
+}
+
+validate_jobs_worktree_root() {
+  local path="$1"
+  [[ -n "$path" && "$path" == /* && "$path" != */../* && "$path" != */.. ]] || return 1
+  [[ "$path" != *$'\n'* && "$path" != *$'\r'* && "$path" != *' '* && "$path" != *'*'* && "$path" != *','* ]] || return 1
+  [[ "$path" != "$JOBS_STATE_DIR" && "$path" != "$TASKS_STATE_DIR" && "$path" != "$ETC_DIR" && "$path" != "$RUNTIME_DIR" ]] || return 1
+  if path_has_symlink_component "$path"; then return 1; fi
+  [[ -d "$path" ]] || return 1
+  return 0
+}
+
+validate_jobs_phc_value() {
+  local phc="$1" m t p salt digest
+  [[ -n "$phc" && ${#phc} -le 512 ]] || return 1
+  [[ "$phc" != *$'\n'* && "$phc" != *$'\r'* ]] || return 1
+  [[ "$phc" =~ ^\$argon2id\$v=19\$m=([0-9]+),t=([0-9]+),p=([0-9]+)\$([A-Za-z0-9+/=]+)\$([A-Za-z0-9+/=]+)$ ]] || return 1
+  m="${BASH_REMATCH[1]}"; t="${BASH_REMATCH[2]}"; p="${BASH_REMATCH[3]}"
+  salt="${BASH_REMATCH[4]}"; digest="${BASH_REMATCH[5]}"
+  (( m >= 32768 && m <= 262144 && t >= 1 && t <= 10 && p >= 1 && p <= 4 )) || return 1
+  (( ${#salt} >= 22 && ${#digest} >= 43 )) || return 1
+  return 0
+}
+
+validate_jobs_credential_file() {
+  local file="$1" content
+  [[ -n "$file" && "$file" == /* && -f "$file" && ! -L "$file" ]] || fail "job credential file must be a regular non-symlink absolute path"
+  [[ "$(stat -c '%a' "$file")" == "600" ]] || fail "job credential file must have owner-only mode 0600"
+  if [[ "$(id -u)" -eq 0 ]]; then
+    [[ "$(stat -c '%u:%g' "$file")" == "0:0" ]] || fail "job credential file must be root-owned 0600"
+  else
+    [[ "$(stat -c '%u' "$file")" == "$(id -u)" ]] || fail "job credential file must be owner-only 0600"
+  fi
+  content="$(cat "$file")"
+  validate_jobs_phc_value "$content" || fail "job credential file must contain a single valid bounded Argon2id PHC hash"
+  return 0
+}
+
+replace_jobs_credential_key() {
+  local content="$1" file="$2"
+  awk -v key="MOTO_JOBS_PASSPHRASE_HASH" '
+    BEGIN { FS="="; if ((getline credential < "/dev/fd/3") <= 0) exit 1 }
+    $1==key { print key "=" credential; seen=1; next }
+    { print }
+    END { if (!seen) print key "=" credential }
+  ' 3<"$file" <<<"$content"
+}
+
+validate_jobs_api_env_content() {
+  local content="$1" check_files="${2:-0}"
+  local enabled state_dir origin worktree_root phc key value
+  enabled="$(env_value "$content" MOTO_JOBS_ENABLED)"
+  [[ -z "$enabled" ]] && enabled="false"
+  [[ "$enabled" == "true" || "$enabled" == "false" ]] || fail "MOTO_JOBS_ENABLED must be true or false"
+  state_dir="$(env_value "$content" MOTO_JOBS_STATE_DIR)"
+  origin="$(env_value "$content" MOTO_JOBS_TRUSTED_ORIGIN)"
+  worktree_root="$(env_value "$content" MOTO_JOBS_WORKTREE_ROOT)"
+  phc="$(env_value "$content" MOTO_JOBS_PASSPHRASE_HASH)"
+  if [[ "$enabled" == "false" ]]; then
+    [[ -z "$state_dir" && -z "$origin" && -z "$worktree_root" && -z "$phc" ]] || fail "disabled job management requires blank MOTO_JOBS_STATE_DIR, MOTO_JOBS_TRUSTED_ORIGIN, MOTO_JOBS_WORKTREE_ROOT, and MOTO_JOBS_PASSPHRASE_HASH"
+  else
+    [[ "$state_dir" == "$JOBS_STATE_DIR" ]] || fail "enabled job state directory must be $JOBS_STATE_DIR"
+    validate_production_task_origin "$origin" || fail "enabled job management requires a single valid HTTPS canonical trusted origin"
+    validate_jobs_worktree_root "$worktree_root" || fail "enabled job management requires a canonical absolute worktree root"
+    validate_jobs_phc_value "$phc" || fail "enabled job management requires a valid bounded Argon2id PHC credential hash"
+    if [[ "$check_files" -eq 1 ]]; then
+      validate_jobs_state_directory_existing "$state_dir"
+    fi
+  fi
+  for key in MOTO_JOBS_IDLE_TTL_SECS MOTO_JOBS_ABS_TTL_SECS MOTO_JOBS_APPROVAL_TTL_SECS MOTO_JOBS_INTAKE_TTL_SECS MOTO_JOBS_MAX_FAILED_LOGINS MOTO_JOBS_LOCKOUT_SECS MOTO_JOBS_ARGON2_MAX_CONCURRENCY MOTO_JOBS_ARGON2_MAX_MEMORY_KIB MOTO_JOBS_ARGON2_TIMEOUT_MS; do
+    value="$(env_value "$content" "$key")"
+    if [[ -n "$value" ]]; then
+      [[ "$value" =~ ^[0-9]+$ ]] || fail "$key must be a non-negative integer"
+    fi
+  done
+  local bound
+  for key_bound in "MOTO_JOBS_IDLE_TTL_SECS:3600" "MOTO_JOBS_ABS_TTL_SECS:86400" "MOTO_JOBS_APPROVAL_TTL_SECS:1800" "MOTO_JOBS_INTAKE_TTL_SECS:3600" "MOTO_JOBS_MAX_FAILED_LOGINS:20" "MOTO_JOBS_LOCKOUT_SECS:3600" "MOTO_JOBS_ARGON2_MAX_CONCURRENCY:4" "MOTO_JOBS_ARGON2_MAX_MEMORY_KIB:262144" "MOTO_JOBS_ARGON2_TIMEOUT_MS:10000"; do
+    key="${key_bound%%:*}"; bound="${key_bound##*:}"
+    value="$(env_value "$content" "$key")"
+    if [[ -n "$value" ]]; then
+      (( 10#"$value" <= bound )) || fail "$key exceeds its maximum bound of $bound"
+    fi
+  done
+}
+
 tasks_render_enabled() {
   if [[ -n "${API_TASKS_ENABLED_RENDER_OVERRIDE:-}" ]]; then
     [[ "$API_TASKS_ENABLED_RENDER_OVERRIDE" == "true" ]]
@@ -1470,6 +1694,25 @@ tasks_render_enabled() {
   fi
   if [[ -f "$API_ENV" && ! -L "$API_ENV" ]]; then
     api_tasks_enabled_from_content "$(cat "$API_ENV")"
+    return
+  fi
+  return 1
+}
+
+api_jobs_enabled_from_content() {
+  local content="$1" enabled
+  enabled="$(env_value "$content" MOTO_JOBS_ENABLED)"
+  [[ -z "$enabled" ]] && enabled="false"
+  [[ "$enabled" == "true" ]]
+}
+
+jobs_render_enabled() {
+  if [[ -n "${API_JOBS_ENABLED_RENDER_OVERRIDE:-}" ]]; then
+    [[ "$API_JOBS_ENABLED_RENDER_OVERRIDE" == "true" ]]
+    return
+  fi
+  if [[ -f "$API_ENV" && ! -L "$API_ENV" ]]; then
+    api_jobs_enabled_from_content "$(cat "$API_ENV")"
     return
   fi
   return 1
@@ -1510,6 +1753,7 @@ validate_api_env_content() {
       fail "MOTO_TASKS_ENABLED must be true or false"
       ;;
   esac
+  validate_jobs_api_env_content "$content" "$check_files"
   if [[ "$check_files" -eq 1 ]]; then
     [[ -d "$static_dir" && ! -L "$static_dir" ]] || fail "production static dir is missing or symlinked: $static_dir"
     [[ -f "$static_dir/index.html" && ! -L "$static_dir/index.html" ]] || fail "production static dir is missing index.html: $static_dir"
@@ -1986,11 +2230,13 @@ validate_installed_units() {
   [[ -f "$UNIT_PUBLISHER" && ! -L "$UNIT_PUBLISHER" ]] || fail "publisher unit not installed or is symlink: $UNIT_PUBLISHER"
   [[ -f "$UNIT_DOCKER_PUBLISHER" && ! -L "$UNIT_DOCKER_PUBLISHER" ]] || fail "Docker publisher unit not installed or is symlink: $UNIT_DOCKER_PUBLISHER"
   [[ -f "$UNIT_AI_USAGE" && ! -L "$UNIT_AI_USAGE" ]] || fail "AI usage publisher unit not installed or is symlink: $UNIT_AI_USAGE"
-  [[ "$(stat -c '%u:%g' "$UNIT_AI_USAGE")" == "0:0" ]] || fail "AI usage publisher unit must be root-owned"
-  [[ "$(stat -c '%u:%g' "$UNIT_API")" == "0:0" ]] || fail "API unit must be root-owned"
-  [[ "$(stat -c '%u:%g' "$UNIT_COLLECTOR")" == "0:0" ]] || fail "collector unit must be root-owned"
-  [[ "$(stat -c '%u:%g' "$UNIT_PUBLISHER")" == "0:0" ]] || fail "publisher unit must be root-owned"
-  [[ "$(stat -c '%u:%g' "$UNIT_DOCKER_PUBLISHER")" == "0:0" ]] || fail "Docker publisher unit must be root-owned"
+  if [[ -z "${MOTO_DEPLOY_TEST_NONROOT_ROOT:-}" ]]; then
+    [[ "$(stat -c '%u:%g' "$UNIT_AI_USAGE")" == "0:0" ]] || fail "AI usage publisher unit must be root-owned"
+    [[ "$(stat -c '%u:%g' "$UNIT_API")" == "0:0" ]] || fail "API unit must be root-owned"
+    [[ "$(stat -c '%u:%g' "$UNIT_COLLECTOR")" == "0:0" ]] || fail "collector unit must be root-owned"
+    [[ "$(stat -c '%u:%g' "$UNIT_PUBLISHER")" == "0:0" ]] || fail "publisher unit must be root-owned"
+    [[ "$(stat -c '%u:%g' "$UNIT_DOCKER_PUBLISHER")" == "0:0" ]] || fail "Docker publisher unit must be root-owned"
+  fi
   for directive in NoNewPrivileges=yes PrivateTmp=yes ProtectSystem=strict ProtectHome=; do
     grep -q "^${directive}" "$UNIT_API" || fail "API unit missing $directive"
     grep -q "^${directive}" "$UNIT_COLLECTOR" || fail "collector unit missing $directive"
@@ -2115,32 +2361,38 @@ validate_installed_units() {
   if grep -q "$AGENT_GROUP" "$UNIT_COLLECTOR"; then
     fail "collector unit must not use raw agent bridge group in bridge mode"
   fi
-  local api_env_content
+  local api_env_content expected_state_dirs=0
   api_env_content="$(cat "$API_ENV")"
+  if api_tasks_enabled_from_content "$api_env_content"; then expected_state_dirs=$((expected_state_dirs + 1)); fi
+  if api_jobs_enabled_from_content "$api_env_content"; then expected_state_dirs=$((expected_state_dirs + 1)); fi
+  [[ "$(grep -c '^StateDirectory=' "$UNIT_API" || true)" -eq "$expected_state_dirs" ]] || fail "API unit StateDirectory directives must match explicitly enabled task/job state"
+  [[ "$(grep -c '^StateDirectoryMode=0700$' "$UNIT_API" || true)" -eq "$expected_state_dirs" ]] || fail "API unit StateDirectoryMode directives must match explicitly enabled task/job state"
   if api_tasks_enabled_from_content "$api_env_content"; then
-    [[ "$(grep -c '^StateDirectory=' "$UNIT_API")" -eq 1 ]] || fail "enabled API unit must have exactly one task StateDirectory directive"
     grep -qx 'StateDirectory=moto-dev-center-tasks' "$UNIT_API" || fail "enabled API unit missing dedicated task StateDirectory"
-    grep -qx 'StateDirectoryMode=0700' "$UNIT_API" || fail "enabled API unit missing 0700 StateDirectoryMode"
   else
-    if grep -q '^StateDirectory=' "$UNIT_API"; then
+    if grep -q '^StateDirectory=moto-dev-center-tasks$' "$UNIT_API"; then
       fail "disabled API unit must not declare a task state-directory write directive"
     fi
-    if grep -q 'StateDirectoryMode=0700' "$UNIT_API"; then
-      fail "disabled API unit must not declare task StateDirectoryMode"
+  fi
+  if api_jobs_enabled_from_content "$api_env_content"; then
+    grep -qx 'StateDirectory=moto-dev-center-jobs' "$UNIT_API" || fail "enabled API unit missing dedicated job StateDirectory"
+  else
+    if grep -q '^StateDirectory=moto-dev-center-jobs$' "$UNIT_API"; then
+      fail "disabled API unit must not declare a job state-directory write directive"
     fi
   fi
   local task_isolation_unit task_isolation_env
   for task_isolation_unit in "$UNIT_COLLECTOR" "$UNIT_PUBLISHER" "$UNIT_DOCKER_PUBLISHER" "$UNIT_AI_USAGE"; do
-    if grep -q '^StateDirectory=moto-dev-center-tasks$' "$task_isolation_unit"; then
-      fail "non-API unit must not receive task state-directory access: $task_isolation_unit"
+    if grep -q '^StateDirectory=moto-dev-center-tasks$' "$task_isolation_unit" || grep -q '^StateDirectory=moto-dev-center-jobs$' "$task_isolation_unit"; then
+      fail "non-API unit must not receive task or job state-directory access: $task_isolation_unit"
     fi
-    if grep -Fq "$TASKS_STATE_DIR" "$task_isolation_unit"; then
-      fail "non-API unit must not reference task state directory: $task_isolation_unit"
+    if grep -Fq "$TASKS_STATE_DIR" "$task_isolation_unit" || grep -Fq "$JOBS_STATE_DIR" "$task_isolation_unit"; then
+      fail "non-API unit must not reference task or job state directory: $task_isolation_unit"
     fi
   done
   for task_isolation_env in "$COLLECTOR_ENV" "$PUBLISHER_ENV" "$DOCKER_PUBLISHER_ENV" "$AI_USAGE_ENV"; do
-    if [[ -f "$task_isolation_env" ]] && grep -q '^MOTO_TASKS_' "$task_isolation_env"; then
-      fail "non-API environment must not contain task management configuration: $task_isolation_env"
+    if [[ -f "$task_isolation_env" ]] && grep -Eq '^MOTO_(TASKS|JOBS)_' "$task_isolation_env"; then
+      fail "non-API environment must not contain task or job management configuration: $task_isolation_env"
     fi
   done
 }
@@ -2151,7 +2403,9 @@ validate_installed_env_files() {
     label="${label_path%%:*}"
     path="${label_path#*:}"
     [[ -f "$path" && ! -L "$path" ]] || fail "$label missing or symlink: $path"
-    [[ "$(stat -c '%u:%g' "$path")" == "0:0" ]] || fail "$label must be root-owned: $path"
+    if [[ -z "${MOTO_DEPLOY_TEST_NONROOT_ROOT:-}" ]]; then
+      [[ "$(stat -c '%u:%g' "$path")" == "0:0" ]] || fail "$label must be root-owned: $path"
+    fi
     [[ "$(stat -c '%a' "$path")" == "644" ]] || fail "$label must have mode 0644: $path"
   done
 }
@@ -2227,11 +2481,16 @@ render_unit() {
   local template="$1" output="$2" current_path="${3:-$DEPLOY_ROOT/current}"
   local home value ai_usage_load_credential="" opencode_source=""
   local api_task_state_directive="" api_task_state_mode_directive=""
+  local api_jobs_state_directive="" api_jobs_state_mode_directive=""
   local -a collector_groups=() collector_paths=("$DEPLOY_ROOT")
   home="$(human_home)"
   if tasks_render_enabled; then
     api_task_state_directive="StateDirectory=moto-dev-center-tasks"
     api_task_state_mode_directive="StateDirectoryMode=0700"
+  fi
+  if jobs_render_enabled; then
+    api_jobs_state_directive="StateDirectory=moto-dev-center-jobs"
+    api_jobs_state_mode_directive="StateDirectoryMode=0700"
   fi
   if collector_workspace_bridge_configured_for_collector; then
     collector_groups+=("$WORKSPACE_METADATA_GROUP")
@@ -2253,7 +2512,7 @@ render_unit() {
     if path_has_symlink_component "$opencode_source"; then fail "OpenCode credential source must not contain symlinks: $opencode_source"; fi
     ai_usage_load_credential="LoadCredential=${AI_USAGE_OPENCODE_CREDENTIAL_ID}:${opencode_source}"
   fi
-  for value in "$DEPLOY_ROOT" "$ETC_DIR" "$RUNTIME_DIR" "$COLLECTOR_USER" "$API_USER" "$SOCKET_GROUP" "$AGENT_GROUP" "$WORKSPACE_METADATA_GROUP" "$DOCKER_BRIDGE_GROUP" "$DOCKER_BRIDGE_DIR" "$DOCKER_PUBLISHER_USER" "$PUBLISHER_USER" "$AI_USAGE_PUBLISHER_USER" "$AI_USAGE_GROUP" "$AI_USAGE_LOCAL_GROUP" "$AI_USAGE_CREDENTIAL_GROUP" "$AI_USAGE_STATE_DIR" "$AI_USAGE_METADATA_DIR" "$AI_USAGE_LOCAL_DIR" "$current_path" "${home:-/nonexistent}" "$collector_supplementary_groups" "$collector_readonly_paths" "$ai_usage_load_credential" "$opencode_source" "$api_task_state_directive" "$api_task_state_mode_directive"; do
+  for value in "$DEPLOY_ROOT" "$ETC_DIR" "$RUNTIME_DIR" "$COLLECTOR_USER" "$API_USER" "$SOCKET_GROUP" "$AGENT_GROUP" "$WORKSPACE_METADATA_GROUP" "$DOCKER_BRIDGE_GROUP" "$DOCKER_BRIDGE_DIR" "$DOCKER_PUBLISHER_USER" "$PUBLISHER_USER" "$AI_USAGE_PUBLISHER_USER" "$AI_USAGE_GROUP" "$AI_USAGE_LOCAL_GROUP" "$AI_USAGE_CREDENTIAL_GROUP" "$AI_USAGE_STATE_DIR" "$AI_USAGE_METADATA_DIR" "$AI_USAGE_LOCAL_DIR" "$current_path" "${home:-/nonexistent}" "$collector_supplementary_groups" "$collector_readonly_paths" "$ai_usage_load_credential" "$opencode_source" "$api_task_state_directive" "$api_task_state_mode_directive" "$api_jobs_state_directive" "$api_jobs_state_mode_directive"; do
     [[ "$value" != *$'\n'* && "$value" != *$'\r'* && "$value" != *'|'* && "$value" != *'&'* ]] || fail "unsafe unit template substitution value: $value"
   done
   sed \
@@ -2282,6 +2541,8 @@ render_unit() {
     -e "s|@PUBLISHER_USER@|${PUBLISHER_USER}|g" \
     -e "s|@API_TASK_STATE_DIRECTIVE@|${api_task_state_directive}|g" \
     -e "s|@API_TASK_STATE_MODE_DIRECTIVE@|${api_task_state_mode_directive}|g" \
+    -e "s|@API_JOBS_STATE_DIRECTIVE@|${api_jobs_state_directive}|g" \
+    -e "s|@API_JOBS_STATE_MODE_DIRECTIVE@|${api_jobs_state_mode_directive}|g" \
     -e "s|@USER_HOME@|${home:-/nonexistent}|g" \
     "$template" > "$output"
 }
@@ -2468,11 +2729,14 @@ status_summary() {
     echo "current_release=missing"
   fi
   if [[ -f "$API_ENV" ]]; then
-    local status_api_content status_tasks_enabled status_tasks_origin
+    local status_api_content status_tasks_enabled status_tasks_origin status_jobs_enabled status_jobs_origin
     status_api_content="$(cat "$API_ENV")"
     status_tasks_enabled="$(env_value "$status_api_content" MOTO_TASKS_ENABLED)"
     [[ -z "$status_tasks_enabled" ]] && status_tasks_enabled="false"
     status_tasks_origin="$(env_value "$status_api_content" MOTO_TASKS_TRUSTED_ORIGIN)"
+    status_jobs_enabled="$(env_value "$status_api_content" MOTO_JOBS_ENABLED)"
+    [[ -z "$status_jobs_enabled" ]] && status_jobs_enabled="false"
+    status_jobs_origin="$(env_value "$status_api_content" MOTO_JOBS_TRUSTED_ORIGIN)"
     echo "api_host=$(env_value "$status_api_content" MOTO_DEV_CENTER_HOST)"
     echo "api_port=$(env_value "$status_api_content" MOTO_DEV_CENTER_PORT)"
     echo "static_dir=$(env_value "$status_api_content" MOTO_DEV_CENTER_STATIC_DIR)"
@@ -2481,6 +2745,12 @@ status_summary() {
       echo "tasks_trusted_origin_configured=true"
     else
       echo "tasks_trusted_origin_configured=false"
+    fi
+    echo "jobs_enabled=$status_jobs_enabled"
+    if [[ -n "$status_jobs_origin" ]]; then
+      echo "jobs_trusted_origin_configured=true"
+    else
+      echo "jobs_trusted_origin_configured=false"
     fi
   fi
   if [[ -f "$COLLECTOR_ENV" ]]; then
@@ -2581,6 +2851,15 @@ verify_production() {
     if [[ -n "$(env_value "$api_content" MOTO_TASKS_STATE_DIR)" ]]; then
       echo "disabled task configuration must not carry a state directory" >&2; failures=$((failures + 1))
     fi
+  fi
+  if [[ -e "$JOBS_STATE_DIR" || -L "$JOBS_STATE_DIR" ]]; then
+    [[ -d "$JOBS_STATE_DIR" && ! -L "$JOBS_STATE_DIR" && "$(stat -c '%a' "$JOBS_STATE_DIR")" == "700" && "$(stat -c '%U' "$JOBS_STATE_DIR")" == "$API_USER" ]] || { echo "job state directory must be owner-only 0700 owned by $API_USER" >&2; failures=$((failures + 1)); }
+    local jobs_item
+    for jobs_item in "$JOBS_STATE_DIR/jobs.sqlite3" "$JOBS_STATE_DIR/jobs.sqlite3-wal" "$JOBS_STATE_DIR/jobs.sqlite3-shm"; do
+      if [[ -e "$jobs_item" || -L "$jobs_item" ]]; then
+        [[ -f "$jobs_item" && ! -L "$jobs_item" && "$(stat -c '%a' "$jobs_item")" == "600" && "$(stat -c '%U' "$jobs_item")" == "$API_USER" ]] || { echo "job database file must be owner-only 0600 owned by $API_USER" >&2; failures=$((failures + 1)); }
+      fi
+    done
   fi
   validate_collector_env_content "$collector_content" 1 || failures=$((failures + 1))
   validate_publisher_env_content "$publisher_content" 1 || failures=$((failures + 1))
@@ -2964,6 +3243,9 @@ do_validate() {
   validate_docker_publisher_env_content "$docker_publisher_content" "$docker_active"
   validate_ai_usage_env_content "$ai_usage_content" 0
   validate_integration_dropin "$collector_content"
+  local target_has_ai_usage_publisher=0
+  [[ -x "$release_dir/bin/moto-ai-usage-publisher" ]] && target_has_ai_usage_publisher=1
+  validate_release_schema_compatibility "$release_dir" "$target_has_ai_usage_publisher" 0
   info "configuration validation passed"
 }
 do_install() {
@@ -3008,6 +3290,10 @@ do_install() {
   validate_integration_dropin "$collector_content"
   validate_existing_unit_paths
   validate_unit_templates
+  local target_manifest_dir="${source_release:-$release_dir}"
+  local target_has_ai_usage_publisher=0
+  [[ -x "$target_manifest_dir/bin/moto-ai-usage-publisher" ]] && target_has_ai_usage_publisher=1
+  validate_release_schema_compatibility "$target_manifest_dir" "$target_has_ai_usage_publisher"
   if [[ ! -f "$COLLECTOR_ENV" ]]; then
     info "collector direct workspace sources remain system-monitoring-only (blank roots/Pi); publisher bridge configured"
   fi
@@ -3139,6 +3425,10 @@ do_upgrade() {
   validate_integration_dropin "$collector_content"
   validate_existing_unit_paths
   validate_unit_templates
+  local target_manifest_dir="${source_release:-$release_dir}"
+  local target_has_ai_usage_publisher=0
+  [[ -x "$target_manifest_dir/bin/moto-ai-usage-publisher" ]] && target_has_ai_usage_publisher=1
+  validate_release_schema_compatibility "$target_manifest_dir" "$target_has_ai_usage_publisher"
 
   if [[ "$DRY_RUN" -eq 1 ]]; then
     if [[ "$SOURCE_ROOT_SET" -eq 1 ]]; then
@@ -3506,7 +3796,7 @@ do_rollback() {
   if [[ "$target_has_docker_publisher" -eq 1 && "$current_docker_active" -eq 1 ]]; then
     validate_docker_publisher_env_content "$docker_publisher_content" 0
   fi
-  validate_rollback_schema_compatibility "$target" "$target_has_ai_usage_publisher"
+  validate_release_schema_compatibility "$target" "$target_has_ai_usage_publisher" 1
 
   if [[ "$DRY_RUN" -eq 1 ]]; then
     [[ "$target_has_publisher" -eq 0 ]] && info "[dry-run] stop and disable moto-dev-center-workspace-publisher.service for legacy system-only release"
@@ -4452,9 +4742,257 @@ configure_tasks() {
   fi
 }
 
+begin_jobs_configure_tx() {
+  JOBS_CONFIGURE_TX_ACTIVE=1
+  JOBS_CONFIGURE_TX_CREATED_DIR=0
+  JOBS_TX_ENV_MODIFIED=0
+  JOBS_TX_UNIT_MODIFIED=0
+  JOBS_TX_SERVICE_MODIFIED=0
+  JOBS_CONFIGURE_TX_PREV_API_ENABLED=0
+  JOBS_CONFIGURE_TX_PREV_API_ACTIVE=0
+  if service_is_enabled moto-dev-center-api.service; then JOBS_CONFIGURE_TX_PREV_API_ENABLED=1; fi
+  if service_is_active moto-dev-center-api.service; then JOBS_CONFIGURE_TX_PREV_API_ACTIVE=1; fi
+  JOBS_CONFIGURE_TX_BACKUP_DIR="$(mktemp -d)"
+  if [[ -f "$API_ENV" && ! -L "$API_ENV" ]]; then
+    cp -a "$API_ENV" "$JOBS_CONFIGURE_TX_BACKUP_DIR/api.env"
+  fi
+  if [[ -f "$UNIT_API" && ! -L "$UNIT_API" ]]; then
+    cp -a "$UNIT_API" "$JOBS_CONFIGURE_TX_BACKUP_DIR/moto-dev-center-api.service"
+  fi
+}
+
+mark_jobs_configure_tx_success() {
+  JOBS_CONFIGURE_TX_ACTIVE=0
+  JOBS_CONFIGURE_TX_CREATED_DIR=0
+  JOBS_TX_ENV_MODIFIED=0
+  JOBS_TX_UNIT_MODIFIED=0
+  JOBS_TX_SERVICE_MODIFIED=0
+  if [[ -n "${JOBS_CONFIGURE_TX_BACKUP_DIR:-}" && -d "$JOBS_CONFIGURE_TX_BACKUP_DIR" ]]; then
+    rm -rf -- "$JOBS_CONFIGURE_TX_BACKUP_DIR"
+  fi
+  JOBS_CONFIGURE_TX_BACKUP_DIR=""
+}
+
+rollback_jobs_configure() {
+  if [[ "${JOBS_CONFIGURE_TX_ACTIVE:-0}" -ne 1 ]]; then
+    return 0
+  fi
+  if [[ "$JOBS_TX_ENV_MODIFIED" -eq 1 && -f "$JOBS_CONFIGURE_TX_BACKUP_DIR/api.env" ]]; then
+    install -m 0644 -o 0 -g 0 "$JOBS_CONFIGURE_TX_BACKUP_DIR/api.env" "$API_ENV" >/dev/null 2>&1 || true
+  fi
+  if [[ "$JOBS_TX_UNIT_MODIFIED" -eq 1 && -f "$JOBS_CONFIGURE_TX_BACKUP_DIR/moto-dev-center-api.service" ]]; then
+    install -m 0644 -o 0 -g 0 "$JOBS_CONFIGURE_TX_BACKUP_DIR/moto-dev-center-api.service" "$UNIT_API" >/dev/null 2>&1 || true
+  fi
+  if [[ "${JOBS_CONFIGURE_TX_CREATED_DIR:-0}" -eq 1 ]]; then
+    rmdir "$JOBS_STATE_DIR" >/dev/null 2>&1 || true
+  fi
+  if [[ "$JOBS_TX_SERVICE_MODIFIED" -eq 1 ]] && command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    if [[ "$JOBS_CONFIGURE_TX_PREV_API_ENABLED" -eq 0 ]]; then
+      systemctl disable moto-dev-center-api.service >/dev/null 2>&1 || true
+    fi
+    if [[ "$JOBS_CONFIGURE_TX_PREV_API_ACTIVE" -eq 1 ]]; then
+      systemctl restart moto-dev-center-api.service >/dev/null 2>&1 || true
+    else
+      systemctl stop moto-dev-center-api.service >/dev/null 2>&1 || true
+    fi
+  fi
+  JOBS_CONFIGURE_TX_ACTIVE=0
+  if [[ -n "${JOBS_CONFIGURE_TX_BACKUP_DIR:-}" && -d "$JOBS_CONFIGURE_TX_BACKUP_DIR" ]]; then
+    rm -rf -- "$JOBS_CONFIGURE_TX_BACKUP_DIR"
+  fi
+  JOBS_CONFIGURE_TX_BACKUP_DIR=""
+  echo "ERROR: job configuration failed; rolled back API environment/unit/service changes and preserved job data" >&2
+}
+
+verify_jobs_activation_health() {
+  local api_content="$1" enabled="$2"
+  local attempts interval timeout start_epoch now host port url health session status
+  attempts="${MOTO_DEPLOY_JOBS_HEALTH_ATTEMPTS:-5}"
+  interval="${MOTO_DEPLOY_JOBS_HEALTH_INTERVAL_SECS:-1}"
+  timeout="${MOTO_DEPLOY_JOBS_HEALTH_TIMEOUT_SECS:-15}"
+  [[ "$attempts" =~ ^[0-9]+$ && "$attempts" -ge 1 && "$attempts" -le 60 ]] || fail "MOTO_DEPLOY_JOBS_HEALTH_ATTEMPTS must be between 1 and 60"
+  [[ "$interval" =~ ^[0-9]+$ && "$interval" -le 10 ]] || fail "MOTO_DEPLOY_JOBS_HEALTH_INTERVAL_SECS must be between 0 and 10"
+  [[ "$timeout" =~ ^[0-9]+$ && "$timeout" -ge 1 && "$timeout" -le 120 ]] || fail "MOTO_DEPLOY_JOBS_HEALTH_TIMEOUT_SECS must be between 1 and 120"
+  command -v systemctl >/dev/null 2>&1 || fail "systemctl is required for job activation verification"
+  command -v curl >/dev/null 2>&1 || fail "curl is required for job activation verification"
+  host="$(env_value "$api_content" MOTO_DEV_CENTER_HOST)"
+  port="$(env_value "$api_content" MOTO_DEV_CENTER_PORT)"
+  if [[ "$host" == "::1" ]]; then url="http://[::1]:${port}"; else url="http://127.0.0.1:${port}"; fi
+  start_epoch="$(date +%s)"
+  for (( attempt=1; attempt<=attempts; attempt++ )); do
+    now="$(date +%s)"
+    (( now - start_epoch <= timeout )) || break
+    if service_is_active moto-dev-center-api.service; then
+      health="$(curl -fsS --max-time 3 "${url}/api/health" 2>/dev/null || true)"
+      if grep -q '"status":"ok"' <<<"$health"; then
+        status="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 3 "${url}/api/jobs" 2>/dev/null || true)"
+        if [[ "$enabled" == "true" ]]; then
+          session="$(curl -fsS --max-time 3 "${url}/api/auth/session" 2>/dev/null || true)"
+          if [[ "$status" == "401" ]] && grep -q '"authenticated":false' <<<"$session"; then
+            return 0
+          fi
+        elif [[ "$status" == "503" ]]; then
+          return 0
+        fi
+      fi
+    fi
+    (( attempt < attempts )) && sleep "$interval"
+  done
+  return 1
+}
+
+configure_jobs() {
+  local jobs_action=""
+  if [[ "$ENABLE_JOBS" -eq 1 ]]; then jobs_action="enable"; fi
+  if [[ "$DISABLE_JOBS" -eq 1 ]]; then
+    [[ -z "$jobs_action" ]] || fail "cannot combine --enable-jobs and --disable-jobs"
+    jobs_action="disable"
+  fi
+  if [[ "$ROTATE_JOBS_CREDENTIAL" -eq 1 ]]; then
+    [[ -z "$jobs_action" ]] || fail "cannot combine --rotate-jobs-credential with --enable-jobs or --disable-jobs"
+    jobs_action="rotate"
+  fi
+  [[ -n "$jobs_action" ]] || fail "job configuration requires --enable-jobs, --disable-jobs, or --rotate-jobs-credential"
+  if [[ "$ENABLE_TASKS" -eq 1 || "$DISABLE_TASKS" -eq 1 || "$CONFIG_TASKS_TRUSTED_ORIGIN_SET" -eq 1 || "$ACCEPT_TASKS_SINGLE_OPERATOR_TAILNET_TRUST" -eq 1 && "$ENABLE_JOBS" -eq 0 ]] || \
+     [[ "$ENABLE_AI_USAGE_OPENCODE" -eq 1 || "$DISABLE_AI_USAGE_OPENCODE" -eq 1 || "$ENABLE_AI_USAGE_CHATGPT" -eq 1 || "$DISABLE_AI_USAGE_CHATGPT" -eq 1 || "$ENABLE_AI_USAGE_LOCAL" -eq 1 || "$DISABLE_AI_USAGE_LOCAL" -eq 1 || -n "$CONFIG_AI_USAGE_CREDENTIAL" || "$ENABLE_DOCKER_MONITORING" -eq 1 || "$DISABLE_DOCKER_MONITORING" -eq 1 || "$CONFIG_PROJECT_ROOTS_SET" -eq 1 || "$CONFIG_AGENT_SET" -eq 1 || "$CLEAR_PROJECTS" -eq 1 || "$CLEAR_AGENT" -eq 1 ]]; then
+    fail "cannot combine job configuration with task, AI usage, Docker, project, or agent bridge options"
+  fi
+  if [[ "$jobs_action" == "enable" ]]; then
+    [[ "$CONFIG_JOBS_TRUSTED_ORIGIN_SET" -eq 1 && -n "$CONFIG_JOBS_TRUSTED_ORIGIN" ]] || fail "--enable-jobs requires --jobs-trusted-origin https://<canonical-host>"
+    [[ "$CONFIG_JOBS_WORKTREE_ROOT_SET" -eq 1 && -n "$CONFIG_JOBS_WORKTREE_ROOT" ]] || fail "--enable-jobs requires --jobs-worktree-root <canonical-dir>"
+    [[ "$CONFIG_JOBS_CREDENTIAL_FILE_SET" -eq 1 && -n "$CONFIG_JOBS_CREDENTIAL_FILE" ]] || fail "--enable-jobs requires --jobs-credential-file <root-owned 0600 PHC file>"
+    [[ "$ACCEPT_TASKS_SINGLE_OPERATOR_TAILNET_TRUST" -eq 1 ]] || fail "--enable-jobs requires explicit --accept-single-operator-tailnet-trust confirmation of a restrictive Tailnet policy and localized single-operator trust assumptions"
+    validate_production_task_origin "$CONFIG_JOBS_TRUSTED_ORIGIN" || fail "job trusted origin must be one canonical HTTPS origin without path, query, fragment, userinfo, wildcard, or list values"
+    validate_jobs_worktree_root "$CONFIG_JOBS_WORKTREE_ROOT" || fail "job worktree root must be a canonical absolute directory without symlinks"
+    validate_jobs_credential_file "$CONFIG_JOBS_CREDENTIAL_FILE"
+  elif [[ "$jobs_action" == "rotate" ]]; then
+    [[ "$CONFIG_JOBS_CREDENTIAL_FILE_SET" -eq 1 && -n "$CONFIG_JOBS_CREDENTIAL_FILE" ]] || fail "--rotate-jobs-credential requires --jobs-credential-file"
+    [[ "$CONFIG_JOBS_TRUSTED_ORIGIN_SET" -eq 0 && "$CONFIG_JOBS_WORKTREE_ROOT_SET" -eq 0 ]] || fail "job credential rotation rejects activation options"
+    validate_jobs_credential_file "$CONFIG_JOBS_CREDENTIAL_FILE"
+  else
+    [[ "$CONFIG_JOBS_TRUSTED_ORIGIN_SET" -eq 0 && "$CONFIG_JOBS_WORKTREE_ROOT_SET" -eq 0 && "$CONFIG_JOBS_CREDENTIAL_FILE_SET" -eq 0 ]] || fail "job disablement rejects activation options"
+  fi
+  require_root
+  validate_deploy_paths
+  validate_service_config
+  [[ -f "$API_ENV" && ! -L "$API_ENV" ]] || fail "API env is not installed: $API_ENV"
+  [[ -f "$UNIT_API" && ! -L "$UNIT_API" ]] || fail "API unit is not installed: $UNIT_API"
+  validate_env_path_existing "$API_ENV" "API environment file"
+  local old_api_content new_api_content target_enabled=false
+  old_api_content="$(cat "$API_ENV")"
+  if [[ "$jobs_action" == "enable" ]]; then
+    target_enabled=true
+    new_api_content="$(replace_env_key "$old_api_content" MOTO_JOBS_ENABLED true)"
+    new_api_content="$(replace_env_key "$new_api_content" MOTO_JOBS_STATE_DIR "$JOBS_STATE_DIR")"
+    new_api_content="$(replace_env_key "$new_api_content" MOTO_JOBS_TRUSTED_ORIGIN "$CONFIG_JOBS_TRUSTED_ORIGIN")"
+    new_api_content="$(replace_env_key "$new_api_content" MOTO_JOBS_WORKTREE_ROOT "$CONFIG_JOBS_WORKTREE_ROOT")"
+    local managed_key managed_value
+    for managed_pair in "MOTO_JOBS_IDLE_TTL_SECS:900" "MOTO_JOBS_ABS_TTL_SECS:28800" "MOTO_JOBS_APPROVAL_TTL_SECS:600" "MOTO_JOBS_INTAKE_TTL_SECS:1800" "MOTO_JOBS_MAX_FAILED_LOGINS:5" "MOTO_JOBS_LOCKOUT_SECS:300" "MOTO_JOBS_ARGON2_MAX_CONCURRENCY:2" "MOTO_JOBS_ARGON2_MAX_MEMORY_KIB:65536" "MOTO_JOBS_ARGON2_TIMEOUT_MS:2000"; do
+      managed_key="${managed_pair%%:*}"; managed_value="${managed_pair##*:}"
+      if ! grep -q "^${managed_key}=" <<<"$new_api_content"; then
+        new_api_content="$(replace_env_key "$new_api_content" "$managed_key" "$managed_value")"
+      fi
+    done
+    new_api_content="$(replace_jobs_credential_key "$new_api_content" "$CONFIG_JOBS_CREDENTIAL_FILE")"
+  elif [[ "$jobs_action" == "rotate" ]]; then
+    api_jobs_enabled_from_content "$old_api_content" || fail "job credential rotation requires explicitly enabled job management"
+    new_api_content="$(replace_jobs_credential_key "$old_api_content" "$CONFIG_JOBS_CREDENTIAL_FILE")"
+    target_enabled=true
+  else
+    new_api_content="$(awk '!/^MOTO_JOBS_/ { print }' <<<"$old_api_content")"
+    new_api_content="$(replace_env_key "$new_api_content" MOTO_JOBS_ENABLED false)"
+  fi
+  validate_jobs_api_env_content "$new_api_content" 0
+  validate_api_env_content "$new_api_content" 0
+  local current_release_dir=""
+  if [[ -L "$DEPLOY_ROOT/current" ]]; then
+    current_release_dir="$(readlink -- "$DEPLOY_ROOT/current")"
+    [[ "$current_release_dir" == releases/* && "$current_release_dir" != *..* ]] || fail "current release symlink must point inside releases/"
+    current_release_dir="$DEPLOY_ROOT/$current_release_dir"
+    local current_has_ai=0
+    [[ -x "$current_release_dir/bin/moto-ai-usage-publisher" ]] && current_has_ai=1
+    validate_release_schema_compatibility "$current_release_dir" "$current_has_ai"
+  fi
+  local tmp_dir api_preview
+  tmp_dir="$(mktemp -d)"
+  api_preview="$tmp_dir/moto-dev-center-api.service"
+  API_JOBS_ENABLED_RENDER_OVERRIDE="$target_enabled" render_unit "$SCRIPT_DIR/../systemd/moto-dev-center-api.service" "$api_preview"
+  API_JOBS_ENABLED_RENDER_OVERRIDE=""
+  if [[ "$target_enabled" == "true" ]]; then
+    grep -qx 'StateDirectory=moto-dev-center-jobs' "$api_preview" || { rm -rf -- "$tmp_dir"; fail "rendered enabled API unit missing job StateDirectory"; }
+    grep -qx 'StateDirectoryMode=0700' "$api_preview" || { rm -rf -- "$tmp_dir"; fail "rendered enabled API unit missing job StateDirectoryMode"; }
+    if [[ "$jobs_action" == "enable" && ! -e "$JOBS_STATE_DIR" && ! -L "$JOBS_STATE_DIR" ]]; then
+      :
+    else
+      validate_jobs_state_directory_existing "$JOBS_STATE_DIR"
+    fi
+  else
+    if grep -q '^StateDirectory=moto-dev-center-jobs$' "$api_preview" || grep -q '^StateDirectoryMode=0700$' "$api_preview"; then
+      rm -rf -- "$tmp_dir"
+      fail "rendered disabled API unit must not contain job state-directory directives"
+    fi
+  fi
+  if command -v systemd-analyze >/dev/null 2>&1; then
+    if ! systemd-analyze verify "$api_preview"; then
+      rm -rf -- "$tmp_dir"
+      fail "rendered API unit verification failed before job configuration changes"
+    fi
+  fi
+  rm -rf -- "$tmp_dir"
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    case "$jobs_action" in
+      enable) info "[dry-run] provision/validate API-owned 0700 job state directory $JOBS_STATE_DIR, write only managed MOTO_JOBS_* keys from a root-owned 0600 credential file, render the conditional API StateDirectory directive, restart only moto-dev-center-api.service, and run bounded loopback verification" ;;
+      rotate) info "[dry-run] replace only the managed PHC key from a root-owned 0600 file and restart only moto-dev-center-api.service to revoke prior sessions" ;;
+      disable) info "[dry-run] clear managed MOTO_JOBS_* keys, remove the job state-directory directive, restart only moto-dev-center-api.service when needed, and preserve job data" ;;
+    esac
+    return 0
+  fi
+  begin_jobs_configure_tx
+  if [[ "$jobs_action" == "enable" && ! -e "$JOBS_STATE_DIR" && ! -L "$JOBS_STATE_DIR" ]]; then
+    JOBS_CONFIGURE_TX_CREATED_DIR=1
+    install -d -m 0700 -o "$API_USER" -g "$API_USER" "$JOBS_STATE_DIR"
+  fi
+  if [[ "$old_api_content" != "$new_api_content" ]]; then
+    write_root_env_file "$API_ENV" "$new_api_content" "API environment file"
+    JOBS_TX_ENV_MODIFIED=1
+  fi
+  tmp_dir="$(mktemp -d)"
+  api_preview="$tmp_dir/moto-dev-center-api.service"
+  render_unit "$SCRIPT_DIR/../systemd/moto-dev-center-api.service" "$api_preview"
+  if ! cmp -s "$api_preview" "$UNIT_API"; then
+    install -m 0644 -o 0 -g 0 "$api_preview" "$UNIT_API"
+    JOBS_TX_UNIT_MODIFIED=1
+  fi
+  rm -rf -- "$tmp_dir"
+  if [[ "$NO_START" -ne 1 ]]; then
+    command -v systemctl >/dev/null 2>&1 || { rollback_jobs_configure; fail "systemctl is required to apply job configuration"; }
+    JOBS_TX_SERVICE_MODIFIED=1
+    systemctl daemon-reload
+    if ! systemctl restart moto-dev-center-api.service; then
+      rollback_jobs_configure
+      fail "job configuration failed during API restart; rolled back API changes"
+    fi
+    if ! verify_jobs_activation_health "$new_api_content" "$target_enabled"; then
+      rollback_jobs_configure
+      fail "job activation verification failed; rolled back API changes and preserved job data"
+    fi
+  fi
+  mark_jobs_configure_tx_success
+  case "$jobs_action" in
+    enable) info "Job management enabled for explicit single-operator deployment: canonical origin configured, API state directory isolated at owner-only 0700, and Tailnet/single-operator trust assumptions must be confirmed" ;;
+    rotate) info "Job credential rotated: managed PHC replaced without exposing credential material; only API restarted to revoke prior sessions" ;;
+    disable) info "Job management disabled: managed job configuration and API state-directory write access removed, job data and state directory preserved" ;;
+  esac
+}
+
 do_configure() {
   [[ "$SOURCE_ROOT_SET" -eq 0 ]] || fail "--source-root is only supported by install"
   [[ "$ENABLE_DOCKER" -eq 0 ]] || fail "Docker opt-in is not supported via --enable-docker; use --enable-docker-monitoring --accept-docker-socket-risk"
+  if [[ "$ENABLE_JOBS" -eq 1 || "$DISABLE_JOBS" -eq 1 || "$ROTATE_JOBS_CREDENTIAL" -eq 1 || "$CONFIG_JOBS_TRUSTED_ORIGIN_SET" -eq 1 || "$CONFIG_JOBS_WORKTREE_ROOT_SET" -eq 1 || "$CONFIG_JOBS_CREDENTIAL_FILE_SET" -eq 1 ]]; then
+    configure_jobs
+    return 0
+  fi
   if [[ "$ENABLE_TASKS" -eq 1 || "$DISABLE_TASKS" -eq 1 || "$CONFIG_TASKS_TRUSTED_ORIGIN_SET" -eq 1 || "$ACCEPT_TASKS_SINGLE_OPERATOR_TAILNET_TRUST" -eq 1 ]]; then
     if [[ "$ENABLE_AI_USAGE_OPENCODE" -eq 1 || "$DISABLE_AI_USAGE_OPENCODE" -eq 1 || "$ENABLE_AI_USAGE_CHATGPT" -eq 1 || "$DISABLE_AI_USAGE_CHATGPT" -eq 1 || "$ENABLE_AI_USAGE_LOCAL" -eq 1 || "$DISABLE_AI_USAGE_LOCAL" -eq 1 || -n "$CONFIG_AI_USAGE_CREDENTIAL" || "$ENABLE_DOCKER_MONITORING" -eq 1 || "$DISABLE_DOCKER_MONITORING" -eq 1 || "$CONFIG_PROJECT_ROOTS_SET" -eq 1 || "$CONFIG_AGENT_SET" -eq 1 || "$CLEAR_PROJECTS" -eq 1 || "$CLEAR_AGENT" -eq 1 ]]; then
       fail "cannot combine task configuration with AI usage, Docker, project, or agent bridge options"

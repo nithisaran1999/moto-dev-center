@@ -47,6 +47,7 @@ EXIT_SOURCE_IDENTITY = 5  # source or sidecar identity changed (ownership/mode/i
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 DEFAULT_TASK_DB = "/var/lib/moto-dev-center-tasks/tasks.sqlite3"
 DEFAULT_AI_DB = "/var/lib/moto-dev-center-ai-usage/usage.sqlite3"
+DEFAULT_JOBS_DB = "/var/lib/moto-dev-center-jobs/jobs.sqlite3"
 DEFAULT_BACKUP_DIR = "/var/backups/moto-dev-center"
 BACKUP_FILE_MODE = 0o600
 BACKUP_DIR_MODE = 0o700
@@ -675,12 +676,16 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("command", choices=("preflight", "verify"))
     parser.add_argument("--task-db", default=DEFAULT_TASK_DB)
     parser.add_argument("--ai-db", default=DEFAULT_AI_DB)
+    parser.add_argument("--jobs-db", default=None)
+    parser.add_argument("--jobs-only", action="store_true")
     parser.add_argument("--backup-dir", default=DEFAULT_BACKUP_DIR)
     parser.add_argument("--label", default=time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()))
     parser.add_argument("--expected-task-schema", type=int, default=1)
     parser.add_argument("--expected-ai-schema", type=int, default=1)
+    parser.add_argument("--expected-jobs-schema", type=int, default=1)
     parser.add_argument("--expected-task-owner", default=None)
     parser.add_argument("--expected-ai-owner", default=None)
+    parser.add_argument("--expected-jobs-owner", default=None)
     parser.add_argument("--expected-backup-owner", default=default_owner)
     parser.add_argument("--expected-backup-group", default=default_group)
     parser.add_argument("--stage-tmp-root", default=tempfile.gettempdir())
@@ -691,8 +696,10 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         raise Abort(EXIT_ABORT, "invalid backup label")
     if args.timeout_secs <= 0 or args.timeout_secs > 600:
         raise Abort(EXIT_ABORT, "--timeout-secs must be in (0, 600]")
-    if args.expected_task_schema < 0 or args.expected_ai_schema < 0:
+    if args.expected_task_schema < 0 or args.expected_ai_schema < 0 or args.expected_jobs_schema < 0:
         raise Abort(EXIT_ABORT, "schema versions must be non-negative")
+    if args.jobs_only and args.jobs_db is None:
+        raise Abort(EXIT_ABORT, "--jobs-only requires --jobs-db")
     return args
 
 
@@ -723,10 +730,19 @@ def main(argv: list[str]) -> int:
         stage_root = Path(args.stage_tmp_root)
         if not stage_root.is_absolute() or has_symlink_component(stage_root):
             raise Abort(EXIT_ABORT, "private staging root must be absolute without symlinks")
-        targets = (
-            ("tasks", Path(args.task_db), args.expected_task_schema, args.expected_task_owner),
-            ("ai-usage", Path(args.ai_db), args.expected_ai_schema, args.expected_ai_owner),
-        )
+        if args.jobs_only:
+            targets = [
+                ("jobs", Path(args.jobs_db), args.expected_jobs_schema, args.expected_jobs_owner)
+            ]
+        else:
+            targets = [
+                ("tasks", Path(args.task_db), args.expected_task_schema, args.expected_task_owner),
+                ("ai-usage", Path(args.ai_db), args.expected_ai_schema, args.expected_ai_owner),
+            ]
+            if args.jobs_db is not None:
+                targets.append(
+                    ("jobs", Path(args.jobs_db), args.expected_jobs_schema, args.expected_jobs_owner)
+                )
         for name, db, expected_schema, expected_owner in targets:
             deadline_guard(deadline)
             before = preflight_source(db, expected_owner)

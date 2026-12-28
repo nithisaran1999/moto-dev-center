@@ -808,6 +808,8 @@ fn source_audit_confirms_no_execution_or_privileged_access() {
     }
     let deploy_root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
+        .expect("crates root")
+        .parent()
         .expect("workspace root")
         .join("deploy");
     let mut deploy_sources = Vec::new();
@@ -816,10 +818,13 @@ fn source_audit_confirms_no_execution_or_privileged_access() {
     }
     for asset in deploy_sources {
         assert!(
-            !asset.contains("MOTO_JOBS_ENABLED"),
+            !asset.contains("MOTO_JOBS_ENABLED=true"),
             "deploy assets must not auto-enable jobs"
         );
     }
+    let example =
+        fs::read_to_string(deploy_root.join("systemd/api.env.example")).expect("api.env.example");
+    assert!(example.contains("MOTO_JOBS_ENABLED=false"));
 }
 
 fn walk_dir(dir: &Path) -> Vec<PathBuf> {

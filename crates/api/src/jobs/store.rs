@@ -1077,6 +1077,52 @@ mod tests {
     }
 
     #[test]
+    fn failed_migration_rolls_back_transaction_without_changing_schema_or_rows() {
+        let dir = temp_dir("failed-migration");
+        let connection = Connection::open(dir.join(DATABASE_FILE)).expect("open sqlite");
+        connection
+            .execute_batch(
+                "PRAGMA user_version = 0; \
+                 CREATE TABLE sentinel (id TEXT PRIMARY KEY); \
+                 INSERT INTO sentinel (id) VALUES ('preserved'); \
+                 CREATE TABLE sessions (incompatible INTEGER NOT NULL);",
+            )
+            .expect("seed conflicting schema");
+        drop(connection);
+        let db_path = dir.join(DATABASE_FILE);
+        fs::set_permissions(&db_path, fs::Permissions::from_mode(0o600)).expect("database mode");
+        for suffix in SIDECAR_SUFFIXES {
+            let sidecar = PathBuf::from(format!("{}{}", db_path.display(), suffix));
+            if sidecar.exists() {
+                fs::set_permissions(&sidecar, fs::Permissions::from_mode(0o600))
+                    .expect("sidecar mode");
+            }
+        }
+
+        assert!(matches!(JobStore::open(&dir), Err(StoreError::Database)));
+        let check = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .expect("reopen read-only");
+        let version: i64 = check
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .expect("read user_version");
+        assert_eq!(version, 0);
+        let sentinel: String = check
+            .query_row("SELECT id FROM sentinel", [], |row| row.get(0))
+            .expect("read sentinel");
+        assert_eq!(sentinel, "preserved");
+        let tables: i64 = check
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='job_nonces'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("check migration table");
+        assert_eq!(tables, 0);
+        drop(check);
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
     fn audit_chain_is_tamper_evident_and_never_stores_raw_content() {
         let dir = temp_dir("audit");
         let store = JobStore::open(&dir).expect("open");

@@ -107,6 +107,7 @@ extract_schema_version() {
 
 TASK_SCHEMA_VERSION="$(extract_schema_version "$SOURCE_REPO/crates/api/src/tasks/store.rs" "task")"
 AI_USAGE_SCHEMA_VERSION="$(extract_schema_version "$SOURCE_REPO/crates/ai-usage-publisher/src/store.rs" "AI usage")"
+JOBS_SCHEMA_VERSION="$(extract_schema_version "$SOURCE_REPO/crates/api/src/jobs/store.rs" "job")"
 
 [[ "$DEPLOY_ROOT" == /* ]] || fail "output root must be absolute: $DEPLOY_ROOT"
 case "$DEPLOY_ROOT" in
@@ -242,6 +243,7 @@ cat > "$STAGING/release.json" <<JSON
   "has_workspace_operator": true,
   "task_schema_version": ${TASK_SCHEMA_VERSION},
   "ai_usage_schema_version": ${AI_USAGE_SCHEMA_VERSION},
+  "job_schema_version": ${JOBS_SCHEMA_VERSION},
   "root_owned": $([[ "$(id -u)" -eq 0 ]] && echo true || echo false)
 }
 JSON

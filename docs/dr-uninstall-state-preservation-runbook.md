@@ -11,20 +11,20 @@
 
 Record separate explicit operator approval naming this specific uninstall/state-preservation drill, host, release `0.1.0-cb0be56`, window, responsible operator, affected five services, preservation list, exact reinstall and optional re-activation commands, abort criteria, and confirmation that `--purge-release-root` and `--remove-accounts` are **not** selected. Earlier approvals (rollback, live task restore, fixture acceptance) do **not** authorize this drill.
 
-Use the exact tested `dr-review-v8` verifier for the pre-drill backup gate:
+Use the reviewed `dr-review-jobs-v1` verifier for the pre-drill backup gate (earlier reviewed copies preserved):
 
-- `scripts/dr-backup-verify.py`: `0446dabbe8a3c19203347a0d6c545e337effd25e495fc1b3921241d8b6ec2525`
+- `scripts/dr-backup-verify.py`: `2fcead1083bf0a87373e9cba69bf0008cfefc33b985d94f52221b4c220f96045`
 - `scripts/dr-live-task-restore.py`: `e49a10be4f0fc85046a18d06a17aab4ca85baa3601b1468aec1e41b35e4914a9` (not invoked by uninstall)
 - `scripts/dr-live-task-restore-acceptance.py`: `206e526590d027336c389dac77da3183d6e1d0bf8ea0dfccbada91f26b6e64ab` (not invoked by uninstall)
 
 ```bash
 set -euo pipefail
 REPO=/path/to/reviewed/checkout
-REVIEWED_DIR=/usr/local/lib/moto-dev-center/dr-review-v8
+REVIEWED_DIR=/usr/local/lib/moto-dev-center/dr-review-jobs-v1
 PY=/usr/bin/python3
 VERIFIER_NAME=dr-backup-verify.py
 VERIFIER_DEST="$REVIEWED_DIR/$VERIFIER_NAME"
-VERIFIER_PIN=0446dabbe8a3c19203347a0d6c545e337effd25e495fc1b3921241d8b6ec2525
+VERIFIER_PIN=2fcead1083bf0a87373e9cba69bf0008cfefc33b985d94f52221b4c220f96045
 RELEASE=0.1.0-cb0be56
 HUMAN_USER=moto
 LABEL="$(date -u +%Y%m%dT%H%M%SZ)"
@@ -182,7 +182,7 @@ grep -E '^MOTO_AI_USAGE_(OPENCODE|CODEX|LOCAL)_ENABLED=' /etc/moto-dev-center/ai
 grep -E '^MOTO_DOCKER_(METADATA_DIR|ENABLED)=' /etc/moto-dev-center/collector.env || true
 ```
 
-Fresh pre-drill backup (mandatory before uninstall), using the tested `dr-review-v8` verifier:
+Fresh pre-drill backup (mandatory before uninstall), using the reviewed `dr-review-jobs-v1` verifier:
 
 ```bash
 set -euo pipefail

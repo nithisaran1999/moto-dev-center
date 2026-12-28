@@ -354,7 +354,28 @@ fi
 if [[ "\${FAKE_CURL_HEALTH_FAIL:-0}" == "1" ]]; then
   exit 22
 fi
-printf '{"status":"ok"}\\n'
+write_format=""
+url=""
+prev=""
+for arg in "$@"; do
+  if [[ "$prev" == "-w" ]]; then write_format="$arg"; fi
+  if [[ "$arg" == http://* ]]; then url="$arg"; fi
+  prev="$arg"
+done
+case "$url" in
+  */api/auth/session)
+    if [[ -n "$write_format" ]]; then printf '200'; else printf '{"authenticated":false}\\n'; fi
+    ;;
+  */api/jobs)
+    jobs_enabled="$(grep '^MOTO_JOBS_ENABLED=true' "\${MOTO_DEPLOY_ETC_DIR:-/nonexistent}/api.env" 2>/dev/null || true)"
+    if [[ -n "$jobs_enabled" ]]; then
+      if [[ -n "$write_format" ]]; then printf '401'; else printf '{"error":"unauthorized"}\\n'; fi
+    else
+      if [[ -n "$write_format" ]]; then printf '503'; else printf '{"error":"jobs_disabled"}\\n'; fi
+    fi
+    ;;
+  *) printf '{"status":"ok"}\\n' ;;
+esac
 `
   );
   return {
@@ -375,7 +396,13 @@ function fakeLog(root: string): string {
   return fs.existsSync(log) ? fs.readFileSync(log, "utf8") : "";
 }
 
-function packageRelease(root: string, version: string, commit: string, activate = true) {
+function packageRelease(
+  root: string,
+  version: string,
+  commit: string,
+  activate = true,
+  sourceRepo?: string
+) {
   const env = testEnv(root);
   const args = [
     "--output-root",
@@ -399,6 +426,7 @@ function packageRelease(root: string, version: string, commit: string, activate 
     "--git-commit",
     commit,
   ];
+  if (sourceRepo) args.push("--source-repo", sourceRepo);
   if (activate) args.push("--activate");
   return runScript("package-release.sh", args);
 }
@@ -431,9 +459,16 @@ function rewriteReleaseManifest(
   }
 }
 
-function makeSourceRepo(label: string, taskSchema: number, aiSchema: number, version = "0.1.0") {
+function makeSourceRepo(
+  label: string,
+  taskSchema: number,
+  aiSchema: number,
+  version = "0.1.0",
+  jobSchema: number | string = 1
+) {
   const dir = makeTemp(`source-repo-${label}`);
   fs.mkdirSync(path.join(dir, "crates", "api", "src", "tasks"), { recursive: true });
+  fs.mkdirSync(path.join(dir, "crates", "api", "src", "jobs"), { recursive: true });
   fs.mkdirSync(path.join(dir, "crates", "ai-usage-publisher", "src"), { recursive: true });
   fs.writeFileSync(
     path.join(dir, "Cargo.toml"),
@@ -448,7 +483,20 @@ function makeSourceRepo(label: string, taskSchema: number, aiSchema: number, ver
     path.join(dir, "crates", "ai-usage-publisher", "src", "store.rs"),
     `const SCHEMA_VERSION: i64 = ${aiSchema};\n`
   );
+  if (jobSchema !== null) {
+    fs.writeFileSync(
+      path.join(dir, "crates", "api", "src", "jobs", "store.rs"),
+      `pub const SCHEMA_VERSION: i64 = ${jobSchema};\n`
+    );
+  }
   return dir;
+}
+
+function jobSchemaConstant(): number {
+  const source = fs.readFileSync(path.join(REPO_ROOT, "crates", "api", "src", "jobs", "store.rs"), "utf8");
+  const match = source.match(/^pub const SCHEMA_VERSION: i64 = ([1-9][0-9]*);/m);
+  if (!match) throw new Error("missing Jobs SCHEMA_VERSION constant");
+  return Number(match[1]);
 }
 
 afterAll(() => {
@@ -459,6 +507,28 @@ afterAll(() => {
 });
 
 describe("production packaging and compatibility", () => {
+  test("derives job_schema_version from source and rejects missing/malformed Jobs schema sources", () => {
+    const root = makeTemp("jobs-manifest");
+    const env = testEnv(root);
+    makeStaticDir(root);
+    const packaged = packageRelease(root, "1.2.0", "job111");
+    expect(packaged.code, `${packaged.stdout}\n${packaged.stderr}`).toBe(0);
+    const releaseDir = path.join(env.MOTO_DEPLOY_ROOT, "releases", "1.2.0-job111");
+    const manifest = JSON.parse(fs.readFileSync(path.join(releaseDir, "release.json"), "utf8")) as Record<string, unknown>;
+    expect(manifest.job_schema_version).toBe(jobSchemaConstant());
+    expect(fs.readFileSync(path.join(releaseDir, "SHA256SUMS"), "utf8")).toContain("  release.json\n");
+
+    const malformed = makeSourceRepo("jobs-malformed", 1, 1, "0.1.0", "0");
+    const badZero = packageRelease(makeTemp("jobs-zero"), "1.2.1", "job222", false, malformed);
+    expect(badZero.code).not.toBe(0);
+    expect(badZero.stderr).toContain("invalid job schema version constant");
+
+    const missing = makeSourceRepo("jobs-missing", 1, 1, "0.1.0", null);
+    const badMissing = packageRelease(makeTemp("jobs-absent"), "1.2.2", "job333", false, missing);
+    expect(badMissing.code).not.toBe(0);
+    expect(badMissing.stderr).toContain("missing job schema source file");
+  });
+
   test("packages root-owned-intent releases with checksums and atomic rollback retention", () => {
     const root = makeTemp("package");
     const env = testEnv(root);
@@ -2323,7 +2393,7 @@ exit 0
       ],
       env
     );
-    expect(install.code).toBe(0);
+    expect(install.code, `${install.stdout}\n${install.stderr}`).toBe(0);
     const envPath = path.join(env.MOTO_DEPLOY_ETC_DIR, "ai-usage-publisher.env");
     const aiEnv = () => fs.readFileSync(envPath, "utf8");
     const aiUnit = () =>
@@ -4914,7 +4984,7 @@ describe("AI usage configure runtime verification and transactional rollback", (
       ],
       env
     );
-    expect(install.code).toBe(0);
+    expect(install.code, `${install.stdout}\n${install.stderr}`).toBe(0);
     const envPath = path.join(env.MOTO_DEPLOY_ETC_DIR, "ai-usage-publisher.env");
     const collectorEnvPath = path.join(env.MOTO_DEPLOY_ETC_DIR, "collector.env");
     const unitDir = env.MOTO_DEPLOY_SYSTEMD_DIR;
@@ -6195,6 +6265,520 @@ describe("transactional rollback hardening and schema compatibility", () => {
 
 });
 
+describe("Jobs deployment schema compatibility guards", () => {
+  const TEST_JOB_PHC =
+    "$argon2id$v=19$m=65536,t=3,p=1$c2FsdHNhbHRzYWx0c2FsdA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+  function makeJobsCredentialFixture(root: string) {
+    const file = path.join(root, "jobs-credential.phc");
+    fs.writeFileSync(file, `${TEST_JOB_PHC}\n`);
+    fs.chmodSync(file, 0o600);
+    const worktreeRoot = path.join(root, "moto-dev-center-worktrees");
+    fs.mkdirSync(worktreeRoot, { recursive: true });
+    return { file, worktreeRoot };
+  }
+
+  function makeJobsGuardFixture(label: string) {
+    const root = makeTemp(`jobs-guard-${label}-root`);
+    const artifact = makeTemp(`jobs-guard-${label}-artifact`);
+    const admin = makeFakeAdmin(root);
+    makeStaticDir(artifact);
+    expect(packageRelease(artifact, "1.0.0", "jg111", false).code).toBe(0);
+    expect(packageRelease(artifact, "2.0.0", "jg222", false).code).toBe(0);
+    const humanUser = run("id", ["-un"]).stdout.trim();
+    const jobsStateDir = path.join(root, "var-lib-jobs");
+    const env = admin.env(root, {
+      MOTO_SERVICE_USER_API: humanUser,
+      MOTO_DEPLOY_JOBS_STATE_DIR: jobsStateDir,
+      MOTO_DEPLOY_ROLLBACK_HEALTH_ATTEMPTS: "1",
+      MOTO_DEPLOY_ROLLBACK_HEALTH_INTERVAL_SECS: "0",
+      MOTO_DEPLOY_ROLLBACK_HEALTH_TIMEOUT_SECS: "1",
+    });
+    const install = runScript(
+      "deploy-production.sh",
+      ["install", "--source-root", path.join(artifact, "opt"), "--release", "2.0.0-jg222", "--no-start"],
+      env
+    );
+    expect(install.code, `${install.stdout}\n${install.stderr}`).toBe(0);
+    fs.cpSync(
+      path.join(artifact, "opt", "releases", "1.0.0-jg111"),
+      path.join(env.MOTO_DEPLOY_ROOT, "releases", "1.0.0-jg111"),
+      { recursive: true }
+    );
+    fs.mkdirSync(jobsStateDir, { recursive: true });
+    fs.chmodSync(jobsStateDir, 0o700);
+    const jobsDb = createSqliteFixture(path.join(jobsStateDir, "jobs.sqlite3"), 1);
+    fs.chmodSync(jobsDb, 0o600);
+    const apiEnvPath = path.join(env.MOTO_DEPLOY_ETC_DIR, "api.env");
+    fs.appendFileSync(apiEnvPath, "MOTO_JOBS_ENABLED=false\n");
+    return {
+      root,
+      artifact,
+      env,
+      jobsDb,
+      jobsStateDir,
+      apiEnvPath,
+      deployRoot: env.MOTO_DEPLOY_ROOT,
+      rollback: (extra: string[] = []) =>
+        runScript("deploy-production.sh", ["rollback", "--release", "1.0.0-jg111", "--no-start", ...extra], env),
+    };
+  }
+
+  test("refuses incompatible, unknown, and forward-migration-unsafe job schemas before mutation", () => {
+    const fx = makeJobsGuardFixture("guard");
+    const beforeCurrent = fs.readlinkSync(path.join(fx.deployRoot, "current"));
+    const beforeApiEnv = fs.readFileSync(fx.apiEnvPath, "utf8");
+    const beforeLog = fakeLog(fx.root);
+
+    expect(run("sqlite3", [fx.jobsDb, "PRAGMA user_version = 2;"]).code).toBe(0);
+    const incompatibleBytes = fs.readFileSync(fx.jobsDb);
+    const refused = fx.rollback();
+    expect(refused.code).not.toBe(0);
+    expect(refused.stderr).toContain("supports job schema version 1, but live job database is schema version 2");
+    expect(refused.stderr).toContain("refusing unsafe transition");
+    expect(fs.readFileSync(fx.jobsDb)).toEqual(incompatibleBytes);
+    expect(fs.readlinkSync(path.join(fx.deployRoot, "current"))).toBe(beforeCurrent);
+    expect(fs.readFileSync(fx.apiEnvPath, "utf8")).toBe(beforeApiEnv);
+    expect(fakeLog(fx.root).slice(beforeLog.length)).toBe("");
+
+    const upgradeRefused = runScript(
+      "deploy-production.sh",
+      ["upgrade", "--release", "2.0.0-jg222", "--no-start"],
+      fx.env
+    );
+    expect(upgradeRefused.code).not.toBe(0);
+    expect(upgradeRefused.stderr).toContain("live job database is schema version 2");
+    expect(fs.readFileSync(fx.jobsDb)).toEqual(incompatibleBytes);
+
+    expect(run("sqlite3", [fx.jobsDb, "PRAGMA user_version = 1;"]).code).toBe(0);
+    const compatibleBytes = fs.readFileSync(fx.jobsDb);
+    const allowed = fx.rollback();
+    expect(allowed.code, `${allowed.stdout}\n${allowed.stderr}`).toBe(0);
+    expect(fs.readFileSync(fx.jobsDb)).toEqual(compatibleBytes);
+    expect(fs.readlinkSync(path.join(fx.deployRoot, "current"))).toBe("releases/1.0.0-jg111");
+
+    const unknownDir = path.join(fx.deployRoot, "releases", "1.5.0-jg-unknown");
+    fs.cpSync(path.join(fx.deployRoot, "releases", "1.0.0-jg111"), unknownDir, { recursive: true });
+    rewriteReleaseManifest(unknownDir, (manifest) => {
+      manifest.release = "1.5.0-jg-unknown";
+      delete manifest.job_schema_version;
+    });
+    const unknown = runScript(
+      "deploy-production.sh",
+      ["rollback", "--release", "1.5.0-jg-unknown", "--no-start"],
+      fx.env
+    );
+    expect(unknown.code).not.toBe(0);
+    expect(unknown.stderr).toContain("lacks valid job_schema_version metadata");
+    expect(fs.readlinkSync(path.join(fx.deployRoot, "current"))).toBe("releases/1.0.0-jg111");
+    expect(fs.readFileSync(fx.jobsDb)).toEqual(compatibleBytes);
+
+    const futureDir = path.join(fx.deployRoot, "releases", "1.6.0-jg-future");
+    fs.cpSync(path.join(fx.deployRoot, "releases", "1.0.0-jg111"), futureDir, { recursive: true });
+    rewriteReleaseManifest(futureDir, (manifest) => {
+      manifest.release = "1.6.0-jg-future";
+      manifest.job_schema_version = 2;
+    });
+    const beforeFutureLog = fakeLog(fx.root);
+    const forward = runScript(
+      "deploy-production.sh",
+      ["rollback", "--release", "1.6.0-jg-future", "--no-start"],
+      fx.env
+    );
+    expect(forward.code).not.toBe(0);
+    expect(forward.stderr).toContain("may migrate job database from schema version 1 to 2");
+    expect(forward.stderr).toContain("supports only job schema version 1");
+    expect(fs.readlinkSync(path.join(fx.deployRoot, "current"))).toBe("releases/1.0.0-jg111");
+    expect(fakeLog(fx.root).slice(beforeFutureLog.length)).toBe("");
+  }, 40000);
+
+  test("refuses rollback to legacy release without job metadata when a Jobs database exists, but allows it when none exists", () => {
+    const fx = makeJobsGuardFixture("legacy");
+    const legacyDir = path.join(fx.deployRoot, "releases", "1.0.0-jg-legacy");
+    fs.cpSync(path.join(fx.deployRoot, "releases", "1.0.0-jg111"), legacyDir, { recursive: true });
+    rewriteReleaseManifest(legacyDir, (manifest) => {
+      manifest.release = "1.0.0-jg-legacy";
+      delete manifest.job_schema_version;
+    });
+    const beforeBytes = fs.readFileSync(fx.jobsDb);
+    const refused = runScript(
+      "deploy-production.sh",
+      ["rollback", "--release", "1.0.0-jg-legacy", "--no-start"],
+      fx.env
+    );
+    expect(refused.code).not.toBe(0);
+    expect(refused.stderr).toContain("lacks valid job_schema_version metadata");
+    expect(fs.readFileSync(fx.jobsDb)).toEqual(beforeBytes);
+    expect(fs.readlinkSync(path.join(fx.deployRoot, "current"))).toBe("releases/2.0.0-jg222");
+
+    fs.rmSync(fx.jobsDb);
+    const allowed = runScript(
+      "deploy-production.sh",
+      ["rollback", "--release", "1.0.0-jg-legacy", "--no-start"],
+      fx.env
+    );
+    expect(allowed.code, `${allowed.stdout}\n${allowed.stderr}`).toBe(0);
+    expect(fs.readlinkSync(path.join(fx.deployRoot, "current"))).toBe("releases/1.0.0-jg-legacy");
+    expect(fs.existsSync(fx.jobsDb)).toBe(false);
+  }, 40000);
+
+  test("preserves Jobs database, credential configuration, ownership, and permissions through lifecycle", () => {
+    const fx = makeJobsGuardFixture("preserve");
+    const credential = makeJobsCredentialFixture(fx.root);
+    const enable = runScript(
+      "deploy-production.sh",
+      [
+        "configure", "--enable-jobs",
+        "--jobs-trusted-origin", "https://jobs.tailnet.ts.net",
+        "--jobs-worktree-root", credential.worktreeRoot,
+        "--jobs-credential-file", credential.file,
+        "--accept-single-operator-tailnet-trust",
+        "--no-start",
+      ],
+      fx.env
+    );
+    expect(enable.code, `${enable.stdout}\n${enable.stderr}`).toBe(0);
+    expect(fs.readFileSync(fx.apiEnvPath, "utf8")).toContain("MOTO_JOBS_ENABLED=true");
+    // Seed a committed WAL transaction with a sensitive instruction row.
+    const seed = Bun.spawnSync(["sqlite3", fx.jobsDb], {
+      stdin: Buffer.from(
+        "PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, instructions_json TEXT); " +
+          "INSERT OR REPLACE INTO jobs VALUES ('job-1', 'SENSITIVE_JOB_INSTRUCTIONS'); " +
+          "PRAGMA wal_checkpoint(TRUNCATE);"
+      ),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    expect(seed.exitCode).toBe(0);
+    const dbBytes = fs.readFileSync(fx.jobsDb);
+    const dirMode = fs.statSync(fx.jobsStateDir).mode & 0o777;
+    const dbMode = fs.statSync(fx.jobsDb).mode & 0o777;
+    const apiEnv = fs.readFileSync(fx.apiEnvPath, "utf8");
+    const beforeSidecars = ["-wal", "-shm"].map((suffix) => ({
+      suffix,
+      exists: fs.existsSync(fx.jobsDb + suffix),
+      mode: fs.existsSync(fx.jobsDb + suffix) ? fs.statSync(fx.jobsDb + suffix).mode & 0o777 : null,
+      owner: fs.existsSync(fx.jobsDb + suffix) ? fs.statSync(fx.jobsDb + suffix).uid : null,
+    }));
+    expect(dirMode).toBe(0o700);
+    expect(dbMode).toBe(0o600);
+
+    const assertPreserved = () => {
+      expect(fs.readFileSync(fx.jobsDb)).toEqual(dbBytes);
+      expect(fs.statSync(fx.jobsStateDir).mode & 0o777).toBe(dirMode);
+      expect(fs.statSync(fx.jobsDb).mode & 0o777).toBe(dbMode);
+      expect(fs.readFileSync(fx.apiEnvPath, "utf8")).toBe(apiEnv);
+      for (const sidecar of beforeSidecars) {
+        const path = fx.jobsDb + sidecar.suffix;
+        if (fs.existsSync(path)) {
+          const stat = fs.lstatSync(path);
+          expect(stat.isFile() && !stat.isSymbolicLink()).toBe(true);
+          expect(stat.mode & 0o777).toBe(0o600);
+          expect(stat.uid).toBe(fs.statSync(fx.jobsDb).uid);
+          if (sidecar.exists) {
+            expect(stat.mode & 0o777).toBe(sidecar.mode);
+            expect(stat.uid).toBe(sidecar.owner);
+          }
+        }
+      }
+    };
+
+    const upgrade = runScript(
+      "deploy-production.sh",
+      ["upgrade", "--release", "2.0.0-jg222", "--no-start"],
+      fx.env
+    );
+    expect(upgrade.code, `${upgrade.stdout}\n${upgrade.stderr}`).toBe(0);
+    assertPreserved();
+
+    const rollback = fx.rollback();
+    expect(rollback.code, `${rollback.stdout}\n${rollback.stderr}`).toBe(0);
+    assertPreserved();
+
+    const failedUpgrade = runScript(
+      "deploy-production.sh",
+      ["upgrade", "--release", "2.0.0-jg222"],
+      { ...fx.env, FAKE_SYSTEMCTL_RESTART_FAIL: "1" }
+    );
+    expect(failedUpgrade.code).not.toBe(0);
+    expect(fs.readlinkSync(path.join(fx.deployRoot, "current"))).toBe("releases/1.0.0-jg111");
+    assertPreserved();
+
+    const uninstall = runScript("deploy-production.sh", ["uninstall"], fx.env);
+    expect(uninstall.code, `${uninstall.stdout}\n${uninstall.stderr}`).toBe(0);
+    assertPreserved();
+    expect(uninstall.stdout + uninstall.stderr).not.toContain("SENSITIVE_JOB_INSTRUCTIONS");
+    expect(uninstall.stdout + uninstall.stderr).not.toContain("$argon2id");
+  }, 40000);
+
+  test("documents owner-safe Jobs backup and isolated restore without root live-database commands", () => {
+    const doc = fs.readFileSync(path.join(REPO_ROOT, "docs", "production-deployment.md"), "utf8");
+    expect(doc).toContain("dr-review-jobs-v1");
+    expect(doc).toContain("2fcead1083bf0a87373e9cba69bf0008cfefc33b985d94f52221b4c220f96045");
+    expect(doc).toContain("--jobs-only");
+    expect(doc).toContain("isolated restore");
+    expect(doc).toContain("live production Jobs database replacement is out of scope");
+    expect(doc).toContain("Retain a genuinely compatible rollback release before first Jobs activation");
+    expect(doc).toContain("configure --enable-jobs");
+    expect(doc).toContain("configure --rotate-jobs-credential");
+    expect(doc).not.toContain("sudo sqlite3 /var/lib/moto-dev-center-jobs/jobs.sqlite3");
+    const readme = fs.readFileSync(path.join(REPO_ROOT, "README.md"), "utf8");
+    expect(readme).toContain("job_schema_version");
+    expect(readme).toContain("2fcead1083bf0a87373e9cba69bf0008cfefc33b985d94f52221b4c220f96045");
+    const verifierHash = run("sha256sum", [path.join(REPO_ROOT, "scripts", "dr-backup-verify.py")]).stdout.trim().split(/\s+/)[0];
+    expect(verifierHash).toBe("2fcead1083bf0a87373e9cba69bf0008cfefc33b985d94f52221b4c220f96045");
+  });
+
+  test("rejects unsafe Jobs state directory and database before any release mutation", () => {
+    const fx = makeJobsGuardFixture("unsafe");
+    const beforeCurrent = fs.readlinkSync(path.join(fx.deployRoot, "current"));
+    const beforeDb = fs.readFileSync(fx.jobsDb);
+    const beforeLog = fakeLog(fx.root);
+    fs.chmodSync(fx.jobsDb, 0o640);
+    const refused = fx.rollback();
+    expect(refused.code).not.toBe(0);
+    expect(refused.stderr).toContain("owner-only mode 0600");
+    expect(fs.readlinkSync(path.join(fx.deployRoot, "current"))).toBe(beforeCurrent);
+    expect(fakeLog(fx.root).slice(beforeLog.length)).toBe("");
+    fs.chmodSync(fx.jobsDb, 0o600);
+    expect(fs.readFileSync(fx.jobsDb)).toEqual(beforeDb);
+
+    fs.chmodSync(fx.jobsStateDir, 0o750);
+    const refusedDir = fx.rollback();
+    expect(refusedDir.code).not.toBe(0);
+    expect(refusedDir.stderr).toContain("owner-only mode 0700");
+    fs.chmodSync(fx.jobsStateDir, 0o700);
+  }, 40000);
+});
+
+describe("Jobs explicit activation, disablement, credential rotation, and sanitized verification", () => {
+  const TEST_JOB_PHC =
+    "$argon2id$v=19$m=65536,t=3,p=1$c2FsdHNhbHRzYWx0c2FsdA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+  const TEST_JOB_PHC_2 =
+    "$argon2id$v=19$m=65536,t=3,p=1$c2FsdHNhbHRzYWx0c2FsdB$BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+  const JOBS_ORIGIN = "https://jobs.tailnet.ts.net";
+  const JOBS_UNIT = "moto-dev-center-api.service";
+
+  function makeJobsConfigureFixture(label: string) {
+    const root = makeTemp(`jobs-config-${label}-root`);
+    const artifact = makeTemp(`jobs-config-${label}-artifact`);
+    const admin = makeFakeAdmin(root);
+    makeStaticDir(artifact);
+    expect(packageRelease(artifact, "1.0.0", `jc${label}1`, false).code).toBe(0);
+    const humanUser = run("id", ["-un"]).stdout.trim();
+    const jobsStateDir = path.join(root, "var-lib-jobs");
+    const credentialFile = path.join(root, "jobs-credential.phc");
+    const worktreeRoot = path.join(root, "moto-dev-center-worktrees");
+    fs.writeFileSync(credentialFile, `${TEST_JOB_PHC}\n`);
+    fs.chmodSync(credentialFile, 0o600);
+    fs.mkdirSync(worktreeRoot, { recursive: true });
+    const env = admin.env(root, {
+      MOTO_SERVICE_USER_API: humanUser,
+      MOTO_DEPLOY_JOBS_STATE_DIR: jobsStateDir,
+      MOTO_DEPLOY_JOBS_HEALTH_ATTEMPTS: "1",
+      MOTO_DEPLOY_JOBS_HEALTH_INTERVAL_SECS: "0",
+      MOTO_DEPLOY_JOBS_HEALTH_TIMEOUT_SECS: "1",
+      MOTO_DEPLOY_ROLLBACK_HEALTH_ATTEMPTS: "1",
+      MOTO_DEPLOY_ROLLBACK_HEALTH_INTERVAL_SECS: "0",
+      MOTO_DEPLOY_ROLLBACK_HEALTH_TIMEOUT_SECS: "1",
+    });
+    const install = runScript(
+      "deploy-production.sh",
+      ["install", "--source-root", path.join(artifact, "opt"), "--release", `1.0.0-jc${label}1`, "--no-start"],
+      env
+    );
+    expect(install.code, `${install.stdout}\n${install.stderr}`).toBe(0);
+    const envDir = env.MOTO_DEPLOY_ETC_DIR;
+    const unitDir = env.MOTO_DEPLOY_SYSTEMD_DIR;
+    const stateRoot = path.join(root, "systemctl-state");
+    fs.mkdirSync(stateRoot, { recursive: true });
+    fs.writeFileSync(path.join(stateRoot, `${JOBS_UNIT}.enabled`), "enabled\n");
+    fs.writeFileSync(path.join(stateRoot, `${JOBS_UNIT}.active`), "active\n");
+    const apiEnvPath = path.join(envDir, "api.env");
+    const apiUnitPath = path.join(unitDir, JOBS_UNIT);
+    return {
+      root,
+      env,
+      admin,
+      apiEnvPath,
+      apiUnitPath,
+      jobsStateDir,
+      credentialFile,
+      worktreeRoot,
+      activateArgs: (extra: string[] = []) => [
+        "configure", "--enable-jobs",
+        "--jobs-trusted-origin", JOBS_ORIGIN,
+        "--jobs-worktree-root", worktreeRoot,
+        "--jobs-credential-file", credentialFile,
+        "--accept-single-operator-tailnet-trust",
+        ...extra,
+      ],
+      run: (args: string[], overrides: Record<string, string> = {}) =>
+        runScript("deploy-production.sh", args, { ...env, ...overrides }),
+    };
+  }
+
+  test("keeps Jobs disabled by default across install, upgrade, status, and verify", () => {
+    const fx = makeJobsConfigureFixture("default");
+    const status = fx.run(["status"]);
+    expect(status.code, status.stderr).toBe(0);
+    expect(status.stdout).toContain("jobs_enabled=false");
+    expect(status.stdout).toContain("jobs_trusted_origin_configured=false");
+    expect(fs.readFileSync(fx.apiEnvPath, "utf8")).toContain("MOTO_JOBS_ENABLED=false");
+    expect(fs.readFileSync(fx.apiEnvPath, "utf8")).not.toContain(TEST_JOB_PHC);
+    expect(fs.readFileSync(fx.apiUnitPath, "utf8")).not.toContain("StateDirectory=moto-dev-center-jobs");
+    const validation = fx.run(["validate"]);
+    expect(validation.code, `${validation.stdout}\n${validation.stderr}`).toBe(0);
+    expect(validation.stdout).toContain("configuration validation passed");
+    expect(fs.existsSync(fx.jobsStateDir)).toBe(false);
+  }, 30000);
+
+  test("refuses unsafe activation inputs and credential files before any mutation", () => {
+    const fx = makeJobsConfigureFixture("refuse");
+    const beforeEnv = fs.readFileSync(fx.apiEnvPath, "utf8");
+    const beforeUnit = fs.readFileSync(fx.apiUnitPath, "utf8");
+    const beforeLog = fakeLog(fx.root);
+    const badCases: Array<{ args: string[]; expect: string }> = [
+      { args: ["configure", "--enable-jobs", "--jobs-trusted-origin", JOBS_ORIGIN, "--jobs-worktree-root", fx.worktreeRoot, "--jobs-credential-file", fx.credentialFile], expect: "requires explicit --accept-single-operator-tailnet-trust" },
+      { args: ["configure", "--enable-jobs", "--jobs-trusted-origin", "http://jobs.tailnet.ts.net", "--jobs-worktree-root", fx.worktreeRoot, "--jobs-credential-file", fx.credentialFile, "--accept-single-operator-tailnet-trust"], expect: "canonical HTTPS origin" },
+      { args: ["configure", "--enable-jobs", "--jobs-trusted-origin", "https://*.ts.net", "--jobs-worktree-root", fx.worktreeRoot, "--jobs-credential-file", fx.credentialFile, "--accept-single-operator-tailnet-trust"], expect: "canonical HTTPS origin" },
+      { args: ["configure", "--enable-jobs", "--jobs-trusted-origin", JOBS_ORIGIN, "--jobs-worktree-root", fx.worktreeRoot, "--jobs-credential-file", fx.credentialFile, "--accept-single-operator-tailnet-trust", "--enable-tasks"], expect: "cannot combine job configuration" },
+    ];
+    for (const bad of badCases) {
+      const result = fx.run(bad.args);
+      expect(result.code, `${result.stdout}\n${result.stderr}`).not.toBe(0);
+      expect(result.stderr).toContain(bad.expect);
+    }
+    const plaintext = path.join(fx.root, "plaintext.phc");
+    fs.writeFileSync(plaintext, "super-secret-plaintext\n");
+    fs.chmodSync(plaintext, 0o600);
+    const badPhc = fx.run(fx.activateArgs(["--jobs-credential-file", plaintext]));
+    expect(badPhc.code).not.toBe(0);
+    expect(badPhc.stderr).toContain("valid bounded Argon2id PHC hash");
+    expect(badPhc.stdout + badPhc.stderr).not.toContain("super-secret-plaintext");
+
+    const overBudget = path.join(fx.root, "over-budget.phc");
+    fs.writeFileSync(overBudget, "$argon2id$v=19$m=262145,t=3,p=1$c2FsdHNhbHRzYWx0c2FsdA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n");
+    fs.chmodSync(overBudget, 0o600);
+    expect(fx.run(fx.activateArgs(["--jobs-credential-file", overBudget])).code).not.toBe(0);
+
+    fs.chmodSync(fx.credentialFile, 0o644);
+    const loose = fx.run(fx.activateArgs());
+    expect(loose.code).not.toBe(0);
+    expect(loose.stderr).toContain("owner-only mode 0600");
+    fs.chmodSync(fx.credentialFile, 0o600);
+
+    expect(fs.readFileSync(fx.apiEnvPath, "utf8")).toBe(beforeEnv);
+    expect(fs.readFileSync(fx.apiUnitPath, "utf8")).toBe(beforeUnit);
+    expect(fakeLog(fx.root).slice(beforeLog.length)).toBe("");
+    expect(fs.existsSync(fx.jobsStateDir)).toBe(false);
+  }, 30000);
+
+  test("activates, verifies, rotates credentials, disables, and rolls back failed activation transactionally", () => {
+    const fx = makeJobsConfigureFixture("lifecycle");
+    const beforeEnv = fs.readFileSync(fx.apiEnvPath, "utf8");
+    const beforeUnit = fs.readFileSync(fx.apiUnitPath, "utf8");
+
+    const dryRun = fx.run(fx.activateArgs(["--dry-run"]));
+    expect(dryRun.code, dryRun.stderr).toBe(0);
+    expect(fs.readFileSync(fx.apiEnvPath, "utf8")).toBe(beforeEnv);
+    expect(fs.existsSync(fx.jobsStateDir)).toBe(false);
+
+    const activate = fx.run(fx.activateArgs());
+    expect(activate.code, `${activate.stdout}\n${activate.stderr}`).toBe(0);
+    expect(activate.stdout + activate.stderr).not.toContain(TEST_JOB_PHC);
+    expect(fs.statSync(fx.jobsStateDir).mode & 0o777).toBe(0o700);
+    expect(fs.statSync(fx.jobsStateDir).uid).toBe(fs.statSync(fx.apiEnvPath).uid);
+    expect(fs.readFileSync(fx.apiEnvPath, "utf8")).toContain("MOTO_JOBS_ENABLED=true");
+    expect(fs.readFileSync(fx.apiEnvPath, "utf8")).toContain(TEST_JOB_PHC);
+    expect(fs.readFileSync(fx.apiUnitPath, "utf8")).toContain("StateDirectory=moto-dev-center-jobs");
+    expect(fs.readFileSync(fx.apiUnitPath, "utf8")).toContain("StateDirectoryMode=0700");
+    const status = fx.run(["status"]);
+    expect(status.stdout).toContain("jobs_enabled=true");
+    expect(status.stdout).toContain("jobs_trusted_origin_configured=true");
+    expect(status.stdout).not.toContain(TEST_JOB_PHC);
+    expect(fx.run(["validate"]).code, "configuration validation with jobs enabled").toBe(0);
+
+    // Seed a real Jobs database and check preservation across failed activation and disablement.
+    const jobsDb = createSqliteFixture(path.join(fx.jobsStateDir, "jobs.sqlite3"), 1);
+    fs.chmodSync(jobsDb, 0o600);
+    const dbBytes = fs.readFileSync(jobsDb);
+    const enabledEnv = fs.readFileSync(fx.apiEnvPath, "utf8");
+
+    const failedRestart = fx.run(["configure", "--disable-jobs"], { FAKE_SYSTEMCTL_RESTART_FAIL: "1" });
+    expect(failedRestart.code).not.toBe(0);
+    expect(failedRestart.stderr).toContain("rolled back API changes");
+    expect(fs.readFileSync(fx.apiEnvPath, "utf8")).toBe(enabledEnv);
+    expect(fs.readFileSync(jobsDb)).toEqual(dbBytes);
+
+    const failedHealth = fx.run(["configure", "--disable-jobs"], { FAKE_CURL_HEALTH_FAIL: "1" });
+    expect(failedHealth.code).not.toBe(0);
+    expect(failedHealth.stderr).toContain("rolled back API changes");
+    expect(fs.readFileSync(fx.apiEnvPath, "utf8")).toBe(enabledEnv);
+
+    // Rotation replaces only the managed PHC key without exposing secrets.
+    const phc2 = path.join(fx.root, "jobs-credential-2.phc");
+    fs.writeFileSync(phc2, `${TEST_JOB_PHC_2}\n`);
+    fs.chmodSync(phc2, 0o600);
+    const beforeRotateLog = fakeLog(fx.root);
+    const rotate = fx.run(["configure", "--rotate-jobs-credential", "--jobs-credential-file", phc2]);
+    expect(rotate.code, `${rotate.stdout}\n${rotate.stderr}`).toBe(0);
+    const rotatedEnv = fs.readFileSync(fx.apiEnvPath, "utf8");
+    expect(rotatedEnv).toContain(TEST_JOB_PHC_2);
+    expect(rotatedEnv).not.toContain(TEST_JOB_PHC);
+    expect(rotate.stdout + rotate.stderr).not.toContain(TEST_JOB_PHC);
+    expect(rotate.stdout + rotate.stderr).not.toContain(TEST_JOB_PHC_2);
+    const rotateLog = fakeLog(fx.root).slice(beforeRotateLog.length);
+    expect(rotateLog).not.toContain(TEST_JOB_PHC);
+    expect(rotateLog).not.toContain(TEST_JOB_PHC_2);
+    expect(rotateLog).toContain(`systemctl restart ${JOBS_UNIT}`);
+    expect(rotateLog.match(/systemctl restart /g)?.length).toBe(1);
+    expect(rotateLog).not.toContain("restart moto-dev-center-collector.service");
+    expect(fs.readFileSync(jobsDb)).toEqual(dbBytes);
+
+    const disable = fx.run(["configure", "--disable-jobs"]);
+    expect(disable.code, `${disable.stdout}\n${disable.stderr}`).toBe(0);
+    expect(fs.readFileSync(fx.apiEnvPath, "utf8")).not.toContain(TEST_JOB_PHC_2);
+    expect(fs.readFileSync(fx.apiEnvPath, "utf8")).toContain("MOTO_JOBS_ENABLED=false");
+    expect(fs.readFileSync(fx.apiUnitPath, "utf8")).not.toContain("StateDirectory=moto-dev-center-jobs");
+    expect(fs.readFileSync(jobsDb)).toEqual(dbBytes);
+    expect(fs.readFileSync(phc2, "utf8")).toContain(TEST_JOB_PHC_2);
+    expect(fx.run(["status"]).stdout).toContain("jobs_enabled=false");
+    expect(fx.run(["validate"]).code).toBe(0);
+  }, 40000);
+
+  test("rolls back failed job enablement on restart or health verification failure", () => {
+    const fx = makeJobsConfigureFixture("failed-enable");
+    const beforeEnv = fs.readFileSync(fx.apiEnvPath, "utf8");
+    const beforeUnit = fs.readFileSync(fx.apiUnitPath, "utf8");
+    const restartFail = fx.run(fx.activateArgs(), { FAKE_SYSTEMCTL_RESTART_FAIL: "1" });
+    expect(restartFail.code).not.toBe(0);
+    expect(restartFail.stderr).toContain("rolled back API changes");
+    expect(fs.readFileSync(fx.apiEnvPath, "utf8")).toBe(beforeEnv);
+    expect(fs.readFileSync(fx.apiUnitPath, "utf8")).toBe(beforeUnit);
+    expect(fs.existsSync(fx.jobsStateDir)).toBe(false);
+
+    const healthFail = fx.run(fx.activateArgs(), { FAKE_CURL_HEALTH_FAIL: "1" });
+    expect(healthFail.code).not.toBe(0);
+    expect(healthFail.stderr).toContain("rolled back API changes");
+    expect(fs.readFileSync(fx.apiEnvPath, "utf8")).toBe(beforeEnv);
+    expect(fs.readFileSync(fx.apiUnitPath, "utf8")).toBe(beforeUnit);
+    expect(fs.existsSync(fx.jobsStateDir)).toBe(false);
+  }, 30000);
+
+  test("verify fails closed on unsafe Jobs state directory without reading database contents", () => {
+    const fx = makeJobsConfigureFixture("unsafe-verify");
+    expect(fx.run(fx.activateArgs(["--no-start"])).code, "activate").toBe(0);
+    const jobsDb = createSqliteFixture(path.join(fx.jobsStateDir, "jobs.sqlite3"), 1);
+    fs.writeFileSync(jobsDb, "SENSITIVE_JOB_INSTRUCTION_MARKER");
+    fs.chmodSync(jobsDb, 0o640);
+    const validation = fx.run(["validate"]);
+    expect(validation.code).not.toBe(0);
+    expect(validation.stderr).toContain("owner-only mode 0600");
+    expect(validation.stdout + validation.stderr).not.toContain("SENSITIVE_JOB_INSTRUCTION_MARKER");
+  }, 30000);
+});
+
 describe("inactive release staging", () => {
   function makeStagingArtifact(label: string, version = "3.0.0", commit = "stg333") {
     const artifact = makeTemp(`stage-${label}-artifact`);
@@ -6353,6 +6937,75 @@ describe("inactive release staging", () => {
     expect(stagingEntries(state.deployRoot)).toEqual([]);
     expect(state.snapshot()).toEqual(before);
   }, 30000);
+
+  test("validates job_schema_version strictly while accepting legacy releases without it", () => {
+    const variants: Array<{ label: string; value: unknown; expectError?: string }> = [
+      { label: "quoted", value: "1", expectError: "job_schema_version must be a single positive integer" },
+      { label: "zero", value: 0, expectError: "job_schema_version must be a single positive integer" },
+      { label: "negative", value: -1, expectError: "job_schema_version must be a single positive integer" },
+      { label: "non-numeric", value: "v1", expectError: "job_schema_version must be a single positive integer" },
+      { label: "boolean", value: true, expectError: "job_schema_version must be a single positive integer" },
+      { label: "legacy", value: undefined },
+    ];
+    for (const variant of variants) {
+      const root = makeTemp(`stage-jobs-${variant.label}-root`);
+      const admin = makeFakeAdmin(root);
+      const state = makeProductionState(root);
+      const artifact = makeStagingArtifact(`jobs-${variant.label}`);
+      const releaseDir = path.join(artifact.sourceRoot, "releases", artifact.releaseName);
+      rewriteReleaseManifest(releaseDir, (manifest) => {
+        if (variant.value === undefined) {
+          delete manifest.job_schema_version;
+        } else {
+          manifest.job_schema_version = variant.value;
+        }
+      });
+      const env = admin.env(root);
+      const before = state.snapshot();
+      const result = runScript(
+        "deploy-production.sh",
+        stageArgs(artifact.sourceRoot, artifact.releaseName),
+        env
+      );
+      if (variant.expectError) {
+        expect(result.code, `${variant.label}: ${result.stdout}\n${result.stderr}`).not.toBe(0);
+        expect(result.stderr).toContain(variant.expectError);
+        expect(fs.existsSync(path.join(state.deployRoot, "releases", artifact.releaseName))).toBe(false);
+        expect(stagingEntries(state.deployRoot)).toEqual([]);
+        expect(state.snapshot()).toEqual(before);
+      } else {
+        expect(result.code, `${variant.label}: ${result.stdout}\n${result.stderr}`).toBe(0);
+        expect(fs.existsSync(path.join(state.deployRoot, "releases", artifact.releaseName))).toBe(true);
+      }
+    }
+
+    const root = makeTemp("stage-jobs-duplicate-root");
+    const admin = makeFakeAdmin(root);
+    const state = makeProductionState(root);
+    const artifact = makeStagingArtifact("jobs-duplicate");
+    const releaseDir = path.join(artifact.sourceRoot, "releases", artifact.releaseName);
+    const manifestPath = path.join(releaseDir, "release.json");
+    const manifestText = fs.readFileSync(manifestPath, "utf8").trimEnd();
+    fs.writeFileSync(
+      manifestPath,
+      `${manifestText.slice(0, -1)},\n  "job_schema_version": 2\n}\n`
+    );
+    const rehash = run("bash", [
+      "-c",
+      `cd "$1" && { find bin share -type f -print0; printf 'release.json\\0'; if [[ -f README.md ]]; then printf 'README.md\\0'; fi; } | sort -z | xargs -0 sha256sum > SHA256SUMS`,
+      "bash",
+      releaseDir,
+    ]);
+    expect(rehash.code).toBe(0);
+    const duplicate = runScript(
+      "deploy-production.sh",
+      stageArgs(artifact.sourceRoot, artifact.releaseName),
+      admin.env(root)
+    );
+    expect(duplicate.code).not.toBe(0);
+    expect(duplicate.stderr).toContain("duplicate job_schema_version");
+    expect(stagingEntries(state.deployRoot)).toEqual([]);
+  }, 40000);
 
   test("refuses an existing destination release without modifying it", () => {
     const root = makeTemp("stage-existing-root");

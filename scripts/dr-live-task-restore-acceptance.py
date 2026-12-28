@@ -485,7 +485,7 @@ def main(argv: list[str]) -> int:
         results["systemctl_stop_failure"] = {"exit": proc.returncode, "ignored": False}
 
         # Existing backup verifier must accept the flat backup directory (no subdirectories).
-        verifier = Path("/usr/local/lib/moto-dev-center/dr-review-v2/dr-backup-verify.py")
+        verifier = Path("/usr/local/lib/moto-dev-center/dr-review-jobs-v1/dr-backup-verify.py")
         if verifier.is_file():
             v = run([str(python_bin), "-I", str(verifier), "preflight",
                      "--backup-dir", str(backup_dir),
