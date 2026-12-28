@@ -1364,21 +1364,41 @@ read_sqlite_schema_version() {
   printf '%s' "$version"
 }
 
+jobs_owner_account_name() {
+  local owner_uid="$1" label="${2:-job}" entry reverse_entry account_name entry_uid
+  [[ "$owner_uid" =~ ^[0-9]+$ && "$owner_uid" != "0" ]] || fail "$label database owner UID must be numeric and non-root for runuser"
+  command -v getent >/dev/null 2>&1 || fail "$label schema compatibility check requires getent for runuser owner resolution"
+  entry="$(getent passwd "$owner_uid")" || fail "$label database owner UID $owner_uid is missing from the system account database"
+  [[ -n "$entry" && "$entry" != *$'\n'* ]] || fail "$label database owner UID $owner_uid must resolve to exactly one system account"
+  IFS=: read -r account_name _ entry_uid _ <<< "$entry"
+  [[ "$account_name" =~ ^[a-z_][a-z0-9_-]*$ && ${#account_name} -le 32 ]] || fail "$label database owner account name is malformed"
+  [[ "$account_name" != "root" && "$entry_uid" == "$owner_uid" && "$entry_uid" != "0" ]] || fail "$label database owner account resolution is root or mismatched"
+  reverse_entry="$(getent passwd "$account_name")" || fail "$label database owner account $account_name cannot be resolved by name"
+  [[ -n "$reverse_entry" && "$reverse_entry" != *$'\n'* ]] || fail "$label database owner account $account_name must resolve to exactly one system account"
+  [[ "$reverse_entry" == "$entry" ]] || fail "$label database owner account forward/reverse resolution is ambiguous or mismatched"
+  printf '%s' "$account_name"
+}
+
 read_jobs_schema_version() {
   local db_path="$1" label="$2" owner_uid version helper="$SCRIPT_DIR/read-jobs-schema-version.py"
-  local python_bin
+  local python_bin helper_mode owner_account
   [[ -f "$db_path" && ! -L "$db_path" ]] || fail "$label database must be a regular non-symlink file: $db_path"
   [[ -f "$helper" && ! -L "$helper" ]] || fail "missing reviewed $label schema helper: $helper"
+  path_has_symlink_component "$helper" && fail "reviewed $label schema helper must not contain symlink components: $helper"
+  helper_mode="$(stat -c '%a' "$helper")" || fail "reviewed $label schema helper mode could not be read"
+  [[ "$helper_mode" =~ ^[0-7]+$ ]] || fail "reviewed $label schema helper has an invalid mode"
+  [[ $(( 8#$helper_mode & 8#022 )) -eq 0 ]] || fail "reviewed $label schema helper must not be group/world writable"
   command -v python3 >/dev/null 2>&1 || fail "$label schema compatibility check requires python3 host prerequisite"
   python_bin="$(command -v python3)"
   owner_uid="$(stat -c '%u' "$db_path")"
   [[ "$owner_uid" =~ ^[0-9]+$ && "$owner_uid" != "0" ]] || fail "$label database must be owned by a non-root API user"
   if [[ "$(id -u)" -eq "$owner_uid" ]]; then
-    version="$(env -i PATH=/usr/bin:/bin HOME=/tmp LANG=C "$python_bin" -I "$helper" --db "$db_path" --expected-uid "$owner_uid")" || fail "$label database schema version could not be read as its owner"
+    version="$(env -i PATH=/usr/bin:/bin HOME=/tmp LANG=C "$python_bin" -I - --db "$db_path" --expected-uid "$owner_uid" < "$helper")" || fail "$label database schema version could not be read as its owner"
   elif command -v setpriv >/dev/null 2>&1; then
-    version="$(env -i PATH=/usr/bin:/bin HOME=/tmp LANG=C setpriv --reuid "$owner_uid" --regid "$owner_uid" --clear-groups "$python_bin" -I "$helper" --db "$db_path" --expected-uid "$owner_uid")" || fail "$label database schema version could not be read as its owner"
+    version="$(env -i PATH=/usr/bin:/bin HOME=/tmp LANG=C setpriv --reuid "$owner_uid" --regid "$owner_uid" --clear-groups "$python_bin" -I - --db "$db_path" --expected-uid "$owner_uid" < "$helper")" || fail "$label database schema version could not be read as its owner"
   elif command -v runuser >/dev/null 2>&1; then
-    version="$(env -i PATH=/usr/bin:/bin HOME=/tmp LANG=C runuser --user "#${owner_uid}" -- "$python_bin" -I "$helper" --db "$db_path" --expected-uid "$owner_uid")" || fail "$label database schema version could not be read as its owner"
+    owner_account="$(jobs_owner_account_name "$owner_uid" "$label")" || fail "$label database owner account could not be resolved safely for runuser"
+    version="$(env -i PATH=/usr/bin:/bin HOME=/tmp LANG=C runuser --user "$owner_account" -- "$python_bin" -I - --db "$db_path" --expected-uid "$owner_uid" < "$helper")" || fail "$label database schema version could not be read as its owner"
   else
     fail "$label schema compatibility check requires owner UID $owner_uid execution (setpriv or runuser)"
   fi

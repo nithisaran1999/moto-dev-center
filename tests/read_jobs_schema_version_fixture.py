@@ -57,6 +57,28 @@ class ReadJobsSchemaVersionFixture(unittest.TestCase):
             check=False,
         )
 
+    def run_helper_stdin(
+        self, *extra: str, db: Path | None = None, helper: Path = HELPER
+    ) -> subprocess.CompletedProcess[str]:
+        with helper.open("rb") as source:
+            return subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-",
+                    "--db",
+                    str(db or self.db),
+                    "--expected-uid",
+                    str(os.geteuid()),
+                    *extra,
+                ],
+                stdin=source,
+                text=True,
+                capture_output=True,
+                timeout=15,
+                check=False,
+            )
+
     def test_reads_only_user_version_with_owner_sidecars_and_no_row_output(self) -> None:
         self.create_db(1)
         proc = self.run_helper()
@@ -68,6 +90,54 @@ class ReadJobsSchemaVersionFixture(unittest.TestCase):
             path = Path(f"{self.db}{suffix}")
             if path.exists():
                 self.assertEqual(path.stat().st_uid, os.geteuid())
+
+    def test_reads_exact_integer_from_preopened_stdin_source(self) -> None:
+        self.create_db(1)
+        proc = self.run_helper_stdin()
+        self.assertEqual(proc.returncode, 0, f"{proc.stdout}\n{proc.stderr}")
+        self.assertEqual(proc.stdout, "1\n")
+        self.assertEqual(proc.stderr, "")
+        self.assertNotIn("SECRET_INSTRUCTION_CONTENT", proc.stdout + proc.stderr)
+
+    def test_rejects_unsafe_stdin_source_and_schema(self) -> None:
+        self.create_db(9999999)
+        proc = self.run_helper_stdin()
+        self.assertEqual(proc.returncode, 2)
+        self.assertEqual(proc.stdout, "")
+        self.assertIn("unknown database schema version", proc.stderr)
+        self.assertNotIn("SECRET_INSTRUCTION_CONTENT", proc.stderr)
+
+        conn = sqlite3.connect(self.db)
+        try:
+            conn.execute("PRAGMA user_version = 1")
+        finally:
+            conn.close()
+        unsafe_helper = self.dir / "unsafe-helper.py"
+        unsafe_helper.write_bytes(HELPER.read_bytes())
+        os.chmod(unsafe_helper, 0o666)
+        proc = self.run_helper_stdin(helper=unsafe_helper)
+        self.assertEqual(proc.returncode, 2)
+        self.assertEqual(proc.stdout, "")
+        self.assertIn("group/world writable", proc.stderr)
+
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-",
+                "--db",
+                str(self.db),
+                "--expected-uid",
+                str(os.geteuid()),
+            ],
+            input=HELPER.read_text(),
+            text=True,
+            capture_output=True,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("regular file", proc.stderr)
 
     def test_rejects_symlink_database_and_sidecar(self) -> None:
         self.create_db(1)

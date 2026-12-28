@@ -10,6 +10,7 @@ only the integer schema version. It never reads table rows or prints secrets.
 from __future__ import annotations
 
 import argparse
+import fcntl
 import os
 import sqlite3
 import stat
@@ -46,13 +47,9 @@ def has_symlink_component(path: Path) -> bool:
     return False
 
 
-def assert_safe_execution_context(script_path: str) -> None:
-    if not os.path.isabs(script_path):
-        raise Abort("helper path must be absolute")
-    helper = Path(script_path)
-    if has_symlink_component(helper):
-        raise Abort("helper path must not contain symlinks")
-    info = helper.lstat()
+def assert_safe_source(info: os.stat_result) -> None:
+    if not stat.S_ISREG(info.st_mode):
+        raise Abort("helper source must be a regular file")
     if stat.S_IMODE(info.st_mode) & 0o022:
         raise Abort("helper must not be group/world writable")
     if os.geteuid() == 0:
@@ -61,6 +58,20 @@ def assert_safe_execution_context(script_path: str) -> None:
         for key in FORBIDDEN_ROOT_PYTHON_ENV:
             if key in os.environ:
                 raise Abort(f"unsafe Python environment variable: {key}")
+
+
+def assert_safe_execution_context(script_path: str) -> None:
+    if script_path == "-":
+        if fcntl.fcntl(0, fcntl.F_GETFL) & os.O_ACCMODE != os.O_RDONLY:
+            raise Abort("helper source descriptor must be read-only")
+        assert_safe_source(os.fstat(0))
+        return
+    if not os.path.isabs(script_path):
+        raise Abort("helper path must be absolute")
+    helper = Path(script_path)
+    if has_symlink_component(helper):
+        raise Abort("helper path must not contain symlinks")
+    assert_safe_source(helper.lstat())
 
 
 def check_regular_owner_file(path: Path, uid: int) -> None:

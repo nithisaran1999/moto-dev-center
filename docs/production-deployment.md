@@ -514,6 +514,69 @@ Release manifests now derive `job_schema_version` from `crates/api/src/jobs/stor
 
 **Retain a genuinely compatible rollback release before first Jobs activation:** because rollback to a legacy retained release lacking `job_schema_version` is refused once `jobs.sqlite3` exists, prepare and stage a compatible release declaring the current `job_schema_version` before enabling Jobs. If an older source commit must be retained as a fallback, package it under a **new release name** from its original source checkout using `deploy/scripts/package-release.sh --source-repo <original-checkout> --release-name <name>` (never edit retained manifests or checksums), stage it with `stage --source-root ... --release <name>`, and verify its `release.json` declares the live `PRAGMA user_version` as `job_schema_version`. Keep that release alongside the active release until a documented, separately approved rollback; if the live schema advances beyond a retained fallback's supported version, package a new compatible fallback before rollback or use the documented verified backup/isolated-restore procedure.
 
+### Private reviewed-checkout Jobs schema reader
+
+Release `0.1.0-f3ce86b` exposed a tooling-only failure in which `read_jobs_schema_version` dropped to the Jobs database owner before Python opened `deploy/scripts/read-jobs-schema-version.py`. A checkout ancestor such as `/home/moto` with mode `0700` therefore caused `Permission denied` before credential mutation. The fixed coordinator validates the helper as a regular non-symlink, non-group/world-writable file without symlink components, opens **only that reviewed source** through shell stdin redirection before privilege dropping, and invokes `python3 -I -` directly, through `setpriv`, or through `runuser`. Python never opens the helper path as the database owner. The helper still verifies its expected non-root effective UID and owner-only database/sidecars before using the read-only SQLite URI; missing/unreadable/unsafe helpers and invalid schema versions fail closed with only sanitized integer success output. No directory mode, ACL, account, group, repository grant, or production privilege changes are needed.
+
+For the `runuser` fallback, the coordinator does not use the non-portable numeric `#UID` form rejected by Arch Linux. It resolves the numeric owner with `getent passwd UID`, requires exactly one canonical account entry, repeats the lookup by account name, and requires the identical entry and exact non-root UID before invoking `runuser --user "$owner_account"`. Missing, ambiguous, malformed, root, or mismatched mappings abort before Python or SQLite execution. The preopened stdin source and owner-only SQLite checks are unchanged.
+
+This fix changes deployment tooling and tests only, not application binaries or the Jobs schema. **A new application release is not required:** invoke the reviewed fixed script from the private reviewed checkout against retained release `0.1.0-f3ce86b`. A future normal release may include the source fix but is not a prerequisite.
+
+The real distinct-UID regression is intentionally separate from simulated deployment fixtures. It creates only temporary synthetic state, uses the existing non-root `nobody` account (override with `MOTO_JOBS_SCHEMA_TEST_USER`), asserts canonical forward/reverse passwd resolution, proves the old helper-path open is denied beneath a root-owned `0700` source ancestor, then proves both real `setpriv` and named-account `runuser` stdin launches return exactly schema `1` without changing ownership/modes. It also covers missing-helper and invalid-schema failure without skipping either privilege path when run as root. It creates no accounts and touches no production path, credential, or service. Run it explicitly on the native host after reviewing the test:
+
+```bash
+REPO=/home/moto/projects/moto-dev-center
+sudo env MOTO_JOBS_SCHEMA_TEST_USER=nobody \
+  python3 -m unittest discover -s "$REPO/tests" \
+  -p 'jobs_schema_owner_uid_fixture.py' -v
+```
+
+#### Native Arch Linux distinct-UID fixture acceptance (2026-12-28, operator-confirmed)
+
+The regression history is retained: the original owner-UID helper-path execution failed with `Permission denied` beneath the private checkout before credential mutation, and the follow-up native fixture passed `setpriv` but failed `runuser` because Arch rejected `runuser: user #65534 does not exist or the user entry does not contain all the required fields`. Those failures define the two regression controls; they are not rewritten as successes.
+
+After preopened stdin helper execution and canonical forward/reverse account resolution were implemented, the operator confirmed the isolated native Arch Linux fixture result:
+
+```text
+Ran 1 test in 0.383s
+OK
+EXIT_CODE=0
+```
+
+Both real `setpriv` and named-account `runuser` passed all native assertions, including the `0700` source-ancestor denial control, actual distinct worker UID, exact integer output, fail-closed invalid schema behavior, and ownership/mode preservation. This is fixture-only tooling acceptance: **production credential rotation has not passed and is not claimed**, and this record does not claim a production service restart, deployment, or other production mutation.
+
+Routine unprivileged `just deploy-check` reports this one real-UID test as **skipped**, never as passed. The following native commands are explicit operator actions, are not run by repository automation, and are limited to read-only inspection or non-mutating `--dry-run` validation. `REPO` must name the reviewed fixed checkout. Using the active retained release for upgrade/rollback previews intentionally exercises their schema guards without selecting a different release or activating anything:
+
+```bash
+REPO=/home/moto/projects/moto-dev-center
+RELEASE=0.1.0-f3ce86b
+DEPLOY="$REPO/deploy/scripts/deploy-production.sh"
+API_STARTED_BEFORE="$(systemctl show -p ActiveEnterTimestamp --value moto-dev-center-api.service)"
+
+# Read-only release/configuration/security inspection.
+sudo env MOTO_HUMAN_USER=moto "$DEPLOY" status
+sudo env MOTO_HUMAN_USER=moto "$DEPLOY" validate --release "$RELEASE"
+sudo env MOTO_HUMAN_USER=moto "$DEPLOY" verify
+
+# Non-mutating schema-guard and transaction previews; no release switch or restart.
+sudo env MOTO_HUMAN_USER=moto "$DEPLOY" upgrade --dry-run --release "$RELEASE"
+sudo env MOTO_HUMAN_USER=moto "$DEPLOY" rollback --dry-run --release "$RELEASE"
+
+# Optional credential-rotation preview only. Separately provision a valid next
+# Argon2id PHC as root-owned 0600 /root/moto-jobs-next.phc without printing it.
+# This dry-run reads validation inputs but does not rotate or restart anything.
+sudo env MOTO_HUMAN_USER=moto "$DEPLOY" configure \
+  --rotate-jobs-credential --jobs-credential-file /root/moto-jobs-next.phc \
+  --dry-run
+
+# Read-only confirmation that no API restart occurred during these previews.
+API_STARTED_AFTER="$(systemctl show -p ActiveEnterTimestamp --value moto-dev-center-api.service)"
+test "$API_STARTED_BEFORE" = "$API_STARTED_AFTER"
+printf 'API start timestamp unchanged: %s\n' "$API_STARTED_AFTER"
+```
+
+Do not remove `--dry-run` as part of verification. Actual upgrades, rollback, or credential rotation require separate operator approval and are not acceptance steps for this tooling fix.
+
 ### Development acceptance record (2026-12-27, operator-confirmed)
 
 Operator-confirmed acceptance in the actual isolated HTTPS Jobs UI (`scripts/jobs-ui-preview.py`, loopback-only temporary certificate, temporary test credential, fixture discovery data, temporary `jobs.sqlite3`): login, create `fix_bug` draft, review (revision `1 → 2`), step-up approval (revision `2 → 3`), display manual handoff bundle, record operator outcome (revision `3 → 4`), terminal `handed_off` state with operator-reported provenance and no API-verified execution claim, logout and protected job UI behavior, and dark-theme visual acceptance. Full security rejection matrix, idempotency/replay/expiry tests, `just deploy-check`, `just smoke-dev`, `just check`, and `just build` passed. **No native workspace commands or agents were executed.** This is isolated development acceptance evidence, not native production activation or verification; production job access remains disabled by default.

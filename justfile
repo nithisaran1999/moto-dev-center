@@ -142,6 +142,7 @@ deploy-check:
     python3 -c 'import ast, pathlib; ast.parse(pathlib.Path("scripts/workspace-operator-native-acceptance.py").read_text())'
     python3 -c 'import ast, pathlib; [ast.parse(pathlib.Path(p).read_text()) for p in ("deploy/scripts/read-jobs-schema-version.py", "scripts/dr-backup-verify.py", "scripts/dr-backup-native-acceptance.py", "scripts/dr-live-task-restore.py", "scripts/dr-live-task-restore-acceptance.py", "scripts/dr-live-task-restore-fixtures.py")]'
     python3 -m unittest discover -s tests -p 'read_jobs_schema_version_fixture.py' -v
+    python3 -m unittest discover -s tests -p 'jobs_schema_owner_uid_fixture.py' -v
     python3 -m unittest discover -s tests -p 'dr_backup_verify_fixtures.py' -v
     python3 -m unittest discover -s tests -p 'dr_live_task_restore_fixtures.py' -v
     python3 -m unittest discover -s tests -p 'dr_live_task_restore_helper_test.py' -v

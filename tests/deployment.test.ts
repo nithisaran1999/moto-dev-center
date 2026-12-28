@@ -6278,7 +6278,7 @@ describe("Jobs deployment schema compatibility guards", () => {
     return { file, worktreeRoot };
   }
 
-  function makeJobsGuardFixture(label: string) {
+  function makeJobsGuardFixture(label: string, scriptPath = path.join(SCRIPTS, "deploy-production.sh")) {
     const root = makeTemp(`jobs-guard-${label}-root`);
     const artifact = makeTemp(`jobs-guard-${label}-artifact`);
     const admin = makeFakeAdmin(root);
@@ -6294,10 +6294,9 @@ describe("Jobs deployment schema compatibility guards", () => {
       MOTO_DEPLOY_ROLLBACK_HEALTH_INTERVAL_SECS: "0",
       MOTO_DEPLOY_ROLLBACK_HEALTH_TIMEOUT_SECS: "1",
     });
-    const install = runScript(
-      "deploy-production.sh",
-      ["install", "--source-root", path.join(artifact, "opt"), "--release", "2.0.0-jg222", "--no-start"],
-      env
+    const runDeploy = (args: string[]) => run("bash", [scriptPath, ...args], env);
+    const install = runDeploy(
+      ["install", "--source-root", path.join(artifact, "opt"), "--release", "2.0.0-jg222", "--no-start"]
     );
     expect(install.code, `${install.stdout}\n${install.stderr}`).toBe(0);
     fs.cpSync(
@@ -6319,10 +6318,192 @@ describe("Jobs deployment schema compatibility guards", () => {
       jobsStateDir,
       apiEnvPath,
       deployRoot: env.MOTO_DEPLOY_ROOT,
+      run: runDeploy,
       rollback: (extra: string[] = []) =>
-        runScript("deploy-production.sh", ["rollback", "--release", "1.0.0-jg111", "--no-start", ...extra], env),
+        runDeploy(["rollback", "--release", "1.0.0-jg111", "--no-start", ...extra]),
     };
   }
+
+  test("preopens the reviewed helper for direct, setpriv, and runuser launchers", () => {
+    const deploy = fs.readFileSync(path.join(SCRIPTS, "deploy-production.sh"), "utf8");
+    const start = deploy.indexOf("read_jobs_schema_version() {");
+    const end = deploy.indexOf("\nvalidate_release_schema_compatibility() {", start);
+    expect(start).toBeGreaterThanOrEqual(0);
+    expect(end).toBeGreaterThan(start);
+    const reader = deploy.slice(start, end);
+    expect(reader.match(/-I - --db/g)).toHaveLength(3);
+    expect(reader.match(/< "\$helper"/g)).toHaveLength(3);
+    expect(reader).toContain('setpriv --reuid "$owner_uid" --regid "$owner_uid" --clear-groups');
+    expect(reader).toContain('owner_account="$(jobs_owner_account_name "$owner_uid" "$label")"');
+    expect(reader).toContain('runuser --user "$owner_account"');
+    expect(reader).not.toContain('runuser --user "#');
+    expect(reader).toContain('--expected-uid "$owner_uid"');
+    expect(reader).not.toContain('-I "$helper"');
+    expect(reader).toContain('path_has_symlink_component "$helper"');
+    expect(reader).toContain('helper_mode="$(stat -c');
+  });
+
+  test("resolves a canonical runuser account and rejects unsafe UID mappings", () => {
+    const deploy = fs.readFileSync(path.join(SCRIPTS, "deploy-production.sh"), "utf8");
+    const start = deploy.indexOf("jobs_owner_account_name() {");
+    const end = deploy.indexOf("\nread_jobs_schema_version() {", start);
+    expect(start).toBeGreaterThanOrEqual(0);
+    expect(end).toBeGreaterThan(start);
+    const root = makeTemp("jobs-owner-account");
+    const bin = path.join(root, "bin");
+    fs.mkdirSync(bin, { recursive: true });
+    const harness = path.join(root, "resolve.sh");
+    fs.writeFileSync(
+      harness,
+      `#!/usr/bin/env bash
+set -euo pipefail
+fail() { echo "ERROR: $*" >&2; exit 1; }
+${deploy.slice(start, end)}
+jobs_owner_account_name "$1" job
+`
+    );
+    const getent = path.join(bin, "getent");
+    fs.writeFileSync(
+      getent,
+      `#!/usr/bin/env bash
+set -euo pipefail
+[[ "$#" -eq 2 && "$1" == "passwd" ]] || exit 2
+case "$2" in
+  65534)
+    [[ -n "\${NUMERIC_ENTRY:-}" ]] || exit 2
+    printf '%s\\n' "$NUMERIC_ENTRY"
+    ;;
+  nobody)
+    [[ -n "\${NAME_ENTRY:-}" ]] || exit 2
+    printf '%s\\n' "$NAME_ENTRY"
+    ;;
+  *) exit 2 ;;
+esac
+`
+    );
+    fs.chmodSync(getent, 0o755);
+    const canonical = "nobody:x:65534:65534:nobody:/nonexistent:/usr/bin/nologin";
+    const cases: Array<{
+      label: string;
+      uid: string;
+      numeric?: string;
+      name?: string;
+      expected?: string;
+    }> = [
+      { label: "canonical", uid: "65534", numeric: canonical, name: canonical, expected: "nobody" },
+      { label: "missing", uid: "65534", name: canonical },
+      { label: "ambiguous numeric", uid: "65534", numeric: `${canonical}\n${canonical}`, name: canonical },
+      { label: "root uid", uid: "0" },
+      { label: "root mapping", uid: "65534", numeric: "root:x:0:0:root:/root:/bin/bash", name: canonical },
+      { label: "malformed account", uid: "65534", numeric: ":x:65534:65534::/:/", name: canonical },
+      { label: "mismatched numeric uid", uid: "65534", numeric: "nobody:x:65533:65534::/:/", name: canonical },
+      { label: "mismatched reverse uid", uid: "65534", numeric: canonical, name: "nobody:x:65535:65534::/:/" },
+      { label: "ambiguous reverse", uid: "65534", numeric: canonical, name: `${canonical}\n${canonical}` },
+    ];
+    for (const item of cases) {
+      const result = run("bash", [harness, item.uid], {
+        PATH: `${bin}:/usr/bin:/bin`,
+        NUMERIC_ENTRY: item.numeric ?? "",
+        NAME_ENTRY: item.name ?? "",
+      });
+      if (item.expected) {
+        expect(result.code, `${item.label}: ${result.stderr}`).toBe(0);
+        expect(result.stdout).toBe(item.expected);
+        expect(result.stderr).toBe("");
+      } else {
+        expect(result.code, `${item.label}: unexpectedly accepted ${result.stdout}`).not.toBe(0);
+        expect(result.stdout).toBe("");
+      }
+    }
+  });
+
+  test("uses a preopened helper beneath a 0700 checkout across Jobs operation guards", () => {
+    const privateRoot = makeTemp("jobs-private-checkout");
+    const privateCheckout = path.join(privateRoot, "checkout");
+    fs.mkdirSync(privateCheckout, { recursive: true });
+    fs.chmodSync(privateCheckout, 0o700);
+    fs.cpSync(path.join(REPO_ROOT, "deploy"), path.join(privateCheckout, "deploy"), {
+      recursive: true,
+    });
+    const privateScript = path.join(privateCheckout, "deploy", "scripts", "deploy-production.sh");
+    const helper = path.join(privateCheckout, "deploy", "scripts", "read-jobs-schema-version.py");
+    const fx = makeJobsGuardFixture("private-checkout", privateScript);
+    const credential = makeJobsCredentialFixture(fx.root);
+    expect(fs.statSync(privateCheckout).mode & 0o777).toBe(0o700);
+
+    const enable = fx.run([
+      "configure", "--enable-jobs",
+      "--jobs-trusted-origin", "https://jobs.tailnet.ts.net",
+      "--jobs-worktree-root", credential.worktreeRoot,
+      "--jobs-credential-file", credential.file,
+      "--accept-single-operator-tailnet-trust",
+      "--no-start",
+    ]);
+    expect(enable.code, `${enable.stdout}\n${enable.stderr}`).toBe(0);
+
+    const snapshot = () => ({
+      current: fs.readlinkSync(path.join(fx.deployRoot, "current")),
+      apiEnv: fs.readFileSync(fx.apiEnvPath),
+      jobsDb: fs.readFileSync(fx.jobsDb),
+      jobsDbMode: fs.statSync(fx.jobsDb).mode & 0o777,
+      jobsStateMode: fs.statSync(fx.jobsStateDir).mode & 0o777,
+      credential: fs.readFileSync(credential.file),
+      serviceLog: fakeLog(fx.root)
+        .split("\n")
+        .filter((line) => /^systemctl (daemon-reload|restart|start|stop|enable|disable)/.test(line))
+        .join("\n"),
+    });
+    const before = snapshot();
+    const operations: Array<{ args: string[]; label: string }> = [
+      { label: "validation", args: ["validate"] },
+      { label: "install preview", args: ["install", "--release", "2.0.0-jg222", "--dry-run"] },
+      { label: "upgrade preview", args: ["upgrade", "--release", "2.0.0-jg222", "--dry-run"] },
+      { label: "rollback preview", args: ["rollback", "--release", "1.0.0-jg111", "--dry-run"] },
+      {
+        label: "credential rotation preview",
+        args: [
+          "configure", "--rotate-jobs-credential",
+          "--jobs-credential-file", credential.file,
+          "--dry-run",
+        ],
+      },
+    ];
+    for (const operation of operations) {
+      const result = fx.run(operation.args);
+      expect(result.code, `${operation.label}: ${result.stdout}\n${result.stderr}`).toBe(0);
+      expect(snapshot(), operation.label).toEqual(before);
+    }
+
+    expect(run("sqlite3", [fx.jobsDb, "PRAGMA user_version = 2;"]).code).toBe(0);
+    const invalidBefore = snapshot();
+    const invalid = fx.run(["validate"]);
+    expect(invalid.code).not.toBe(0);
+    expect(invalid.stderr).toContain("live job database is schema version 2");
+    expect(snapshot()).toEqual(invalidBefore);
+    expect(run("sqlite3", [fx.jobsDb, "PRAGMA user_version = 1;"]).code).toBe(0);
+
+    const missingBefore = snapshot();
+    fs.renameSync(helper, `${helper}.held`);
+    const missing = fx.run(["validate"]);
+    expect(missing.code).not.toBe(0);
+    expect(missing.stderr).toContain("missing reviewed job schema helper");
+    expect(snapshot()).toEqual(missingBefore);
+    fs.renameSync(`${helper}.held`, helper);
+
+    fs.chmodSync(helper, 0o000);
+    const unreadable = fx.run(["validate"]);
+    expect(unreadable.code).not.toBe(0);
+    expect(unreadable.stderr).toContain("schema version could not be read as its owner");
+    expect(snapshot()).toEqual(missingBefore);
+    fs.chmodSync(helper, 0o666);
+    const writable = fx.run(["validate"]);
+    expect(writable.code).not.toBe(0);
+    expect(writable.stderr).toContain("must not be group/world writable");
+    expect(snapshot()).toEqual(missingBefore);
+    expect(missing.stdout + missing.stderr + unreadable.stdout + unreadable.stderr).not.toContain(
+      "SENSITIVE_JOB_INSTRUCTIONS"
+    );
+  }, 50000);
 
   test("refuses incompatible, unknown, and forward-migration-unsafe job schemas before mutation", () => {
     const fx = makeJobsGuardFixture("guard");
@@ -6527,6 +6708,25 @@ describe("Jobs deployment schema compatibility guards", () => {
     expect(readme).toContain("2fcead1083bf0a87373e9cba69bf0008cfefc33b985d94f52221b4c220f96045");
     const verifierHash = run("sha256sum", [path.join(REPO_ROOT, "scripts", "dr-backup-verify.py")]).stdout.trim().split(/\s+/)[0];
     expect(verifierHash).toBe("2fcead1083bf0a87373e9cba69bf0008cfefc33b985d94f52221b4c220f96045");
+  });
+
+  test("documents private-checkout schema reading and non-mutating native verification", () => {
+    const doc = fs.readFileSync(path.join(REPO_ROOT, "docs", "production-deployment.md"), "utf8");
+    expect(doc).toContain("### Private reviewed-checkout Jobs schema reader");
+    expect(doc).toContain("python3 -I -");
+    expect(doc).toContain("A new application release is not required");
+    expect(doc).toContain("getent passwd UID");
+    expect(doc).toContain('runuser --user "$owner_account"');
+    expect(doc).toContain("jobs_schema_owner_uid_fixture.py");
+    expect(doc).toContain("Native Arch Linux distinct-UID fixture acceptance (2026-12-28, operator-confirmed)");
+    expect(doc).toContain("Ran 1 test in 0.383s");
+    expect(doc).toContain("runuser: user #65534 does not exist");
+    expect(doc).toContain("production credential rotation has not passed and is not claimed");
+    expect(doc).toContain('upgrade --dry-run --release "$RELEASE"');
+    expect(doc).toContain('rollback --dry-run --release "$RELEASE"');
+    expect(doc).toContain("--rotate-jobs-credential --jobs-credential-file /root/moto-jobs-next.phc");
+    expect(doc).toContain("Do not remove `--dry-run` as part of verification");
+    expect(doc).toContain('test "$API_STARTED_BEFORE" = "$API_STARTED_AFTER"');
   });
 
   test("rejects unsafe Jobs state directory and database before any release mutation", () => {
