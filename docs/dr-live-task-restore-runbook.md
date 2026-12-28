@@ -10,13 +10,13 @@
 
 Record separate explicit operator approval naming this drill, the current release confirmed by the fresh post-shutdown baseline below, host, maintenance window, responsible operator, API-only downtime, expected task count, abort criteria, and recovery steps. Earlier approvals (including rollback/recovery and fixture acceptance) do **not** authorize this live drill.
 
-- `scripts/dr-backup-verify.py`: `0446dabbe8a3c19203347a0d6c545e337effd25e495fc1b3921241d8b6ec2525`
+- `scripts/dr-backup-verify.py`: `2fcead1083bf0a87373e9cba69bf0008cfefc33b985d94f52221b4c220f96045`
 - `scripts/dr-live-task-restore.py`: `e49a10be4f0fc85046a18d06a17aab4ca85baa3601b1468aec1e41b35e4914a9`
 - `scripts/dr-live-task-restore-acceptance.py`: `206e526590d027336c389dac77da3183d6e1d0bf8ea0dfccbada91f26b6e64ab`
 
 ```bash
 REPO=/path/to/reviewed/checkout
-REVIEWED_DIR=/usr/local/lib/moto-dev-center/dr-review-v8   # new versioned dir; never overwrite earlier copies
+REVIEWED_DIR=/usr/local/lib/moto-dev-center/dr-review-jobs-v1   # new versioned dir; never overwrite earlier copies
 PY=/usr/bin/python3
 VERIFIER_NAME=dr-backup-verify.py
 HELPER_NAME=dr-live-task-restore.py
@@ -24,7 +24,7 @@ ACCEPTANCE_NAME=dr-live-task-restore-acceptance.py
 VERIFIER_DEST="$REVIEWED_DIR/$VERIFIER_NAME"
 HELPER_DEST="$REVIEWED_DIR/$HELPER_NAME"
 ACCEPTANCE_DEST="$REVIEWED_DIR/$ACCEPTANCE_NAME"
-VERIFIER_PIN="0446dabbe8a3c19203347a0d6c545e337effd25e495fc1b3921241d8b6ec2525"
+VERIFIER_PIN="2fcead1083bf0a87373e9cba69bf0008cfefc33b985d94f52221b4c220f96045"
 HELPER_PIN="e49a10be4f0fc85046a18d06a17aab4ca85baa3601b1468aec1e41b35e4914a9"
 ACCEPTANCE_PIN="206e526590d027336c389dac77da3183d6e1d0bf8ea0dfccbada91f26b6e64ab"
 TASK_DIR=/var/lib/moto-dev-center-tasks
@@ -237,17 +237,17 @@ Expected: `tasks_integrity=ok`, empty `tasks_foreign_key_check`, `tasks_user_ver
 
 **Operator-confirmed native fixture evidence (`dr-review-v8`):** all **13/13 cases passed** (successful restore, all 11 injected failure stages, `systemctl stop` failure), real owner UID/GID `65534`, `EXIT_CODE=0`, helper SHA-256 `e49a10be4f0fc85046a18d06a17aab4ca85baa3601b1468aec1e41b35e4914a9`, verifier `0446dabbe8a3c19203347a0d6c545e337effd25e495fc1b3921241d8b6ec2525`, acceptance harness `206e526590d027336c389dac77da3183d6e1d0bf8ea0dfccbada91f26b6e64ab`. No production paths or services were touched; this is fixture acceptance, **not** live restore evidence.
 
-Exact reproducible acceptance command (root-owned `0500` hash-gated copies in `/usr/local/lib/moto-dev-center/dr-review-v8`, temporary SQLite databases under `/tmp`, real privilege drop to `nobody`, no new accounts/packages):
+Exact reproducible acceptance command (root-owned `0500` hash-gated copies in `/usr/local/lib/moto-dev-center/dr-review-jobs-v1` for the updated verifier, earlier `dr-review-v8` evidence retained as historical, temporary SQLite databases under `/tmp`, real privilege drop to `nobody`, no new accounts/packages):
 
 ```bash
 REPO=/path/to/reviewed/checkout
-REVIEWED_DIR=/usr/local/lib/moto-dev-center/dr-review-v8
+REVIEWED_DIR=/usr/local/lib/moto-dev-center/dr-review-jobs-v1
 PY=/usr/bin/python3
 VERIFIER_NAME=dr-backup-verify.py
 HELPER_NAME=dr-live-task-restore.py
 ACCEPTANCE_NAME=dr-live-task-restore-acceptance.py
 OWNER_USER=nobody   # existing non-root Arch account; may be set to another existing non-root login
-VERIFIER_PIN=0446dabbe8a3c19203347a0d6c545e337effd25e495fc1b3921241d8b6ec2525
+VERIFIER_PIN=2fcead1083bf0a87373e9cba69bf0008cfefc33b985d94f52221b4c220f96045
 HELPER_PIN=e49a10be4f0fc85046a18d06a17aab4ca85baa3601b1468aec1e41b35e4914a9
 ACCEPTANCE_PIN=206e526590d027336c389dac77da3183d6e1d0bf8ea0dfccbada91f26b6e64ab
 

@@ -10,20 +10,20 @@
 
 Record separate explicit operator approval naming this specific reboot drill, host, release `0.1.0-cb0be56`, window, responsible operator, affected services, expected recovery criteria, abort/manual-recovery steps, and confirmation that no destructive uninstall or deployment flags are used. Earlier approvals (rollback, live restore, uninstall/reinstall) do **not** authorize a reboot.
 
-Use the exact tested `dr-review-v8` verifier for the pre-reboot backup gate:
+Use the reviewed `dr-review-jobs-v1` verifier for the pre-reboot backup gate (earlier reviewed copies remain untouched):
 
-- `scripts/dr-backup-verify.py`: `0446dabbe8a3c19203347a0d6c545e337effd25e495fc1b3921241d8b6ec2525`
+- `scripts/dr-backup-verify.py`: `2fcead1083bf0a87373e9cba69bf0008cfefc33b985d94f52221b4c220f96045`
 - `scripts/dr-live-task-restore.py`: `e49a10be4f0fc85046a18d06a17aab4ca85baa3601b1468aec1e41b35e4914a9` (not invoked by reboot drill)
 - `scripts/dr-live-task-restore-acceptance.py`: `206e526590d027336c389dac77da3183d6e1d0bf8ea0dfccbada91f26b6e64ab` (not invoked by reboot drill)
 
 ```bash
 set -euo pipefail
 REPO=/path/to/reviewed/checkout
-REVIEWED_DIR=/usr/local/lib/moto-dev-center/dr-review-v8
+REVIEWED_DIR=/usr/local/lib/moto-dev-center/dr-review-jobs-v1
 PY=/usr/bin/python3
 VERIFIER_NAME=dr-backup-verify.py
 VERIFIER_DEST="$REVIEWED_DIR/$VERIFIER_NAME"
-VERIFIER_PIN=0446dabbe8a3c19203347a0d6c545e337effd25e495fc1b3921241d8b6ec2525
+VERIFIER_PIN=2fcead1083bf0a87373e9cba69bf0008cfefc33b985d94f52221b4c220f96045
 RELEASE=0.1.0-cb0be56
 HUMAN_USER=moto
 LABEL="$(date -u +%Y%m%dT%H%M%SZ)"

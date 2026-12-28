@@ -15,9 +15,9 @@ Record separate explicit approval naming this drill, target `0.1.0-a3895e3`, ret
 
 ```bash
 REPO=/path/to/reviewed/checkout
-REVIEWED_DIR=/usr/local/lib/moto-dev-center/dr-review-v2   # hash-pinned v2 reviewed copy
+REVIEWED_DIR=/usr/local/lib/moto-dev-center/dr-review-jobs-v1   # new hash-pinned reviewed copy; earlier v2 preserved
 PY=/usr/bin/python3
-VERIFIER_PIN="0446dabbe8a3c19203347a0d6c545e337effd25e495fc1b3921241d8b6ec2525"
+VERIFIER_PIN="2fcead1083bf0a87373e9cba69bf0008cfefc33b985d94f52221b4c220f96045"
 CURRENT=0.1.0-cb0be56
 TARGET=0.1.0-a3895e3
 LABEL="$(date -u +%Y%m%dT%H%M%SZ)"

@@ -12,10 +12,10 @@ Set these variables in the operator shell; all directory checks, provisioning, c
 
 ```bash
 REPO=/path/to/reviewed/checkout
-REVIEWED_DIR=/usr/local/lib/moto-dev-center/dr-review-v2
+REVIEWED_DIR=/usr/local/lib/moto-dev-center/dr-review-jobs-v1
 REVIEWED_SCRIPT="$REVIEWED_DIR/dr-backup-verify.py"
 PY=/usr/bin/python3
-PIN="0446dabbe8a3c19203347a0d6c545e337effd25e495fc1b3921241d8b6ec2525"
+PIN="2fcead1083bf0a87373e9cba69bf0008cfefc33b985d94f52221b4c220f96045"
 LABEL="$(date -u +%Y%m%dT%H%M%SZ)"
 ```
 
@@ -31,7 +31,7 @@ sudo "$PY" --version
 
 sudo env PIN="$PIN" REPO="$REPO" bash -c '
   set -euo pipefail
-  dir=/usr/local/lib/moto-dev-center/dr-review-v2
+  dir=/usr/local/lib/moto-dev-center/dr-review-jobs-v1
   f="$dir/dr-backup-verify.py"
   for p in /usr/local /usr/local/lib /usr/local/lib/moto-dev-center "$dir"; do
     [ ! -L "$p" ] || { echo "STOP: symlink ancestor $p"; exit 2; }
@@ -55,7 +55,7 @@ sudo env PIN="$PIN" REPO="$REPO" bash -c '
 ' && echo "REVIEWED_COPY_VERIFIED"
 ```
 
-Expected: directory `0700 root:root`, file `0500 root:root`, no symlink ancestors, hash `0446dabbe8a3c19203347a0d6c545e337effd25e495fc1b3921241d8b6ec2525`. If any check fails, **stop**; do not run the verifier.
+Expected: directory `0700 root:root`, file `0500 root:root`, no symlink ancestors, hash `2fcead1083bf0a87373e9cba69bf0008cfefc33b985d94f52221b4c220f96045`. If any check fails, **stop**; do not run the verifier.
 
 ### 2. Conditional fail-closed backup-directory verification/provisioning
 
@@ -133,19 +133,19 @@ Sidecars must retain their original service-owner UID/GID (never root-owned); st
 
 ## Final native fixture-only acceptance test (reviewed coordinator/worker)
 
-Prepared for operator execution on native Arch Linux **before** any Phase C production backup. Uses only temporary SQLite databases under `/tmp`, an explicit existing non-root account (`nobody` by default, or another existing non-root login), Python 3 stdlib, and the hash-pinned reviewed verifier in the **new versioned reviewed-copy directory** `/usr/local/lib/moto-dev-center/dr-review-v2` (never overwriting an earlier reviewed copy such as `/usr/local/lib/moto-dev-center/dr-review`).
+Prepared for operator execution on native Arch Linux **before** any Phase C production backup. Uses only temporary SQLite databases under `/tmp`, an explicit existing non-root account (`nobody` by default, or another existing non-root login), Python 3 stdlib, and the hash-pinned reviewed verifier in the **new versioned reviewed-copy directory** `/usr/local/lib/moto-dev-center/dr-review-jobs-v1` (never overwriting earlier reviewed copies such as `/usr/local/lib/moto-dev-center/dr-review`, `dr-review-v2`, or `dr-review-v8`).
 
 **Resolved native failure (`owner backup worker failed (exit 2)`):** root-owned `0700` ancestors blocked traverse after `setuid()`/`setgid()` (`EACCES`, errno 13) both to the fixture source DB and to the staged snapshot destination. The verifier now creates its root-owned `moto-dr-stage.*` parent with traverse-only `0711` while each per-DB owner snapshot dir remains private `0700 owner:owner`; the harness makes its fixture root traversable by the fixture owner and its root-owned staging parent `0711`. Worker failures now emit sanitized `WORKER_DIAGNOSTIC: uid=... gid=... stage=... errno=... detail=...` lines naming the failing operation and errno (basenames only, no paths or contents). Production directory permissions are unchanged and root still never reads live databases. **No new accounts or packages, no production database or credentials, no services stopped, no live restore, no deploy.** Fixture success does **not** by itself prove production native UID isolation; it verifies the reviewed coordinator/worker code paths on the actual host.
 
 Pinned hashes:
-- `scripts/dr-backup-verify.py`: `0446dabbe8a3c19203347a0d6c545e337effd25e495fc1b3921241d8b6ec2525`
+- `scripts/dr-backup-verify.py`: `2fcead1083bf0a87373e9cba69bf0008cfefc33b985d94f52221b4c220f96045`
 - `scripts/dr-backup-native-acceptance.py`: `2b34804efcacbca625b10ac242ff67f6817943719fb6921e3e37e00af7945677`
 
 Exact operator commands (conditional root-only reviewed-copy provisioning; existing copies verified only, never overwritten; hash gate before any script execution):
 
 ```bash
 REPO=/path/to/reviewed/checkout
-REVIEWED_DIR=/usr/local/lib/moto-dev-center/dr-review-v2
+REVIEWED_DIR=/usr/local/lib/moto-dev-center/dr-review-jobs-v1
 PY=/usr/bin/python3
 VERIFIER_NAME=dr-backup-verify.py
 ACCEPTANCE_NAME=dr-backup-native-acceptance.py
@@ -153,7 +153,7 @@ VERIFIER_DEST="$REVIEWED_DIR/$VERIFIER_NAME"
 ACCEPTANCE_DEST="$REVIEWED_DIR/$ACCEPTANCE_NAME"
 VERIFIER_SRC="$REPO/scripts/$VERIFIER_NAME"
 ACCEPTANCE_SRC="$REPO/scripts/$ACCEPTANCE_NAME"
-VERIFIER_PIN="0446dabbe8a3c19203347a0d6c545e337effd25e495fc1b3921241d8b6ec2525"
+VERIFIER_PIN="2fcead1083bf0a87373e9cba69bf0008cfefc33b985d94f52221b4c220f96045"
 ACCEPTANCE_PIN="2b34804efcacbca625b10ac242ff67f6817943719fb6921e3e37e00af7945677"
 OWNER_USER=nobody   # existing non-root Arch account; may be set to an existing non-root operator account (e.g. moto)
 
